@@ -35,12 +35,17 @@ class BusRadar {
     this.routeHourlyStats = new Map(); // routeId -> { [hour]: { h, p } }
 
     // Adaptive concurrency (4..8) & polite request budget (<= 16 req/s; 10% trickle when idle > 5m)
-    this.activeConcurrency = 8;
-    this.maxConcurrency = 10;
+    this.activeConcurrency = 12;
+    this.maxConcurrency = 16;
     this.minConcurrency = 4;
-    this.maxReqPerSec = Number(CONFIG.POLLER_MAX_REQ_PER_SEC || 10);
-    this.effectiveReqPerSec = this.maxReqPerSec;
-    this.slotTimestamps = []; // reserved request slots for strict <=10 req/s pacing
+    this.maxReqPerSec = Number(CONFIG.POLLER_MAX_REQ_PER_SEC || 16);
+    this.lastCleanRate = 12;
+    this.currentRate = 12;
+    this.effectiveReqPerSec = this.currentRate;
+    this.rateHoldUntil = 0;
+    this.lastRateStepAt = Date.now();
+    this.trunkEmptySinceLastStep = false;
+    this.slotTimestamps = []; // reserved request slots for strict <= currentRate req/s pacing
     this.circuitState = 'CLOSED'; // CLOSED | OPEN | HALF_OPEN
     this.circuitBackoffIdx = 0;
     this.outageSinceTs = null;
@@ -103,6 +108,7 @@ class BusRadar {
     if (this.isPolling) return;
     this.isPolling = true;
 
+    this.loadRateState();
     this.loadSnapshot();
     roadMatcher.init();
     routePathService.preloadParentGeoms(routeStore, gtfsLookup);
@@ -111,9 +117,10 @@ class BusRadar {
 
     const maxWorkers = this.maxConcurrency;
     for (let i = 0; i < maxWorkers; i++) {
-      setTimeout(() => this.workerLoop(i), i * 350);
+      setTimeout(() => this.workerLoop(i), i * 250);
     }
     setInterval(() => this.adjustConcurrency(), 20000);
+    setInterval(() => this.evaluateAdaptiveRate(), 60000);
 
     // Cleanup stale buses (inactive for 5+ min) every 10 seconds
     setInterval(() => this.cleanupStaleBuses(), 10000);
@@ -472,6 +479,65 @@ class BusRadar {
     return true;
   }
 
+  loadRateState() {
+    try {
+      if (CONFIG.RATE_STATE_FILE && fs.existsSync(CONFIG.RATE_STATE_FILE)) {
+        const raw = JSON.parse(fs.readFileSync(CONFIG.RATE_STATE_FILE, 'utf8'));
+        if (raw && Number.isFinite(raw.lastCleanRate) && raw.lastCleanRate >= 2 && raw.lastCleanRate <= this.maxReqPerSec) {
+          this.lastCleanRate = Math.round(raw.lastCleanRate);
+          this.currentRate = Math.min(12, this.lastCleanRate);
+          this.effectiveReqPerSec = this.currentRate;
+          if (raw.lastThrottleAt) this.lastThrottleAt = raw.lastThrottleAt;
+          console.log(`[BusRadar] Loaded persisted rate state: lastCleanRate=${this.lastCleanRate} req/s, starting at currentRate=${this.currentRate} req/s.`);
+        }
+      }
+    } catch {}
+  }
+
+  saveRateState() {
+    try {
+      if (CONFIG.RATE_STATE_FILE) {
+        fs.promises.writeFile(CONFIG.RATE_STATE_FILE, JSON.stringify({
+          lastCleanRate: this.lastCleanRate,
+          currentRate: this.currentRate,
+          lastThrottleAt: this.lastThrottleAt,
+          updatedAt: new Date().toISOString()
+        })).catch(() => {});
+      }
+    } catch {}
+  }
+
+  setAdaptiveRate(newRate, reason) {
+    const clamped = Math.max(2, Math.min(this.maxReqPerSec, Math.round(newRate)));
+    const prev = this.currentRate;
+    this.currentRate = clamped;
+    this.effectiveReqPerSec = clamped;
+    if (prev !== clamped) {
+      console.log(`[BusRadar] RATE CHANGE: ${prev} -> ${clamped} req/s (${reason})`);
+    }
+    this.saveRateState();
+  }
+
+  evaluateAdaptiveRate() {
+    const now = Date.now();
+    if (this.circuitState !== 'CLOSED') return;
+    if (now < this.rateHoldUntil) return;
+    if (now - this.lastRateStepAt < 20 * 60 * 1000) return;
+
+    const live10m = this.outcomeHistory.filter(o => o.hadLiveRecently);
+    const emptyShare10m = live10m.length ? (live10m.filter(o => o.isEmpty).length / live10m.length) : 0;
+    if (emptyShare10m === 0 && !this.trunkEmptySinceLastStep) {
+      this.lastCleanRate = this.currentRate;
+      if (this.currentRate < this.maxReqPerSec) {
+        this.setAdaptiveRate(Math.min(this.maxReqPerSec, this.currentRate + 2), '20m clean window (emptyShare10m=0, no trunk Data not found)');
+      } else {
+        this.saveRateState();
+      }
+    }
+    this.lastRateStepAt = now;
+    this.trunkEmptySinceLastStep = false;
+  }
+
   recordCircuitOutcome(routeId, details, count) {
     const now = Date.now();
     const isEmpty = count === 0 && (details?.issuccess === false || details?.msg === 'Data not found');
@@ -479,7 +545,7 @@ class BusRadar {
     const hadLiveRecently = Boolean(meta && (now - (meta.lastSeenAt || 0)) <= 300000);
     const isTrunk = Boolean(meta && meta.count >= 5);
 
-    this.outcomeHistory.push({ ts: now, isEmpty });
+    this.outcomeHistory.push({ ts: now, isEmpty, hadLiveRecently });
     const cutoff10m = now - 600000;
     while (this.outcomeHistory.length > 0 && this.outcomeHistory[0].ts < cutoff10m) {
       this.outcomeHistory.shift();
@@ -488,19 +554,22 @@ class BusRadar {
     if (this.recentOutcomes.length > 100) this.recentOutcomes.shift();
 
     if (isTrunk) {
-      if (isEmpty) this.consecutiveTrunkEmpty++;
-      else this.consecutiveTrunkEmpty = 0;
+      if (isEmpty) {
+        this.consecutiveTrunkEmpty++;
+        this.trunkEmptySinceLastStep = true;
+      } else {
+        this.consecutiveTrunkEmpty = 0;
+      }
     }
 
     if (this.circuitState === 'HALF_OPEN') {
       if (count > 0) {
-        this.effectiveReqPerSec = Math.max(2, Math.floor((this.effectiveReqPerSec || this.maxReqPerSec) / 2));
+        this.setAdaptiveRate(this.lastCleanRate, 'circuit half-open probe succeeded');
         this.circuitState = 'CLOSED';
         this.circuitBackoffIdx = 0;
         this.outageSinceTs = null;
         this.consecutiveTrunkEmpty = 0;
         this.recentOutcomes = [];
-        console.log(`[BusRadar] CIRCUIT CLOSED: upstream recovered, resuming at ${this.effectiveReqPerSec} req/s.`);
       } else {
         const stepsMs = [60000, 120000, 300000, 600000, 1200000];
         this.circuitBackoffIdx = Math.min(stepsMs.length - 1, this.circuitBackoffIdx + 1);
@@ -512,16 +581,32 @@ class BusRadar {
       return;
     }
 
+    const live1m = this.outcomeHistory.filter(o => (now - o.ts <= 60000) && o.hadLiveRecently);
+    const emptyShare1mLive = live1m.length >= 20 ? (live1m.filter(o => o.isEmpty).length / live1m.length) : 0;
+
     const recentLive = this.recentOutcomes.filter(o => o.hadLiveRecently);
     const emptyLiveShare = recentLive.length >= 20 ? (recentLive.filter(o => o.isEmpty).length / recentLive.length) : 0;
+
     if (this.circuitState === 'CLOSED' && (emptyLiveShare > 0.5 || this.consecutiveTrunkEmpty >= 5)) {
       const stepsMs = [60000, 120000, 300000, 600000, 1200000];
       const waitMs = stepsMs[this.circuitBackoffIdx];
       this.circuitState = 'OPEN';
       this.backoffUntil = now + waitMs;
       this.lastThrottleAt = new Date(now).toISOString();
+      this.rateHoldUntil = now + 3600000;
+      if (this.currentRate <= this.lastCleanRate && this.lastCleanRate > 6) {
+        this.lastCleanRate = Math.max(6, this.lastCleanRate - 2);
+      }
+      this.setAdaptiveRate(this.lastCleanRate, `circuit tripped (emptyLiveShare=${Math.round(emptyLiveShare * 100)}%, consecTrunkEmpty=${this.consecutiveTrunkEmpty}); holding for 60m`);
       if (!this.outageSinceTs) this.outageSinceTs = now;
       console.warn(`[BusRadar] CIRCUIT OPEN: emptyLiveShare=${Math.round(emptyLiveShare * 100)}%, consecTrunkEmpty=${this.consecutiveTrunkEmpty}. Pausing all polling for ${Math.round(waitMs / 60000)} min.`);
+    } else if (this.circuitState === 'CLOSED' && emptyShare1mLive > 0.03 && now >= this.rateHoldUntil) {
+      this.lastThrottleAt = new Date(now).toISOString();
+      this.rateHoldUntil = now + 3600000;
+      if (this.currentRate <= this.lastCleanRate && this.lastCleanRate > 6) {
+        this.lastCleanRate = Math.max(6, this.lastCleanRate - 2);
+      }
+      this.setAdaptiveRate(this.lastCleanRate, `emptyShare1m=${(emptyShare1mLive * 100).toFixed(1)}% > 3%; holding for 60m`);
     }
   }
 
@@ -614,10 +699,15 @@ class BusRadar {
             this.liveRoutes.delete(routeId);
             const misses = (this.routeMissCount.get(routeId) || 0) + 1;
             this.routeMissCount.set(routeId, misses);
-            if (details?.issuccess === false || details?.msg === 'Data not found' || misses >= 1) {
-              const hitLastHour = (this.routeLastHitAt.get(routeId) || 0) >= pollNow - 3600000;
-              if (hitLastHour) this.cooldown60sRoutes.add(routeId);
-              this.routeBackoffUntil.set(routeId, pollNow + (hitLastHour ? 60000 : 180000));
+            const hitLastHour = (this.routeLastHitAt.get(routeId) || 0) >= pollNow - 3600000;
+            if (hitLastHour) {
+              // No back-off for routes active in the last 60 minutes until 5 empty replies in a row
+              if (misses >= 5) {
+                this.cooldown60sRoutes.add(routeId);
+                this.routeBackoffUntil.set(routeId, pollNow + 60000);
+              }
+            } else if (details?.issuccess === false || details?.msg === 'Data not found' || misses >= 1) {
+              this.routeBackoffUntil.set(routeId, pollNow + 180000);
             }
           }
         }
@@ -1543,6 +1633,8 @@ class BusRadar {
       activeBuses: liveAll,
       busesFixLt20s,
       circuitState: this.circuitState,
+      currentRate: this.currentRate,
+      lastCleanRate: this.lastCleanRate,
       effectiveReqPerSec: this.effectiveReqPerSec,
       emptyShare1m,
       emptyShare10m,

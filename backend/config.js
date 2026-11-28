@@ -30,7 +30,8 @@ export const CONFIG = {
   PORT: process.env.PORT || 3001,
   FRONTEND_ORIGIN: process.env.FRONTEND_ORIGIN || '*',
   BMTC_BASE_URL: process.env.BMTC_BASE_URL || 'https://bmtcmobileapi.karnataka.gov.in/WebAPI',
-  POLLER_CONCURRENCY: parseInt(process.env.POLLER_CONCURRENCY || '5', 10),
+  POLLER_CONCURRENCY: parseInt(process.env.POLLER_CONCURRENCY || '12', 10),
+  POLLER_MAX_REQ_PER_SEC: parseInt(process.env.POLLER_MAX_REQ_PER_SEC || '16', 10),
   BUS_TTL_MS: 300 * 1000, // 5 minutes TTL
   ROUTES_CACHE_FILE: path.join(__dirname, 'data', 'routes_cache.json'),
   STOPS_CACHE_FILE: path.join(__dirname, 'data', 'stops_cache.json'),
@@ -39,6 +40,7 @@ export const CONFIG = {
   SEED_ROUTES_FILE: path.join(__dirname, 'data', 'seed_routes.json'),
   ROUTE_HOURLY_FILE: path.join(__dirname, 'data', 'route_hourly_stats.json'),
   FLEET_SNAPSHOT_FILE: path.join(__dirname, 'data', 'fleet_snapshot.json'),
+  RATE_STATE_FILE: path.join(__dirname, 'data', 'rate_state.json'),
   TILE_USAGE_FILE: path.join(__dirname, 'data', 'tile_usage.json'),
   USER_AGENT: 'bussin/1.0 (community project)',
   MAP_USER_AGENT: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
