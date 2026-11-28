@@ -462,3 +462,11 @@ app.listen(port, '0.0.0.0', async () => {
   await routeStore.init();
   busRadar.start();
 });
+
+const flushAndExit = (sig) => {
+  console.log(`[BMTC-Backend] Received ${sig}, saving fleet snapshot...`);
+  busRadar.saveSnapshot();
+  process.exit(0);
+};
+process.on('SIGINT', () => flushAndExit('SIGINT'));
+process.on('SIGTERM', () => flushAndExit('SIGTERM'));

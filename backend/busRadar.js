@@ -122,11 +122,11 @@ class BusRadar {
     setInterval(() => this.adjustConcurrency(), 20000);
     setInterval(() => this.evaluateAdaptiveRate(), 60000);
 
-    // Cleanup stale buses (inactive for 5+ min) every 10 seconds
+    // Cleanup stale buses (inactive for > 30 min) every 10 seconds
     setInterval(() => this.cleanupStaleBuses(), 10000);
 
-    // Save snapshot periodically every 60 seconds
-    setInterval(() => this.saveSnapshot(), 60000);
+    // Save snapshot periodically every 30 seconds
+    setInterval(() => this.saveSnapshot(), 30000);
 
     // Clear old dropped bus IDs every 30 seconds
     setInterval(() => {
@@ -141,11 +141,18 @@ class BusRadar {
       if (CONFIG.FLEET_SNAPSHOT_FILE && fs.existsSync(CONFIG.FLEET_SNAPSHOT_FILE)) {
         const raw = fs.readFileSync(CONFIG.FLEET_SNAPSHOT_FILE, 'utf8');
         const data = JSON.parse(raw);
-        // Only load snapshot if it was saved from genuine earlier live polls
         if (data.isGenuineLive === true && typeof data.timestamp === 'number' && Array.isArray(data.buses) && data.buses.length > 0) {
           const now = Date.now();
           this.snapshotTimestamp = data.timestamp;
+          let loaded = 0;
+          let skippedOld = 0;
           for (const b of data.buses) {
+            const fixTs = Number(b[18]) || data.timestamp;
+            const ageMs = now - fixTs;
+            if (ageMs > 1800000) { // Drop buses older than 30 minutes
+              skippedOld++;
+              continue;
+            }
             this.buses.set(b[0], {
               id: b[0],
               plate: b[1],
@@ -153,26 +160,29 @@ class BusRadar {
               lat: b[3],
               lng: b[4],
               heading: b[5],
-              speed: 0,
+              speed: b[6] || 0,
               typeCode: b[7],
               nextStop: b[8],
               eta: b[9],
-              ageSec: Math.floor((now - data.timestamp) / 1000),
+              ageSec: Math.max(0, Math.floor(ageMs / 1000)),
               isOffRoute: b[11] === 1,
               lookahead: [],
               isExpress: b[13] === 1,
               routeParentId: b[14] || 0,
               direction: b[15] || 'UP',
               s: b[16] || 0,
-              speedMs: 0,
-              fixTs: data.timestamp,
+              speedMs: b[17] || 0,
+              fixTs,
               isSnapped: b[19] === 1,
               typeClass: b[20] || 'standard',
+              isOnDuty: b[21] !== undefined ? b[21] === 1 : true,
+              isDetour: b[22] === 1,
               isCachedFallback: true,
-              lastSeen: data.timestamp
+              lastSeen: fixTs
             });
+            loaded++;
           }
-          console.log(`[BusRadar] Loaded ${this.buses.size} cached fallback buses from genuine snapshot (${Math.floor((now - data.timestamp) / 1000)}s old).`);
+          console.log(`[BusRadar] Loaded ${loaded} buses (<30m old, skipped ${skippedOld} >30m) from fleet_snapshot.json.`);
         }
       }
     } catch (err) {
@@ -182,7 +192,6 @@ class BusRadar {
 
   saveSnapshot() {
     try {
-      // Persist active route IDs & hourly probability counts only (never positions)
       if (this.liveRoutes.size > 0 && CONFIG.ACTIVE_ROUTES_FILE) {
         fs.writeFileSync(CONFIG.ACTIVE_ROUTES_FILE, JSON.stringify(Array.from(this.liveRoutes)));
       }
@@ -191,21 +200,22 @@ class BusRadar {
         for (const [rid, hours] of this.routeHourlyStats.entries()) obj[rid] = hours;
         fs.writeFileSync(CONFIG.ROUTE_HOURLY_FILE, JSON.stringify(obj));
       }
-      // Only persist snapshot if we have genuine live upstream polls
-      if (this.totalPollCount >= 10 && this.buses.size >= 50 && CONFIG.FLEET_SNAPSHOT_FILE) {
+      if (this.buses.size > 0 && CONFIG.FLEET_SNAPSHOT_FILE) {
         const liveBuses = [];
         const now = Date.now();
         for (const b of this.buses.values()) {
-          if (b.isCachedFallback) continue;
+          const fixTs = b.fixTs || b.lastSeen || now;
+          if (now - fixTs > 1800000) continue; // Only save <= 30 min old
           liveBuses.push([
-            b.id, b.plate, b.route, b.lat, b.lng, b.heading, b.speed, b.typeCode,
-            b.nextStop, b.eta, Math.floor((now - b.lastSeen) / 1000),
+            b.id, b.plate, b.route, b.lat, b.lng, b.heading, b.speed || 0, b.typeCode,
+            b.nextStop, b.eta, Math.max(0, Math.floor((now - fixTs) / 1000)),
             b.isOffRoute ? 1 : 0, [], b.isExpress ? 1 : 0, b.routeParentId || 0,
-            b.direction || 'UP', b.s || 0, b.speedMs || 0, b.fixTs || now,
-            b.isSnapped ? 1 : 0, b.typeClass || 'standard'
+            b.direction || 'UP', b.s || 0, b.speedMs || 0, fixTs,
+            b.isSnapped ? 1 : 0, b.typeClass || 'standard',
+            b.isOnDuty !== false ? 1 : 0, b.isDetour ? 1 : 0
           ]);
         }
-        if (liveBuses.length >= 50) {
+        if (liveBuses.length > 0) {
           fs.writeFileSync(CONFIG.FLEET_SNAPSHOT_FILE, JSON.stringify({
             isGenuineLive: true,
             timestamp: now,
@@ -353,16 +363,19 @@ class BusRadar {
     return (s.h + 0.5) / (s.p + 2);
   }
 
-  recordRouteHourlyPoll(routeId, hadBuses) {
+  recordRouteHourlyPoll(routeId, hadBuses, busCount = 0) {
     const h = this.getIstHour();
     let entry = this.routeHourlyStats.get(routeId);
     if (!entry) {
       entry = {};
       this.routeHourlyStats.set(routeId, entry);
     }
-    if (!entry[h]) entry[h] = { h: 0, p: 0 };
+    if (!entry[h]) entry[h] = { h: 0, p: 0, bSum: 0 };
     entry[h].p++;
-    if (hadBuses) entry[h].h++;
+    if (hadBuses) {
+      entry[h].h++;
+      entry[h].bSum = (entry[h].bSum || 0) + Math.max(1, busCount);
+    }
   }
 
   getLatencyMetrics() {
@@ -417,10 +430,12 @@ class BusRadar {
       }
     }
 
-    // 2. Every 10th poll, check the oldest backed-off route at a low steady rate (~1 req/s) instead of skipping
+    // 2. Discovery reserve (35% of budget): ensure unpolled or >180s-stale routes are swept continuously
+    const forceDiscovery = (this.totalPollCount % 3 === 0);
+    // 3. Every 10th poll, check the oldest backed-off route at a low steady rate instead of skipping
     const checkBackedOff = (this.totalPollCount % 10 === 0);
 
-    // 3. Single priority queue: (live buses last seen on route) * (seconds since last poll)
+    // 4. Single priority queue: (expectedBuses * secSinceLastPoll)
     let bestRid = null;
     let bestScore = -1;
     let fallbackRid = null;
@@ -439,16 +454,20 @@ class BusRadar {
       const backoffUntil = this.routeBackoffUntil.get(rid) || 0;
       if (!checkBackedOff && backoffUntil > now) continue;
 
-      const secSince = last === 0 ? 180 : Math.max(1, (now - last) / 1000);
-      if (secSince < 8) continue;
+      const secSince = last === 0 ? 900 : Math.max(1, (now - last) / 1000);
+      if (secSince < 12) continue; // Prevent single-route hogging; watched viewport uses 10s
 
       const meta = this.routeLiveMeta.get(rid);
       const liveCount = meta?.count || 0;
+      if (forceDiscovery && liveCount > 0 && secSince < 85) continue;
+
       const hs = this.routeHourlyStats.get(rid)?.[hour];
-      const hasHourHit = hs && hs.h > 0;
-      const baseWeight = liveCount > 0 ? liveCount * 2.5 : (hasHourHit ? 1.5 : 0.4);
-      const parkedMult = meta?.allParked ? 0.35 : 1.0;
-      const score = baseWeight * secSince * parkedMult;
+      const expectedBuses = hs && hs.p > 0 ? ((hs.bSum || hs.h) / hs.p) : 0.4;
+      const hitLast2h = (this.routeLastHitAt.get(rid) || 0) >= now - 7200000;
+      const urgency = (hitLast2h && secSince >= 80) ? 8.0 : 1.0;
+      const baseWeight = liveCount > 0 ? Math.max(liveCount, expectedBuses) : Math.max(0.35, expectedBuses);
+      const parkedMult = meta?.allParked ? 0.45 : 1.0;
+      const score = baseWeight * secSince * parkedMult * urgency;
 
       if (score > bestScore) {
         bestScore = score;
@@ -677,7 +696,7 @@ class BusRadar {
             if (this.routePollIntervals.length > 1000) this.routePollIntervals.shift();
           }
         }
-        this.recordRouteHourlyPoll(routeId, count > 0);
+        this.recordRouteHourlyPoll(routeId, count > 0, count);
         this.lastSuccessfulPoll = pollNow;
         this.totalPollCount++;
 
@@ -1153,10 +1172,9 @@ class BusRadar {
     let removed = 0;
 
     for (const [id, bus] of this.buses.entries()) {
-      if (bus.isCachedFallback) continue;
-      // Retain up to 10 minutes (600s) so dimmed/inactive buses remain inspectable
+      // Retain up to 30 minutes (1800s) so delayed/dimmed buses remain inspectable
       const ageMs = now - (bus.fixTs || bus.lastSeen);
-      if (ageMs > Math.max(600000, CONFIG.BUS_TTL_MS || 0)) {
+      if (ageMs > 1800000) {
         this.buses.delete(id);
         this.droppedBusIds.add(id);
         removed++;
@@ -1261,9 +1279,8 @@ class BusRadar {
 
     for (const b of this.buses.values()) {
       const ageSec = Math.max(0, Math.floor((now - (b.fixTs || b.lastSeen)) / 1000));
-      if (ageSec > 300 && !b.isCachedFallback) {
-        if (ageSec <= 600) inactiveCount++;
-        continue; // >300s non-fallback excluded from active window
+      if (ageSec > 1800) {
+        continue; // >30m excluded
       }
 
       const plateKey = String(b.plate || b.id).toUpperCase().trim();
@@ -1670,8 +1687,28 @@ class BusRadar {
         }
         return cnt;
       })(),
-      polled5mRouteNos: (() => {
-        const cut = Date.now() - 300000;
+      coverage10m: (() => {
+        const n = Date.now();
+        const cut10m = n - 600000;
+        const cut2h = n - 7200000;
+        let routesPolled10m = 0;
+        let routesWithBuses10m = 0;
+        let longestGap2hActiveSec = 0;
+        for (const t of this.routeLastPolledAt.values()) {
+          if (t >= cut10m) routesPolled10m++;
+        }
+        for (const [rid, ht] of this.routeLastHitAt.entries()) {
+          if (ht >= cut10m) routesWithBuses10m++;
+          if (ht >= cut2h) {
+            const lp = this.routeLastPolledAt.get(rid) || 0;
+            const gap = lp > 0 ? Math.round((n - lp) / 1000) : 0;
+            if (gap > longestGap2hActiveSec) longestGap2hActiveSec = gap;
+          }
+        }
+        return { routesPolled10m, routesWithBuses10m, longestGap2hActiveSec };
+      })(),
+      polled3mRouteNos: (() => {
+        const cut = Date.now() - 180000;
         const set = new Set();
         for (const [rid, t] of this.routeLastPolledAt.entries()) {
           if (t >= cut) {

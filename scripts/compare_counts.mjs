@@ -53,8 +53,8 @@ try {
     })
   ]);
 
-  const polled5mSet = new Set(health.polled5mRouteNos || []);
-  const unpolledRefRoutes = refInfo.routeLabels.filter(r => !polled5mSet.has(r.toUpperCase()));
+  const polled3mSet = new Set(health.polled3mRouteNos || []);
+  const unpolledRefRoutes = refInfo.routeLabels.filter(r => !polled3mSet.has(r.toUpperCase()));
 
   const cb = health.countBreakdown || {};
   const diffs = Object.entries(cb).map(([k, v]) => ({ def: k, count: v, diffFromRef: refInfo.allNum !== null ? v - refInfo.allNum : null }));
@@ -63,6 +63,9 @@ try {
   console.log(JSON.stringify({
     timestamp: new Date().toISOString(),
     reqPerSec: health.requestsPerSec,
+    currentRate: health.currentRate,
+    lastCleanRate: health.lastCleanRate,
+    coverage10m: health.coverage10m,
     backedOffRoutes: health.backedOffRoutesCount,
     cooldown60sAffectedCount: health.cooldown60sAffectedCount,
     breakdown: cb,
@@ -73,8 +76,8 @@ try {
     refAllNum: refInfo.allNum,
     closestDefinition: diffs[0] || null,
     refVisibleRoutesCount: refInfo.routeLabels.length,
-    unpolledInLast5mCount: unpolledRefRoutes.length,
-    unpolledInLast5mSample: unpolledRefRoutes.slice(0, 20)
+    unpolledInLast3mCount: unpolledRefRoutes.length,
+    unpolledInLast3mSample: unpolledRefRoutes.slice(0, 20)
   }, null, 2));
 } finally {
   await browser.close();
