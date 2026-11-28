@@ -627,7 +627,8 @@ export class BusInterpolator {
         track.respawnFadeAt = null;
       }
       const respawnFade = track.respawnFadeAt ? Math.min(1.0, (now - track.respawnFadeAt) / 200) : 1.0;
-      track.opacity = (totalAge > 150 ? 0.5 : 1.0) * respawnFade;
+      const dimThresh = this.liveThresholdSec || 150;
+      track.opacity = (totalAge > dimThresh ? 0.5 : 1.0) * respawnFade;
 
       if (this.isCachedMode || track.isParked || track.isStopped) {
         track.v = 0;

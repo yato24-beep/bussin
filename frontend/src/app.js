@@ -605,7 +605,7 @@ class BussinApp {
     const typeLabel = tc === 'express' ? 'Express' : (tc === 'ac' ? 'Vajra / Vayu Vajra (AC)' : (tc === 'feeder' ? 'Metro Feeder' : 'Ordinary (Standard)'));
     const typeIcon = tc === 'express' ? ICONS.chipExpress : (tc === 'ac' ? ICONS.chipAc : (tc === 'feeder' ? ICONS.chipFeeder : ICONS.busSide));
 
-    const computeCardState = (busData = null, routeData = null) => {
+    const computeCardState = (busData = null, routeData = null, isLoading = false) => {
       const b = this.selectedBus || bus;
       const origin = busData?.origin || routeData?.origin || 'Bengaluru';
       const dest = busData?.destination || routeData?.destination || b.route || 'Terminus';
@@ -618,28 +618,49 @@ class BussinApp {
       const dirBuses = routeData?.liveBuses ? routeData.liveBuses.filter(x => (x.direction || 'UP') === (b.direction || 'UP')).length : liveOnRoute;
       const track = this.map?.interpolator?.busTracks?.get(b.id);
       const busPos = track ? { lat: track.lat, lng: track.lng } : { lat: b.lat, lng: b.lng };
-      const vMs = track ? track.v : (b.speed ? b.speed / 3.6 : 0);
-      const speedKmh = Math.round(vMs * 3.6);
-      const speedState = speedKmh >= 15 ? 'in transit' : (speedKmh >= 3 ? 'slow' : 'stopped');
-      const compass = headingToCompass(track?.heading ?? b.heading ?? 0);
       const fixAgeSec = Math.max(0, Math.round((b.ageSec || 0) + (track ? (performance.now() - track.lastFixReceivedTime) / 1000 : 0)));
       const renderLagSec = track && Number.isFinite(track.renderLagSec) ? Math.max(0, Math.round(track.renderLagSec)) : fixAgeSec;
-      const isStaleGps = fixAgeSec > 150;
+
+      // Speed strictly from two latest REAL fixes (or upstream speed), NEVER from interpolator; unavailable if age > 90s
+      let realSpeedKmH = null;
+      const buf = track?.fixBuffer || [];
+      if (buf.length >= 2) {
+        const f0 = buf[buf.length - 2];
+        const f1 = buf[buf.length - 1];
+        const dtFix = (f1.ts - f0.ts) / 1000;
+        if (dtFix >= 1 && dtFix <= 300) {
+          realSpeedKmH = Math.round((haversineM(f0.lat, f0.lng, f1.lat, f1.lng) / dtFix) * 3.6);
+        }
+      }
+      if (realSpeedKmH === null && Number.isFinite(b.speed) && b.speed >= 0 && buf.length >= 1) {
+        realSpeedKmH = Math.round(b.speed);
+      }
+      const speedUnavailable = fixAgeSec > 90 || realSpeedKmH === null;
+      const speedKmh = speedUnavailable ? 0 : realSpeedKmH;
+      const vMs = speedUnavailable ? 0 : (speedKmh / 3.6);
+      const speedState = speedKmh >= 15 ? 'in transit' : (speedKmh >= 3 ? 'slow' : 'stopped');
+      const compass = headingToCompass(track?.heading ?? b.heading ?? 0);
+      const isDelayed = fixAgeSec > (this.lastBackendCounts?.liveThresholdSec || 150);
+      const isStaleGps = fixAgeSec > 90;
       const isStopped = !isStaleGps && (track?.isStopped || false);
       const isWaiting = !isStaleGps && !isStopped && Boolean(track?.isWaitingUpdate);
       const stoppedSec = track?.stoppedSince ? Math.max(0, Math.round((performance.now() - track.stoppedSince) / 1000)) : 0;
       const stoppedDurStr = stoppedSec >= 60 ? `${Math.round(stoppedSec / 60)}m` : `${stoppedSec}s`;
-      const clientEta = computeNextStopAndEta(busPos, stops, vMs);
+      const clientEta = computeNextStopAndEta(busPos, stops, vMs > 0 ? vMs : 4.5);
       const nearStop = stops.find(s => haversineM(busPos.lat, busPos.lng, s.lat, s.lng) <= 60);
       const stopStateLabel = nearStop ? `At stop ${nearStop.name}` : (stoppedSec >= 10 ? `At signal · ${stoppedDurStr}` : `Stopped · ${stoppedDurStr}`);
       const isTripDone = stops.length > 1 && clientEta.nextStopIdx === stops.length - 1 && clientEta.remainingDistM < 60;
-      const nextStopName = isTripDone ? 'At terminus (trip completed)' : (clientEta.nextStopName || b.nextStop || busData?.trip?.nextstop || (stops[0]?.name) || 'Next stop unavailable');
+      const nextStopName = isTripDone
+        ? 'At terminus (trip completed)'
+        : (b.dirUnclear
+            ? 'Next stop unclear'
+            : (clientEta.nextStopName || b.nextStop || busData?.trip?.nextstop || (stops[0]?.name) || (isLoading ? 'Loading next stop...' : 'Next stop unavailable')));
       const rawEta = b.eta || busData?.trip?.eta || '';
       const etaDisplay = isTripDone ? 'Completed' : formatEtaDisplayIst(rawEta, clientEta, isStopped);
       const departures = routeData?.departures || [];
       return {
         b, origin, stops, otherDir, otherStops, otherDest, dirDest, dirBuses,
-        speedKmh, speedState, compass, fixAgeSec, renderLagSec, isStaleGps, isStopped, isWaiting,
+        speedKmh, speedUnavailable, speedState, compass, fixAgeSec, renderLagSec, isDelayed, isStaleGps, isStopped, isWaiting,
         stopStateLabel, clientEta, isTripDone, nextStopName, etaDisplay, departures
       };
     };
@@ -655,8 +676,8 @@ class BussinApp {
       }
     };
 
-    const patchCard = (busData = null, routeData = null) => {
-      const st = computeCardState(busData, routeData);
+    const patchCard = (busData = null, routeData = null, isLoading = false) => {
+      const st = computeCardState(busData, routeData, isLoading);
       const prefixKey = `${st.b.id}:${st.b.routeParentId || 0}:${st.b.direction || 'UP'}:`;
       const skeletonKey = `${prefixKey}${st.stops.length}:${st.departures.length}:${this.lang}`;
       const sameBusAndDir = this._busCardSkeletonKey && this._busCardSkeletonKey.startsWith(prefixKey) && document.getElementById('bus-card-root');
@@ -677,14 +698,14 @@ class BussinApp {
       if (speedEl) {
         const nextColor = st.isStaleGps ? 'var(--text-muted)' : (st.speedKmh >= 10 ? 'var(--speed-healthy)' : 'var(--text-primary)');
         if (speedEl.style.color !== nextColor) speedEl.style.color = nextColor;
-        const speedKey = st.isStaleGps
-          ? `stale:${Math.max(2, Math.round(st.fixAgeSec / 60))}`
+        const speedKey = st.speedUnavailable
+          ? `unavail:${Math.max(1, Math.round(st.fixAgeSec / 60))}`
           : (st.isStopped ? `stopped:${st.stopStateLabel}` : `move:${st.speedKmh}:${st.isWaiting ? `wait:${st.fixAgeSec}` : st.speedState}`);
         if (speedEl.dataset.speedKey !== speedKey) {
           speedEl.dataset.speedKey = speedKey;
-          if (st.isStaleGps) {
-            setText('bus-card-speed-main', `No recent GPS (${Math.max(2, Math.round(st.fixAgeSec / 60))} min ago)`);
-            setText('bus-card-speed-sub', '');
+          if (st.speedUnavailable) {
+            setText('bus-card-speed-main', 'Speed unavailable');
+            setText('bus-card-speed-sub', st.fixAgeSec > 90 ? ` (last seen ${Math.max(1, Math.round(st.fixAgeSec / 60))} min ago)` : '');
             const mainEl = document.getElementById('bus-card-speed-main');
             if (mainEl && mainEl.style.fontSize !== '12px') mainEl.style.fontSize = '12px';
           } else if (st.isStopped) {
@@ -889,13 +910,19 @@ class BussinApp {
       ? this._selectedBusDetails.data
       : null;
 
-    patchCard(cachedBusData, cachedRouteData);
+    patchCard(cachedBusData, cachedRouteData, !cachedRouteData);
     if (skipFetch && cachedRouteData) return;
 
     try {
+      const fetchRouteWithRetry = async (rp) => {
+        if (!rp) return null;
+        const first = await api.getRouteDetails(rp).catch(() => null);
+        if (first && (first.upStops?.length || first.downStops?.length)) return first;
+        return api.getRouteDetails(rp).catch(() => first);
+      };
       const [busData, routeData] = await Promise.all([
         api.getBusDetails(bus.id),
-        cachedRouteData ? Promise.resolve(cachedRouteData) : (bus.routeParentId ? api.getRouteDetails(bus.routeParentId).catch(() => null) : Promise.resolve(null))
+        cachedRouteData ? Promise.resolve(cachedRouteData) : fetchRouteWithRetry(bus.routeParentId)
       ]);
       this._selectedBusDetails = { id: bus.id, data: busData };
       if (routeData) {
@@ -903,7 +930,7 @@ class BussinApp {
         this._selectedBusRouteDataParentId = bus.routeParentId;
       }
       if (this.selectedBus?.id === bus.id && this.currentTab === 'bus') {
-        patchCard(busData, routeData);
+        patchCard(busData, routeData, false);
       }
     } catch {}
   }
@@ -1240,6 +1267,9 @@ class BussinApp {
         this.cachedAgeSec = data.cachedAgeSec || 0;
 
         const isCached = this.radarStatus === 'cached';
+        if (this.map?.interpolator && data.counts?.liveThresholdSec) {
+          this.map.interpolator.liveThresholdSec = data.counts.liveThresholdSec;
+        }
         this.map.updateBuses(data.buses, this.activeFilter, data.dropped || [], data.serverTs || data.ts, isCached);
         this.syncUnifiedCounts(false);
         if (this.drawerOpen && this.currentTab === 'routes' && !this.selectedRoute) {
