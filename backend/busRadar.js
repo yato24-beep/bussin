@@ -2,6 +2,7 @@ import fs from 'fs';
 import { CONFIG } from './config.js';
 import { bmtc } from './bmtcClient.js';
 import { routeStore } from './routeStore.js';
+import { gtfsLookup } from './gtfsLookup.js';
 import { priorityLane } from './priorityLane.js';
 import { classifyBusType, BUS_TYPES } from './routeClassifier.js';
 import { routePathService } from './routePathService.js';
