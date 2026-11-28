@@ -32,10 +32,16 @@ class BusRadar {
     this.routeHourlyStats = new Map(); // routeId -> { [hour]: { h, p } }
 
     // Adaptive concurrency (4..8) & polite request budget (<= 16 req/s; 10% trickle when idle > 5m)
-    this.activeConcurrency = 18;
-    this.maxConcurrency = 24;
-    this.minConcurrency = 8;
-    this.maxReqPerSec = 24;
+    this.activeConcurrency = 6;
+    this.maxConcurrency = 10;
+    this.minConcurrency = 2;
+    this.maxReqPerSec = Number(CONFIG.POLLER_MAX_REQ_PER_SEC || 10);
+    this.effectiveReqPerSec = this.maxReqPerSec;
+    this.circuitState = 'CLOSED'; // CLOSED | OPEN | HALF_OPEN
+    this.circuitBackoffIdx = 0;
+    this.outageSinceTs = null;
+    this.recentOutcomes = []; // { isEmpty, hadLiveRecently }
+    this.consecutiveTrunkEmpty = 0;
     this.lastViewerPollAt = Date.now();
     this.watchedRoutesSet = new Set();
     this.latencyWindow = []; // last 120 SearchByRouteDetails_v4 durations (ms)
@@ -125,10 +131,6 @@ class BusRadar {
         // Only load snapshot if it was saved from genuine earlier live polls
         if (data.isGenuineLive === true && typeof data.timestamp === 'number' && Array.isArray(data.buses) && data.buses.length > 0) {
           const now = Date.now();
-          if (now - data.timestamp > 5 * 60 * 1000) {
-            console.log(`[BusRadar] Discarding stale snapshot (${Math.round((now - data.timestamp) / 1000)}s > 300s).`);
-            return;
-          }
           this.snapshotTimestamp = data.timestamp;
           for (const b of data.buses) {
             this.buses.set(b[0], {
@@ -469,10 +471,61 @@ class BusRadar {
 
   canMakeRequest() {
     const now = Date.now();
+    if (this.circuitState === 'OPEN') {
+      return false;
+    }
     const isIdle = (now - this.lastViewerPollAt) > 5 * 60 * 1000;
-    const budget = isIdle ? Math.max(1, Math.round(this.maxReqPerSec * 0.1)) : this.maxReqPerSec;
+    const cap = Math.min(this.maxReqPerSec, this.effectiveReqPerSec || this.maxReqPerSec);
+    const budget = isIdle ? Math.max(1, Math.round(cap * 0.1)) : cap;
     const recent = this.pollTimestamps.filter(ts => now - ts <= 1000).length;
     return recent < budget;
+  }
+
+  recordCircuitOutcome(routeId, details, count) {
+    const now = Date.now();
+    const isEmpty = count === 0 && (details?.issuccess === false || details?.msg === 'Data not found');
+    const meta = this.routeLiveMeta.get(routeId);
+    const hadLiveRecently = Boolean(meta && (now - (meta.lastSeenAt || 0)) <= 300000);
+    const isTrunk = Boolean(meta && meta.count >= 5);
+
+    this.recentOutcomes.push({ isEmpty, hadLiveRecently });
+    if (this.recentOutcomes.length > 100) this.recentOutcomes.shift();
+
+    if (isTrunk) {
+      if (isEmpty) this.consecutiveTrunkEmpty++;
+      else this.consecutiveTrunkEmpty = 0;
+    }
+
+    if (this.circuitState === 'HALF_OPEN') {
+      if (count > 0) {
+        this.effectiveReqPerSec = Math.max(2, Math.floor((this.effectiveReqPerSec || this.maxReqPerSec) / 2));
+        this.circuitState = 'CLOSED';
+        this.circuitBackoffIdx = 0;
+        this.outageSinceTs = null;
+        this.consecutiveTrunkEmpty = 0;
+        this.recentOutcomes = [];
+        console.log(`[BusRadar] CIRCUIT CLOSED: upstream recovered, resuming at ${this.effectiveReqPerSec} req/s.`);
+      } else {
+        const stepsMs = [60000, 120000, 300000, 600000, 1200000];
+        this.circuitBackoffIdx = Math.min(stepsMs.length - 1, this.circuitBackoffIdx + 1);
+        const waitMs = stepsMs[this.circuitBackoffIdx];
+        this.circuitState = 'OPEN';
+        this.backoffUntil = now + waitMs;
+        console.warn(`[BusRadar] CIRCUIT OPEN (probe empty): backing off for ${Math.round(waitMs / 60000)} min.`);
+      }
+      return;
+    }
+
+    const recentLive = this.recentOutcomes.filter(o => o.hadLiveRecently);
+    const emptyLiveShare = recentLive.length >= 20 ? (recentLive.filter(o => o.isEmpty).length / recentLive.length) : 0;
+    if (this.circuitState === 'CLOSED' && (emptyLiveShare > 0.5 || this.consecutiveTrunkEmpty >= 5)) {
+      const stepsMs = [60000, 120000, 300000, 600000, 1200000];
+      const waitMs = stepsMs[this.circuitBackoffIdx];
+      this.circuitState = 'OPEN';
+      this.backoffUntil = now + waitMs;
+      if (!this.outageSinceTs) this.outageSinceTs = now;
+      console.warn(`[BusRadar] CIRCUIT OPEN: emptyLiveShare=${Math.round(emptyLiveShare * 100)}%, consecTrunkEmpty=${this.consecutiveTrunkEmpty}. Pausing all polling for ${Math.round(waitMs / 60000)} min.`);
+    }
   }
 
   async workerLoop(workerId) {
@@ -486,12 +539,27 @@ class BusRadar {
         await new Promise(r => setTimeout(r, 400));
         continue;
       }
+      if (this.circuitState === 'OPEN') {
+        if (Date.now() >= this.backoffUntil && workerId === 0) {
+          this.circuitState = 'HALF_OPEN';
+          console.log('[BusRadar] CIRCUIT HALF_OPEN: probing upstream with 1 request...');
+        } else {
+          await new Promise(r => setTimeout(r, 500));
+          continue;
+        }
+      }
+      if (this.circuitState === 'HALF_OPEN' && workerId !== 0) {
+        await new Promise(r => setTimeout(r, 500));
+        continue;
+      }
       if (Date.now() < this.backoffUntil || !this.canMakeRequest()) {
         await new Promise(r => setTimeout(r, 120));
         continue;
       }
 
-      const task = this.getNextRouteToPoll(workerId);
+      const task = this.circuitState === 'HALF_OPEN'
+        ? { routeId: 1066, isCold: false } // Probe known trunk route 500-D
+        : this.getNextRouteToPoll(workerId);
       if (!task || !task.routeId) {
         await new Promise(r => setTimeout(r, 1000));
         continue;
@@ -512,6 +580,7 @@ class BusRadar {
         }
         const count = await this.extractBusesFromRouteDetails(routeId, details);
         if (count === 0) this.emptyResponsesCount++;
+        this.recordCircuitOutcome(routeId, details, count);
         const prevPolledAt = this.routeLastPolledAt.get(routeId);
         const pollNow = Date.now();
         this.routeLastPolledAt.set(routeId, pollNow);
@@ -926,7 +995,7 @@ class BusRadar {
           if (a > maxAgeSec) maxAgeSec = a;
         }
       }
-      this.routeLiveMeta.set(routeParentId, { count: busesFoundOnRoute, allParked, maxAgeSec });
+      this.routeLiveMeta.set(routeParentId, { count: busesFoundOnRoute, allParked, maxAgeSec, lastSeenAt: now });
     }
     return busesFoundOnRoute;
   }
@@ -1044,9 +1113,9 @@ class BusRadar {
 
     for (const b of this.buses.values()) {
       const ageSec = Math.max(0, Math.floor((now - (b.fixTs || b.lastSeen)) / 1000));
-      if (b.isOnDuty === false || ageSec > 300) {
+      if (b.isOnDuty === false || (ageSec > 300 && !b.isCachedFallback)) {
         if (ageSec <= 600) inactiveCount++;
-        continue; // Off-duty or >300s hidden by default
+        continue; // Off-duty or >300s non-fallback hidden by default
       }
 
       const plateKey = String(b.plate || b.id).toUpperCase().trim();
@@ -1111,33 +1180,36 @@ class BusRadar {
     const hasLivePolls = this.lastSuccessfulPoll > 0;
     const stalenessSec = hasLivePolls ? Math.floor((now - this.lastSuccessfulPoll) / 1000) : uptimeSec;
     const cachedAgeSec = this.snapshotTimestamp > 0 ? Math.floor((now - this.snapshotTimestamp) / 1000) : stalenessSec;
-    const isUpstreamOffline = hasLivePolls ? (stalenessSec > 90) : (uptimeSec > 30);
     const isUsingCached = liveCount === 0 && cachedCount > 0;
+    const isUpstreamOffline = this.circuitState === 'OPEN' || (hasLivePolls ? (stalenessSec > 90 && liveCount === 0) : (uptimeSec > 30 && liveCount === 0));
 
     let status = 'live';
     if (this.buses.size < 20 && uptimeSec < 30 && !isUsingCached) {
       status = 'warming';
-    } else if (isUsingCached) {
-      status = 'cached';
     } else if (isUpstreamOffline) {
       status = 'upstream_offline';
+    } else if (isUsingCached) {
+      status = 'cached';
     }
 
     const liveTotal = standardCount + acCount + expressCount + feederCount;
+    const displayTotal = liveTotal > 0 ? liveTotal : busesArray.length;
     const payload = {
       serverTs: now,
       ts: now,
       status,
       stale: status !== 'live' && status !== 'warming',
+      outageSinceTs: this.outageSinceTs || (this.snapshotTimestamp > 0 ? this.snapshotTimestamp : null),
       isCached: isUsingCached,
-      cachedAgeSec: isUsingCached ? cachedAgeSec : 0,
+      cachedAgeSec: (isUsingCached || isUpstreamOffline) ? cachedAgeSec : 0,
       upstreamOffline: isUpstreamOffline,
       stalenessSec,
-      total: liveTotal,
+      total: displayTotal,
       unverifiedCount,
-      inViewCount: hasBbox ? inViewCount : liveTotal,
+      inViewCount: hasBbox ? inViewCount : displayTotal,
       counts: {
-        all: liveTotal,
+        all: displayTotal,
+        stale: status !== 'live' && status !== 'warming',
         delayed: delayedCount,
         inactive: inactiveCount,
         liveThresholdSec: LIVE_AGE_SEC,
@@ -1366,6 +1438,8 @@ class BusRadar {
     return {
       activeBuses: liveAll,
       busesFixLt20s,
+      circuitState: this.circuitState,
+      effectiveReqPerSec: this.effectiveReqPerSec,
       emptyResponsesCount: this.emptyResponsesCount,
       errorPayloadsCount: this.errorPayloadsCount,
       decisionCounts: this.decisionCounts,

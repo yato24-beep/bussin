@@ -1271,7 +1271,24 @@ class BussinApp {
         this.radarStatus = data.status || (data.isCached ? 'cached' : (data.upstreamOffline ? 'upstream_offline' : 'live'));
         this.cachedAgeSec = data.cachedAgeSec || 0;
 
-        const isCached = this.radarStatus === 'cached';
+        const isCached = this.radarStatus === 'cached' || this.radarStatus === 'upstream_offline';
+        let outBanner = document.getElementById('upstream-outage-banner');
+        if (isCached && data.buses.length > 0) {
+          if (!outBanner) {
+            outBanner = document.createElement('div');
+            outBanner.id = 'upstream-outage-banner';
+            outBanner.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:59;background:#B45309;color:#FFFFFF;padding:8px 16px;border-radius:999px;font-size:12px;font-weight:700;box-shadow:0 4px 14px rgba(0,0,0,0.22);pointer-events:none;';
+            document.body.appendChild(outBanner);
+          }
+          const sinceTs = data.outageSinceTs || (Date.now() - (this.cachedAgeSec || 0) * 1000);
+          const istDate = new Date(sinceTs + 5.5 * 3600 * 1000);
+          const hhmm = `${String(istDate.getUTCHours()).padStart(2, '0')}:${String(istDate.getUTCMinutes()).padStart(2, '0')}`;
+          const agoMin = Math.max(1, Math.round((Date.now() - sinceTs) / 60000));
+          outBanner.textContent = `BMTC live data unavailable since ${hhmm} (last update ${agoMin} min ago)`;
+          outBanner.style.display = 'block';
+        } else if (outBanner) {
+          outBanner.style.display = 'none';
+        }
         if (this.map?.interpolator && data.counts?.liveThresholdSec) {
           this.map.interpolator.liveThresholdSec = data.counts.liveThresholdSec;
         }
