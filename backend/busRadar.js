@@ -6,6 +6,7 @@ import { gtfsLookup } from './gtfsLookup.js';
 import { priorityLane } from './priorityLane.js';
 import { classifyBusType, BUS_TYPES } from './routeClassifier.js';
 import { routePathService } from './routePathService.js';
+import { roadMatcher } from './roadMatcher.js';
 import { parseBmtcTimestamp } from './timeUtils.js';
 import crypto from 'crypto';
 import zlib from 'zlib';
@@ -100,6 +101,7 @@ class BusRadar {
     this.isPolling = true;
 
     this.loadSnapshot();
+    roadMatcher.init();
     routePathService.preloadParentGeoms(routeStore, gtfsLookup);
     this.initAdaptiveQueues();
     this.startPriorityLoop();
@@ -806,17 +808,50 @@ class BusRadar {
                   lookahead: []
                 });
 
-        // Phase 2: if fix is >60 m from its route polyline, hold at last good s instead of drawing off-road (e.g. in a lake)
-        if (!projection.isSnapped && projection.perpDist > 60 && existing && existing.isSnapped && existing.routeParentId === routeParentId) {
-          projection = {
-            ...projection,
-            lat: existing.lat,
-            lng: existing.lng,
-            s: existing.s,
-            heading: existing.heading,
-            direction: existing.direction,
-            isOffRoute: true
-          };
+        // Detour detection: >= 2 consecutive fixes > 60m from route polyline -> tag "Detour" and drop polyline prior;
+        // automatically rejoin when a fix returns within <= 60m.
+        const isOffRouteNow = !projection.isSnapped || projection.perpDist > 60;
+        const isNewFix = !existing || existing.isCachedFallback || fixTs > existing.fixTs;
+        const consecutiveOffRouteFixes = isOffRouteNow
+          ? ((existing?.consecutiveOffRouteFixes || 0) + (isNewFix ? 1 : 0))
+          : 0;
+        const isDetour = consecutiveOffRouteFixes >= 2 || (Boolean(existing?.isDetour) && isOffRouteNow);
+        const useRoutePrior = !isDetour && Boolean(cachedPaths);
+
+        // Road matching against local OSM Bengaluru road graph (cached per (busId, prevTs, currTs))
+        let roadMatch = existing?.lastRoadMatch || null;
+        if (roadMatcher.loaded && (isNewFix || !roadMatch)) {
+          const prevF = fixHist.length >= 2 ? fixHist[fixHist.length - 2] : null;
+          const currF = fixHist[fixHist.length - 1];
+          let priorFn = null;
+          if (useRoutePrior) {
+            const pPath = (validatedDir === 'DOWN' ? cachedPaths.downPath : cachedPaths.upPath) || cachedPaths.upPath;
+            if (pPath) {
+              priorFn = (la, ln) => routePathService.projectToCorridor(pPath, la, ln, null)?.perpDist ?? 999;
+            }
+          }
+          roadMatch = roadMatcher.matchFixPair({
+            busId: id,
+            prevFix: prevF ? { lat: prevF.lat, lng: prevF.lng, ts: prevF.ts } : null,
+            currFix: { lat: currF.lat, lng: currF.lng, ts: currF.ts },
+            routePriorCheck: priorFn
+          });
+        }
+
+        // Live fixes are the truth: prefer OSM road-matched position, else route-snapped, else raw GPS
+        const finalLat = (roadMatch && roadMatch.roadDistM <= 65 && roadMatch.snapLat) ? roadMatch.snapLat : projection.lat;
+        const finalLng = (roadMatch && roadMatch.roadDistM <= 65 && roadMatch.snapLng) ? roadMatch.snapLng : projection.lng;
+        let matchedPath = null;
+        if (roadMatch?.matched && Array.isArray(roadMatch.pathCoords) && roadMatch.pathCoords.length >= 2) {
+          const pts = roadMatch.pathCoords;
+          if (pts.length <= 24) {
+            matchedPath = pts;
+          } else {
+            matchedPath = [pts[0]];
+            const step = (pts.length - 1) / 22;
+            for (let k = 1; k < 22; k++) matchedPath.push(pts[Math.round(k * step)]);
+            matchedPath.push(pts[pts.length - 1]);
+          }
         }
 
         // Noise rule: reject fix implying > 90 km/h (25 m/s) or jump > 500 m without plausible interval
@@ -908,6 +943,10 @@ class BusRadar {
           }
         }
 
+        const finalHeading = (speedMs >= 0.5 && roadMatch?.heading != null)
+          ? roadMatch.heading
+          : (speedMs < 0.5 && existing?.heading != null ? existing.heading : projection.heading);
+
         const busRecord = {
           id,
           plate,
@@ -915,11 +954,11 @@ class BusRadar {
           routeParentId,
           routeId: targetRouteId,
           direction: projection.direction,
-          lat: projection.lat,
-          lng: projection.lng,
+          lat: finalLat,
+          lng: finalLng,
           rawLat,
           rawLng,
-          heading: projection.heading,
+          heading: finalHeading,
           speed,
           speedMs,
           typeCode: typeClassification.code,
@@ -940,7 +979,13 @@ class BusRadar {
           isVerified: projection.isVerified,
           unverifiedReason,
           isOffRoute: missingGeom ? false : projection.isOffRoute,
-          isSnapped: projection.isSnapped,
+          isDetour,
+          consecutiveOffRouteFixes,
+          lowConfidence: Boolean(roadMatch?.lowConfidence),
+          matchedPath,
+          roadDistM: roadMatch?.roadDistM ?? 999,
+          lastRoadMatch: roadMatch,
+          isSnapped: projection.isSnapped || Boolean(roadMatch?.matched),
           isRunning: item.tripposition === 1 || item.stopCoveredStatus === 1,
           tripposition: item.tripposition !== undefined ? Number(item.tripposition) : 1,
           isOnDuty: item.tripposition === undefined || item.tripposition === null ? true : Number(item.tripposition) === 1,
@@ -1170,7 +1215,11 @@ class BusRadar {
         b.isSnapped ? 1 : 0,
         b.typeClass || 'standard',
         b.subFamily || 'std',
-        b.dirUnclear ? 1 : 0
+        b.dirUnclear ? 1 : 0,
+        b.isDetour ? 1 : 0,
+        b.lowConfidence ? 1 : 0,
+        b.matchedPath || null,
+        b.roadDistM ?? 999
       ]);
     }
 
@@ -1505,6 +1554,17 @@ class BusRadar {
       activeConcurrency: this.activeConcurrency,
       cpuSecPerMin: this.cpuSecPerMin,
       polylineCacheSize: routePathService.dirPathCache.size,
+      roadMatchStats: (() => {
+        const rm = roadMatcher.getStats();
+        const dists = [];
+        for (const b of this.buses.values()) {
+          if (b.isOnDuty !== false && Number.isFinite(b.roadDistM) && b.roadDistM < 999) dists.push(b.roadDistM);
+        }
+        dists.sort((a, b) => a - b);
+        const roadDistP50M = dists.length ? dists[Math.floor(dists.length * 0.5)] : null;
+        const roadDistP95M = dists.length ? dists[Math.floor(dists.length * 0.95)] : null;
+        return { ...rm, roadDistP50M, roadDistP95M };
+      })(),
       latencyP50Ms: latMetrics.p50,
       latencyP95Ms: latMetrics.p95,
       requestsPerSec: latMetrics.reqPerSec,

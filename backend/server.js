@@ -6,6 +6,7 @@ import { CONFIG } from './config.js';
 import { bmtc } from './bmtcClient.js';
 import { routeStore } from './routeStore.js';
 import { busRadar } from './busRadar.js';
+import { roadMatcher } from './roadMatcher.js';
 import { priorityLane } from './priorityLane.js';
 import { rateLimiter, mapRateLimiter } from './rateLimiter.js';
 import { createMapProxyRouter, mapProxyService } from './mapProxy.js';
@@ -400,7 +401,20 @@ app.get('/api/directions', async (req, res) => {
   }
 });
 
-// 9. GET /health
+// 9. GET /api/road-distance (for detour ETA calculation)
+app.get('/api/road-distance', (req, res) => {
+  const fromLat = parseFloat(req.query.fromLat);
+  const fromLng = parseFloat(req.query.fromLng);
+  const toLat = parseFloat(req.query.toLat);
+  const toLng = parseFloat(req.query.toLng);
+  if ([fromLat, fromLng, toLat, toLng].some(isNaN)) {
+    return res.status(400).json({ error: 'Invalid coordinates' });
+  }
+  const distanceM = roadMatcher.shortestRoadDistance(fromLat, fromLng, toLat, toLng);
+  res.json({ distanceM });
+});
+
+// 10. GET /health
 // Fast and cheap for uptime monitors with complete sweep and adaptive tier telemetry
 app.get('/health', (req, res) => {
   const stats = busRadar.getStats();

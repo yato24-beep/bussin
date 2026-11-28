@@ -510,9 +510,28 @@ export class BusInterpolator {
           continue;
         }
 
+        const isDetour = b[23] === 1;
+        const lowConfidence = b[24] === 1;
+        const matchedPath = Array.isArray(b[25]) && b[25].length >= 2 ? b[25] : null;
         const maxAllowedMs = Math.max(0.5, realSpeedMs * 1.15);
         const minDurForRealSpeedMs = (dispDistM / maxAllowedMs) * 1000;
         track.maxAllowedSpeedMs = Math.min(MAX_SPEED_MS, maxAllowedMs);
+        track.isDetour = isDetour;
+        track.lowConfidence = lowConfidence;
+
+        if (lowConfidence) {
+          // Gap > 60s or ambiguous road match: hold at newest fix instead of guessing a path
+          track.lat = newLat;
+          track.lng = newLng;
+          track.s = packetS;
+          track.interpFixMonoT = fixMonoT;
+          track.glideFrom = null;
+          track.glideTo = null;
+          track.isWaitingUpdate = true;
+          track.segT = 1.0;
+          continue;
+        }
+
         track.glideFrom = prevDisplayed;
         track.glideTo = {
           lat: newLat,
@@ -520,7 +539,8 @@ export class BusInterpolator {
           s: packetS,
           monoT: fixMonoT,
           direction,
-          isSnapped
+          isSnapped,
+          matchedPath
         };
         track.glideStartAt = now;
         track.glideDurMs = Math.round(Math.max(realGapMs, minDurForRealSpeedMs));
@@ -646,8 +666,41 @@ export class BusInterpolator {
             targetV = 0;
           } else {
             const directM = haversineMeters(f0.lat, f0.lng, f1.lat, f1.lng);
+            const hasMatchedRoad = Array.isArray(f1.matchedPath) && f1.matchedPath.length >= 2;
             const canPoly = f0.isSnapped && f1.isSnapped && f0.direction === f1.direction && corridor && corridor.points?.length >= 2 && f1.s >= f0.s && (f1.s - f0.s) <= 1800 && (f1.s - f0.s) <= (directM * 1.35 + 30);
-            if (canPoly) {
+            if (hasMatchedRoad) {
+              const mPts = f1.matchedPath;
+              if (!f1._matchedCum) {
+                const cum = new Float64Array(mPts.length);
+                for (let k = 1; k < mPts.length; k++) {
+                  cum[k] = cum[k - 1] + haversineMeters(mPts[k - 1][0], mPts[k - 1][1], mPts[k][0], mPts[k][1]);
+                }
+                f1._matchedCum = cum;
+                f1._matchedTotal = cum[mPts.length - 1];
+              }
+              const tot = f1._matchedTotal;
+              if (tot > 0.5) {
+                const targetD = u * tot;
+                let seg = 0;
+                while (seg < mPts.length - 2 && f1._matchedCum[seg + 1] < targetD) seg++;
+                const pA = mPts[seg];
+                const pB = mPts[seg + 1] || pA;
+                const segLen = f1._matchedCum[seg + 1] - f1._matchedCum[seg];
+                const ptT = segLen > 0 ? Math.max(0, Math.min(1, (targetD - f1._matchedCum[seg]) / segLen)) : 0;
+                nextLat = pA[0] + ptT * (pB[0] - pA[0]);
+                nextLng = pA[1] + ptT * (pB[1] - pA[1]);
+                const dy = (pB[0] - pA[0]) * METERS_PER_LAT;
+                const dx = (pB[1] - pA[1]) * METERS_PER_LNG;
+                if (Math.abs(dx) > 0.05 || Math.abs(dy) > 0.05) {
+                  track.heading = (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
+                }
+                targetV = tot / (durMs / 1000);
+              } else {
+                nextLat = f1.lat;
+                nextLng = f1.lng;
+                targetV = 0;
+              }
+            } else if (canPoly) {
               const targetS = f0.s + u * (f1.s - f0.s);
               track.s = targetS;
               const points = corridor.points;

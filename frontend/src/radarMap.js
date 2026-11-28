@@ -1164,7 +1164,11 @@ export class RadarMap {
           fixTs: b[18] || 0,
           isSnapped: b[19] === 1,
           typeClass: b[20] || 'standard',
-          dirUnclear: b[22] === 1
+          dirUnclear: b[22] === 1,
+          isDetour: b[23] === 1,
+          lowConfidence: b[24] === 1,
+          matchedPath: Array.isArray(b[25]) ? b[25] : null,
+          roadDistM: b[26] ?? 999
         });
       }
     }

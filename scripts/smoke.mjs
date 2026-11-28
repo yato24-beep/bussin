@@ -118,6 +118,7 @@ async function main() {
     emptyShare1m,
     circuitState: health.circuitState,
     polylineCacheSize: health.polylineCacheSize,
+    roadMatchStats: health.roadMatchStats || null,
     screenshot: SCREENSHOT_PATH,
     uiCheck
   };

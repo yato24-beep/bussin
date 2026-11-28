@@ -613,7 +613,9 @@ class BussinApp {
       const liveOnRoute = busData?.routeBusesCount || routeData?.liveBuses?.length || 1;
       const dirBuses = routeData?.liveBuses ? routeData.liveBuses.filter(x => (x.direction || 'UP') === (b.direction || 'UP')).length : liveOnRoute;
       const track = this.map?.interpolator?.busTracks?.get(b.id);
-      const busPos = track ? { lat: track.lat, lng: track.lng } : { lat: b.lat, lng: b.lng };
+      const busPos = track
+        ? { lat: track.lat, lng: track.lng, s: track.s, matchedPath: b.matchedPath }
+        : { lat: b.lat, lng: b.lng, s: b.s, matchedPath: b.matchedPath };
       const fixAgeSec = Math.max(0, Math.round((b.ageSec || 0) + (track ? (performance.now() - track.lastFixReceivedTime) / 1000 : 0)));
       const renderLagSec = track && Number.isFinite(track.renderLagSec) ? Math.max(0, Math.round(track.renderLagSec)) : fixAgeSec;
 
@@ -642,18 +644,41 @@ class BussinApp {
       const isWaiting = !isStaleGps && !isStopped && Boolean(track?.isWaitingUpdate);
       const stoppedSec = track?.stoppedSince ? Math.max(0, Math.round((performance.now() - track.stoppedSince) / 1000)) : 0;
       const stoppedDurStr = stoppedSec >= 60 ? `${Math.round(stoppedSec / 60)}m` : `${stoppedSec}s`;
-      const clientEta = computeNextStopAndEta(busPos, stops, vMs > 0 ? vMs : 4.5);
+
+      // Use cached matched road distance when detouring
+      const isDetour = Boolean(b.isDetour);
+      const detourKey = `${b.id}:${b.fixTs || 0}`;
+      const overrideNextDistM = (isDetour && this._detourRoadDistCache?.key === detourKey) ? this._detourRoadDistCache.distM : null;
+      const clientEta = computeNextStopAndEta(busPos, stops, vMs > 0 ? vMs : 4.5, { isDetour, overrideNextDistM });
+      if (isDetour && stops[clientEta.nextStopIdx] && this._detourRoadDistCache?.key !== detourKey && !this._detourRoadDistInFlight) {
+        this._detourRoadDistInFlight = true;
+        const ns = stops[clientEta.nextStopIdx];
+        fetch(`/api/road-distance?fromLat=${busPos.lat}&fromLng=${busPos.lng}&toLat=${ns.lat}&toLng=${ns.lng}`)
+          .then(r => r.ok ? r.json() : null)
+          .then(d => {
+            if (d && Number.isFinite(d.distanceM)) {
+              this._detourRoadDistCache = { key: detourKey, distM: d.distanceM };
+            }
+          })
+          .catch(() => {})
+          .finally(() => { this._detourRoadDistInFlight = false; });
+      }
+
       const nearStop = stops.find(s => haversineM(busPos.lat, busPos.lng, s.lat, s.lng) <= 60);
       const stopStateLabel = nearStop ? `At stop ${nearStop.name}` : (stoppedSec >= 10 ? `At signal · ${stoppedDurStr}` : `Stopped · ${stoppedDurStr}`);
       const isTripDone = stops.length > 1 && clientEta.nextStopIdx === stops.length - 1 && clientEta.remainingDistM < 60;
       const nextStopName = isTripDone
         ? 'At terminus (trip completed)'
-        : (b.dirUnclear
+        : (b.dirUnclear && !isDetour
             ? 'Next stop unclear'
             : (clientEta.nextStopName || b.nextStop || busData?.trip?.nextstop || (stops[0]?.name) || (isLoading ? 'Loading next stop...' : 'Next stop unavailable')));
       const rawEta = b.eta || busData?.trip?.eta || '';
-      const etaDisplay = isTripDone ? 'Completed' : formatEtaDisplayIst(rawEta, clientEta, isStopped);
+      const baseEtaDisplay = isTripDone ? 'Completed' : (clientEta.etaRangeStr ? `${clientEta.etaRangeStr}` : formatEtaDisplayIst(rawEta, clientEta, isStopped));
       const departures = routeData?.departures || [];
+      const schedNote = (!isTripDone && departures.length > 0 && departures[0]?.time) ? ` · sched ${departures[0].time}` : '';
+      const etaDisplay = isDetour
+        ? `${baseEtaDisplay}${schedNote} · Detour — ETA less certain`
+        : `${baseEtaDisplay}${schedNote}`;
       return {
         b, origin, stops, otherDir, otherStops, otherDest, dirDest, dirBuses,
         speedKmh, speedUnavailable, speedState, compass, fixAgeSec, renderLagSec, isDelayed, isStaleGps, isStopped, isWaiting,
@@ -681,7 +706,7 @@ class BussinApp {
         buildSkeleton(st, routeData, skeletonKey);
       }
 
-      setText('bus-card-towards', st.b.dirUnclear ? 'Direction unclear' : `Towards ${st.dirDest}`);
+      setText('bus-card-towards', (st.b.dirUnclear && !st.b.isDetour) ? 'Direction unclear' : `Towards ${st.dirDest}${st.b.isDetour ? ' · Detour' : ''}`);
       setText('bus-card-origin', `From ${st.origin}`);
       setText('bus-card-stops-live', `${st.stops.length || '--'} stops · ${st.dirBuses} live towards ${st.dirDest}`);
       setText('bus-card-next-stop', st.nextStopName);
