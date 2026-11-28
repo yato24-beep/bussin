@@ -119,6 +119,8 @@ class RouteStore {
   }
 
   saveStopsToDisk() {
+    if (this._savingStops) return;
+    this._savingStops = true;
     try {
       this.ensureDataDir();
       const list = [];
@@ -131,8 +133,12 @@ class RouteStore {
           routes: Array.from(s.routes)
         });
       }
-      fs.writeFileSync(CONFIG.STOPS_CACHE_FILE, JSON.stringify(list), 'utf-8');
-    } catch {}
+      fs.promises.writeFile(CONFIG.STOPS_CACHE_FILE, JSON.stringify(list), 'utf-8')
+        .catch(() => {})
+        .finally(() => { this._savingStops = false; });
+    } catch {
+      this._savingStops = false;
+    }
   }
 
   saveToDisk() {

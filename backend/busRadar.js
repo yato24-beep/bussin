@@ -67,8 +67,7 @@ class BusRadar {
     this.errorCount = 0;
     this.httpStatusCounts = { s429: 0, s403: 0, s5xx: 0 };
     this.liveRoutes = new Set();
-    this.liveList = [];
-    this.liveIndex = 0;
+    this.routeLiveMeta = new Map(); // routeParentId -> { count, allParked, maxAgeSec }
     this.demotedRoutes = new Map(); // routeParentId -> demotedAtMs
     this.demotedQueue = [];
     this.demotedIndex = 0;
@@ -414,19 +413,27 @@ class BusRadar {
       return { routeId: this.coldQueue[this.coldQueueIndex++], isCold: true };
     }
 
-    // 4. Interleave liveRoutes (~83%) and hotRoutes (~17%) so live buses stay fresh (low p90) AND hot routes never starve
-    const useLive = this.liveRoutes.size >= 20 && (this.totalPollCount % 6 !== 5);
-    if (useLive) {
-      if (!this.liveList || this.liveIndex >= this.liveList.length) {
-        this.liveList = Array.from(this.liveRoutes).sort((a, b) => this.getRouteHourProb(b, hour) - this.getRouteHourProb(a, hour));
-        this.liveIndex = 0;
+    // 4. Value-based polling: priority = liveBuses * secSinceLastPoll * (allParked ? 0.25 : 1) * (hasStaleGt60 ? 2.5 : 1)
+    if (this.liveRoutes.size >= 20 && (this.totalPollCount % 6 !== 5)) {
+      let bestRid = null;
+      let bestScore = -1;
+      for (const rid of this.liveRoutes) {
+        const last = this.watchedRouteLastPolled.get(rid) || 0;
+        const secSince = Math.max(1, (now - last) / 1000);
+        if (secSince < 8) continue;
+        const meta = this.routeLiveMeta.get(rid);
+        const cnt = meta?.count || 1;
+        const parkedMult = meta?.allParked ? 0.25 : 1.0;
+        const staleBoost = (meta?.maxAgeSec || 0) > 60 ? 2.5 : 1.0;
+        const score = cnt * secSince * parkedMult * staleBoost;
+        if (score > bestScore) {
+          bestScore = score;
+          bestRid = rid;
+        }
       }
-      while (this.liveIndex < this.liveList.length) {
-        const rid = this.liveList[this.liveIndex++];
-        const parkedUntil = this.parkedRoutesUntil.get(rid) || 0;
-        if (parkedUntil > now) continue;
-        this.watchedRouteLastPolled.set(rid, now);
-        return { routeId: rid, isCold: false };
+      if (bestRid !== null) {
+        this.watchedRouteLastPolled.set(bestRid, now);
+        return { routeId: bestRid, isCold: false };
       }
     }
 
@@ -592,27 +599,39 @@ class BusRadar {
         const id = Number(item.vehicleid || item.vehicleId);
         if (!id) continue;
 
-        const plate = String(item.vehiclenumber || item.busno || item.vehicle_no || item.vehicleregno || `BMTC-${id}`).trim();
         const rawLat = parseFloat(item.centerlat || item.centerLat || item.currlatitude || item.latitude);
         const rawLng = parseFloat(item.centerlong || item.centerLong || item.currlongitude || item.longitude);
-
         if (isNaN(rawLat) || isNaN(rawLng) || rawLat === 0 || rawLng === 0) continue;
         // Karnataka bounding box
         if (rawLat < 11.5 || rawLat > 18.5 || rawLng < 74.0 || rawLng > 78.6) continue;
 
+        const rawTs = item.lastrefreshon || item.gpstime || item.packet_time || item.calltime || item.lastupdated || item.time || item.recorded_time;
+        const existing = this.buses.get(id);
+
+        // CPU fast-path BEFORE parseBmtcTimestamp & classifyBusType when fix & position unchanged
+        if (existing && !existing.isCachedFallback && existing.routeParentId === routeParentId && rawTs && rawTs === existing.rawTs &&
+            Math.abs(rawLat - existing.rawLat) < 0.00002 && Math.abs(rawLng - existing.rawLng) < 0.00002) {
+          existing.lastSeen = now;
+          existing.ageAtPollSec = Math.max(0, Math.round((now - existing.fixTs) / 1000));
+          busesFoundOnRoute++;
+          continue;
+        }
+
+        const plate = String(item.vehiclenumber || item.busno || item.vehicle_no || item.vehicleregno || `BMTC-${id}`).trim();
         const rawHeading = parseInt(item.heading || 0, 10);
         const rawSpeed = Math.max(0, parseInt(item.speed || item.currentspeed || 0, 10));
         const serviceType = item.servicetype || item.serviceType || item.webservicetype || '';
         const serviceTypeId = item.servicetypeid || item.serviceTypeId || 0;
         const routeNo = item.routeno || defaultRouteNo;
-        const typeClassification = classifyBusType(serviceType, routeNo, plate, serviceTypeId);
+        const typeClassification = (existing && existing.routeParentId === routeParentId && existing.serviceTypeId === Number(serviceTypeId || 0) && existing.typeCode)
+          ? { code: existing.typeCode, name: existing.typeName, typeCode: existing.typeClass, subFamily: existing.subFamily, source: existing.classSource, isExpress: existing.isExpress, isAC: existing.isAC, isFeeder: existing.isFeeder, isStandard: existing.isStandard }
+          : classifyBusType(serviceType, routeNo, plate, serviceTypeId);
 
         const nextStop = item.nextstop || item.nextStop || item.currentstop || '';
         const eta = item.eta || item.sch_arrivaltime || '';
 
         // Extract upstream fix timestamp (BMTC uses lastrefreshon: "DD-MM-YYYY HH:MM:SS" IST)
         let fixTs = now;
-        const rawTs = item.lastrefreshon || item.gpstime || item.packet_time || item.calltime || item.lastupdated || item.time || item.recorded_time;
         if (rawTs) {
           const parsed = parseBmtcTimestamp(rawTs);
           if (!isNaN(parsed) && parsed > 0) {
@@ -620,8 +639,6 @@ class BusRadar {
           }
         }
 
-        // Previous bus record if known
-        const existing = this.buses.get(id);
         const movedFromExisting = existing ? haversineMeters(existing.rawLat, existing.rawLng, rawLat, rawLng) : 999;
 
         // Fast path: identical upstream fix & position -> skip 5 polyline projections + object allocation
@@ -845,6 +862,7 @@ class BusRadar {
           perpDist: Math.round(projection.perpDist),
           lookahead: projection.lookahead,
           fixTs,
+          rawTs: rawTs || '',
           fixHist,
           dirLockedByMovement,
           dirUnclear,
@@ -877,6 +895,16 @@ class BusRadar {
 
     if (busesFoundOnRoute > 0) {
       this.cachedCompactResponse = null;
+      let allParked = true;
+      let maxAgeSec = 0;
+      for (const b of this.buses.values()) {
+        if (b.routeParentId === routeParentId && (now - (b.fixTs || b.lastSeen)) <= 300000) {
+          if ((now - (b.stationarySince || now)) < 60000 && (b.speed || 0) >= 2) allParked = false;
+          const a = Math.round((now - (b.fixTs || b.lastSeen)) / 1000);
+          if (a > maxAgeSec) maxAgeSec = a;
+        }
+      }
+      this.routeLiveMeta.set(routeParentId, { count: busesFoundOnRoute, allParked, maxAgeSec });
     }
     return busesFoundOnRoute;
   }
@@ -887,9 +915,9 @@ class BusRadar {
 
     for (const [id, bus] of this.buses.entries()) {
       if (bus.isCachedFallback) continue;
-      // Prune only on age (> 5 minutes since lastrefreshon), never on upstream errors
+      // Retain up to 10 minutes (600s) so dimmed/inactive buses remain inspectable
       const ageMs = now - (bus.fixTs || bus.lastSeen);
-      if (ageMs > CONFIG.BUS_TTL_MS) {
+      if (ageMs > Math.max(600000, CONFIG.BUS_TTL_MS || 0)) {
         this.buses.delete(id);
         this.droppedBusIds.add(id);
         removed++;
@@ -987,19 +1015,24 @@ class BusRadar {
 
     const subCounts = { all: 0, exp: 0, ring: 0, g: 0, kbs: 0 };
     const rpSorted = this.routePollIntervals.length ? [...this.routePollIntervals].sort((a, b) => a - b) : [];
-    const rp90 = rpSorted.length ? rpSorted[Math.min(rpSorted.length - 1, Math.floor(rpSorted.length * 0.9))] : 120;
-    const LIVE_AGE_SEC = Math.max(150, Math.min(240, rp90 + 45));
+    const rp95 = rpSorted.length ? rpSorted[Math.min(rpSorted.length - 1, Math.floor(rpSorted.length * 0.95))] : 120;
+    const LIVE_AGE_SEC = Math.max(150, Math.min(240, rp95 + 30));
+    let delayedCount = 0;
+    let inactiveCount = 0;
 
     for (const b of this.buses.values()) {
-      if (b.isOnDuty === false) continue; // Off-duty buses (tripposition !== 1) hidden by default
       const ageSec = Math.max(0, Math.floor((now - (b.fixTs || b.lastSeen)) / 1000));
-      if (ageSec > 300) continue; // >300s hidden; 150-300s sent for dimmed display only
+      if (b.isOnDuty === false || ageSec > 300) {
+        if (ageSec <= 600) inactiveCount++;
+        continue; // Off-duty or >300s hidden by default
+      }
 
       const plateKey = String(b.plate || b.id).toUpperCase().trim();
       if (seenPlates.has(plateKey)) continue; // Deduplicated by plate & vehicleId
       seenPlates.add(plateKey);
 
       const isLive = ageSec <= LIVE_AGE_SEC;
+      if (!isLive) delayedCount++;
       if (isLive) {
         // Mutually exclusive 4-category counts over live (<=150s) deduped fleet
         if (b.typeClass === 'express') {
@@ -1083,6 +1116,9 @@ class BusRadar {
       inViewCount: hasBbox ? inViewCount : liveTotal,
       counts: {
         all: liveTotal,
+        delayed: delayedCount,
+        inactive: inactiveCount,
+        liveThresholdSec: LIVE_AGE_SEC,
         standard: standardCount,
         ac: acCount,
         express: expressCount,
