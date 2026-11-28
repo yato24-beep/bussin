@@ -29,7 +29,9 @@ class BusRadar {
     this.activeRoutes = [];
     this.activeRouteSet = new Set();
     this.routeMissCount = new Map();
-    this.routeBackoffUntil = new Map(); // routeParentId -> backoffUntilMs ("Data not found" 300s cooldown)
+    this.routeBackoffUntil = new Map(); // routeParentId -> backoffUntilMs (60s if active in last hour, 180s otherwise)
+    this.routeLastHitAt = new Map(); // routeParentId -> lastHitMs
+    this.cooldown60sRoutes = new Set();
     this.routeHourlyStats = new Map(); // routeId -> { [hour]: { h, p } }
 
     // Adaptive concurrency (4..8) & polite request budget (<= 16 req/s; 10% trickle when idle > 5m)
@@ -408,8 +410,10 @@ class BusRadar {
       }
     }
 
-    // 2. Single priority queue: (live buses last seen on route) * (seconds since last poll)
-    // "Data not found" routes are backed off for 300s (never forgotten).
+    // 2. Every 10th poll, check the oldest backed-off route at a low steady rate (~1 req/s) instead of skipping
+    const checkBackedOff = (this.totalPollCount % 10 === 0);
+
+    // 3. Single priority queue: (live buses last seen on route) * (seconds since last poll)
     let bestRid = null;
     let bestScore = -1;
     let fallbackRid = null;
@@ -426,14 +430,16 @@ class BusRadar {
       }
 
       const backoffUntil = this.routeBackoffUntil.get(rid) || 0;
-      if (backoffUntil > now) continue;
+      if (!checkBackedOff && backoffUntil > now) continue;
 
       const secSince = last === 0 ? 180 : Math.max(1, (now - last) / 1000);
       if (secSince < 8) continue;
 
       const meta = this.routeLiveMeta.get(rid);
       const liveCount = meta?.count || 0;
-      const baseWeight = liveCount > 0 ? liveCount : (0.5 + this.getRouteHourProb(rid, hour));
+      const hs = this.routeHourlyStats.get(rid)?.[hour];
+      const hasHourHit = hs && hs.h > 0;
+      const baseWeight = liveCount > 0 ? liveCount * 2.5 : (hasHourHit ? 1.5 : 0.4);
       const parkedMult = meta?.allParked ? 0.35 : 1.0;
       const score = baseWeight * secSince * parkedMult;
 
@@ -592,6 +598,7 @@ class BusRadar {
 
         if (count > 0) {
           this.liveRoutes.add(routeId);
+          this.routeLastHitAt.set(routeId, pollNow);
           this.routeBackoffUntil.delete(routeId);
           this.routeMissCount.set(routeId, 0);
         } else {
@@ -607,8 +614,10 @@ class BusRadar {
             this.liveRoutes.delete(routeId);
             const misses = (this.routeMissCount.get(routeId) || 0) + 1;
             this.routeMissCount.set(routeId, misses);
-            if (details?.issuccess === false || details?.msg === 'Data not found' || misses >= 3) {
-              this.routeBackoffUntil.set(routeId, pollNow + 300000);
+            if (details?.issuccess === false || details?.msg === 'Data not found' || misses >= 1) {
+              const hitLastHour = (this.routeLastHitAt.get(routeId) || 0) >= pollNow - 3600000;
+              if (hitLastHour) this.cooldown60sRoutes.add(routeId);
+              this.routeBackoffUntil.set(routeId, pollNow + (hitLastHour ? 60000 : 180000));
             }
           }
         }
@@ -1156,15 +1165,15 @@ class BusRadar {
     const subCounts = { all: 0, exp: 0, ring: 0, g: 0, kbs: 0 };
     const rpSorted = this.routePollIntervals.length ? [...this.routePollIntervals].sort((a, b) => a - b) : [];
     const rp95 = rpSorted.length ? rpSorted[Math.min(rpSorted.length - 1, Math.floor(rpSorted.length * 0.95))] : 120;
-    const LIVE_AGE_SEC = Math.max(150, Math.min(240, rp95 + 30));
+    const LIVE_AGE_SEC = 300;
     let delayedCount = 0;
     let inactiveCount = 0;
 
     for (const b of this.buses.values()) {
       const ageSec = Math.max(0, Math.floor((now - (b.fixTs || b.lastSeen)) / 1000));
-      if (b.isOnDuty === false || (ageSec > 300 && !b.isCachedFallback)) {
+      if (ageSec > 300 && !b.isCachedFallback) {
         if (ageSec <= 600) inactiveCount++;
-        continue; // Off-duty or >300s non-fallback hidden by default
+        continue; // >300s non-fallback excluded from active window
       }
 
       const plateKey = String(b.plate || b.id).toUpperCase().trim();
@@ -1172,7 +1181,7 @@ class BusRadar {
       seenPlates.add(plateKey);
 
       const isLive = ageSec <= LIVE_AGE_SEC;
-      if (!isLive) delayedCount++;
+      if (!isLive || b.isOnDuty === false) delayedCount++;
       if (isLive) {
         // Mutually exclusive 4-category counts over live (<=150s) deduped fleet
         if (b.typeClass === 'express') {
@@ -1544,6 +1553,7 @@ class BusRadar {
       liveRoutesCount: this.liveRoutes.size,
       activeRoutesCount: this.activeRoutes.length,
       backedOffRoutesCount: this.routeBackoffUntil.size,
+      cooldown60sAffectedCount: this.cooldown60sRoutes.size,
       routePollP50Sec: pct(rpSorted, 0.5),
       routePollP90Sec: pct(rpSorted, 0.9),
       routePollP99Sec: pct(rpSorted, 0.99),
@@ -1567,6 +1577,44 @@ class BusRadar {
           if (t >= cut) cnt++;
         }
         return cnt;
+      })(),
+      polled5mRouteNos: (() => {
+        const cut = Date.now() - 300000;
+        const set = new Set();
+        for (const [rid, t] of this.routeLastPolledAt.entries()) {
+          if (t >= cut) {
+            const r = routeStore.getRoute(rid);
+            if (r?.routeNo) set.add(r.routeNo.toUpperCase());
+          }
+        }
+        return Array.from(set);
+      })(),
+      countBreakdown: (() => {
+        const nNow = Date.now();
+        let raw = 0, validCoords = 0, deduped = 0, onDuty = 0;
+        let ageLe120 = 0, ageLe300 = 0, ageLe600 = 0;
+        let allAgeLe120 = 0, allAgeLe300 = 0, allAgeLe600 = 0;
+        const seen = new Set();
+        for (const b of this.buses.values()) {
+          raw++;
+          if (!Number.isFinite(b.lat) || !Number.isFinite(b.lng) || b.lat < 12 || b.lat > 14 || b.lng < 76.5 || b.lng > 78.5) continue;
+          validCoords++;
+          const pk = String(b.plate || b.id).toUpperCase().trim();
+          if (seen.has(pk)) continue;
+          seen.add(pk);
+          deduped++;
+          const a = Math.max(0, Math.floor((nNow - (b.fixTs || b.lastSeen)) / 1000));
+          if (a <= 120) allAgeLe120++;
+          if (a <= 300) allAgeLe300++;
+          if (a <= 600) allAgeLe600++;
+          if (b.isOnDuty !== false) {
+            onDuty++;
+            if (a <= 120) ageLe120++;
+            if (a <= 300) ageLe300++;
+            if (a <= 600) ageLe600++;
+          }
+        }
+        return { raw, validCoords, deduped, onDuty, ageLe120, ageLe300, ageLe600, allAgeLe120, allAgeLe300, allAgeLe600 };
       })(),
       busesFreshLt60s: (() => {
         const cut = Date.now() - 60000;

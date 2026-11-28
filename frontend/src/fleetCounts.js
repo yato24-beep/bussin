@@ -24,8 +24,8 @@ export function computeFleetCounts(tracksIterable, activeFilter = 'all', bounds 
       continue;
     }
     const totalAge = (track.ageSec || 0) + Math.max(0, (now - (track.lastFixReceivedTime || now)) / 1000);
-    // Unified live threshold = 150s; 150-300s shown dimmed, excluded from live count
-    if (totalAge > 150) continue;
+    // Unified 300s (5m) headline window matching /api/buses
+    if (totalAge > 300) continue;
 
     const pk = String(track.plate || track.id).toUpperCase().trim();
     if (seenPlates.has(pk)) continue;
