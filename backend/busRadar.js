@@ -65,6 +65,9 @@ class BusRadar {
     this.routesPolledInSweep = 0;
     this.totalPollCount = 0;
     this.errorCount = 0;
+    this.emptyResponsesCount = 0;
+    this.errorPayloadsCount = 0;
+    this.decisionCounts = { accepted: 0, fastPath: 0, notNewer: 0, invalidCoords: 0, deduped: 0 };
     this.httpStatusCounts = { s429: 0, s403: 0, s5xx: 0 };
     this.liveRoutes = new Set();
     this.routeLiveMeta = new Map(); // routeParentId -> { count, allParked, maxAgeSec }
@@ -111,7 +114,7 @@ class BusRadar {
       this.droppedBusIds.clear();
     }, 30000);
 
-    console.log(`[BusRadar] Started adaptive bus radar with ${this.activeConcurrency}..${this.maxConcurrency} adaptive workers.`);
+    console.log(`[BusRadar] Started adaptive bus radar | concurrency=${this.minConcurrency}..${this.maxConcurrency} (start=${this.activeConcurrency}) reqPerSecCap=${this.maxReqPerSec} scheduler=value_priority+hot+demoted+cold`);
   }
 
   loadSnapshot() {
@@ -122,6 +125,10 @@ class BusRadar {
         // Only load snapshot if it was saved from genuine earlier live polls
         if (data.isGenuineLive === true && typeof data.timestamp === 'number' && Array.isArray(data.buses) && data.buses.length > 0) {
           const now = Date.now();
+          if (now - data.timestamp > 5 * 60 * 1000) {
+            console.log(`[BusRadar] Discarding stale snapshot (${Math.round((now - data.timestamp) / 1000)}s > 300s).`);
+            return;
+          }
           this.snapshotTimestamp = data.timestamp;
           for (const b of data.buses) {
             this.buses.set(b[0], {
@@ -413,8 +420,9 @@ class BusRadar {
       return { routeId: this.coldQueue[this.coldQueueIndex++], isCold: true };
     }
 
-    // 4. Value-based polling: priority = liveBuses * secSinceLastPoll * (allParked ? 0.25 : 1) * (hasStaleGt60 ? 2.5 : 1)
-    if (this.liveRoutes.size >= 20 && (this.totalPollCount % 6 !== 5)) {
+    // 4. Value-based polling: while liveRoutes < 500 (cold start), split 50/50 with hotRoutes; once warmed, 83% liveRoutes
+    const liveGate = this.liveRoutes.size < 500 ? (this.totalPollCount % 2 === 0) : (this.totalPollCount % 6 !== 5);
+    if (this.liveRoutes.size >= 20 && liveGate) {
       let bestRid = null;
       let bestScore = -1;
       for (const rid of this.liveRoutes) {
@@ -499,7 +507,11 @@ class BusRadar {
         if (this.latencyWindow.length > 120) this.latencyWindow.shift();
         this.pollTimestamps.push(Date.now());
 
+        if (details?.issuccess === false || (details?.responsecode && details.responsecode !== 200)) {
+          this.errorPayloadsCount++;
+        }
         const count = await this.extractBusesFromRouteDetails(routeId, details);
+        if (count === 0) this.emptyResponsesCount++;
         const prevPolledAt = this.routeLastPolledAt.get(routeId);
         const pollNow = Date.now();
         this.routeLastPolledAt.set(routeId, pollNow);
@@ -601,9 +613,15 @@ class BusRadar {
 
         const rawLat = parseFloat(item.centerlat || item.centerLat || item.currlatitude || item.latitude);
         const rawLng = parseFloat(item.centerlong || item.centerLong || item.currlongitude || item.longitude);
-        if (isNaN(rawLat) || isNaN(rawLng) || rawLat === 0 || rawLng === 0) continue;
+        if (isNaN(rawLat) || isNaN(rawLng) || rawLat === 0 || rawLng === 0) {
+          this.decisionCounts.invalidCoords++;
+          continue;
+        }
         // Karnataka bounding box
-        if (rawLat < 11.5 || rawLat > 18.5 || rawLng < 74.0 || rawLng > 78.6) continue;
+        if (rawLat < 11.5 || rawLat > 18.5 || rawLng < 74.0 || rawLng > 78.6) {
+          this.decisionCounts.invalidCoords++;
+          continue;
+        }
 
         const rawTs = item.lastrefreshon || item.gpstime || item.packet_time || item.calltime || item.lastupdated || item.time || item.recorded_time;
         const existing = this.buses.get(id);
@@ -613,6 +631,7 @@ class BusRadar {
             Math.abs(rawLat - existing.rawLat) < 0.00002 && Math.abs(rawLng - existing.rawLng) < 0.00002) {
           existing.lastSeen = now;
           existing.ageAtPollSec = Math.max(0, Math.round((now - existing.fixTs) / 1000));
+          this.decisionCounts.fastPath++;
           busesFoundOnRoute++;
           continue;
         }
@@ -820,6 +839,8 @@ class BusRadar {
           else if (projection.perpDist > 5000) unverifiedReason = 'at_depot_terminal';
           else unverifiedReason = 'distance_gt_50m';
         }
+        const missingGeom = unverifiedReason === 'missing_geometry';
+        if (missingGeom) dirUnclear = true;
 
         const busRecord = {
           id,
@@ -852,7 +873,7 @@ class BusRadar {
           eta: String(eta).trim(),
           isVerified: projection.isVerified,
           unverifiedReason,
-          isOffRoute: projection.isOffRoute,
+          isOffRoute: missingGeom ? false : projection.isOffRoute,
           isSnapped: projection.isSnapped,
           isRunning: item.tripposition === 1 || item.stopCoveredStatus === 1,
           tripposition: item.tripposition !== undefined ? Number(item.tripposition) : 1,
@@ -871,6 +892,7 @@ class BusRadar {
         };
 
         this.buses.set(id, busRecord);
+        this.decisionCounts.accepted++;
         busesFoundOnRoute++;
       }
     };
@@ -1334,11 +1356,19 @@ class BusRadar {
       this.lastCpuSampleAt = nowMs;
     }
 
+    if (this.totalPollCount > 200 && liveAll === 0 && !this._warnedZeroLive) {
+      this._warnedZeroLive = true;
+      console.error(`[BusRadar] CRITICAL SELF-CHECK: pollCount=${this.totalPollCount} but activeBuses=0! emptyResponses=${this.emptyResponsesCount}, errorPayloads=${this.errorPayloadsCount}, decisions=${JSON.stringify(this.decisionCounts)}`);
+    }
+
     const latMetrics = this.getLatencyMetrics();
     const rpSorted = [...this.routePollIntervals].sort((a, b) => a - b);
     return {
       activeBuses: liveAll,
       busesFixLt20s,
+      emptyResponsesCount: this.emptyResponsesCount,
+      errorPayloadsCount: this.errorPayloadsCount,
+      decisionCounts: this.decisionCounts,
       liveRoutesCount: this.liveRoutes.size,
       tierCounts: {
         live: this.liveRoutes.size,

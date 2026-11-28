@@ -89,7 +89,7 @@ function cleanAndDedupePoints(rawPoints) {
 }
 
 class RoutePathService {
-  constructor(maxCachedRoutes = 400) {
+  constructor(maxCachedRoutes = 3000) {
     this.schemaVersion = 'v2';
     this.maxCachedRoutes = maxCachedRoutes;
     this.dirPathCache = new Map(); // "v2:dir:<routeId>" -> processedPath
@@ -106,6 +106,15 @@ class RoutePathService {
     try {
       if (fs.existsSync(SHAPES_CACHE_FILE)) {
         this.diskShapes = JSON.parse(fs.readFileSync(SHAPES_CACHE_FILE, 'utf8')) || {};
+        let preloaded = 0;
+        for (const [idStr, pts] of Object.entries(this.diskShapes)) {
+          if (preloaded >= this.maxCachedRoutes) break;
+          if (Array.isArray(pts) && pts.length >= 2) {
+            this.dirPathCache.set(`${this.schemaVersion}:dir:${Number(idStr)}`, this.buildProcessedPath(pts, 0));
+            preloaded++;
+          }
+        }
+        console.log(`[RoutePathService] Preloaded ${preloaded} polylines from route_shapes_cache.json.`);
       }
     } catch { this.diskShapes = {}; }
   }
