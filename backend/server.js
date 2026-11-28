@@ -436,6 +436,14 @@ app.get('/', (req, res) => {
   });
 });
 
+process.on('uncaughtException', (err) => {
+  console.error('[BMTC-Backend] Uncaught Exception:', err?.stack || err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[BMTC-Backend] Unhandled Rejection:', reason?.stack || reason);
+});
+
 const port = CONFIG.PORT;
 app.listen(port, '0.0.0.0', async () => {
   console.log(`[BMTC-Backend] Server running on http://0.0.0.0:${port}`);

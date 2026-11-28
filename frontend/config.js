@@ -14,6 +14,9 @@ function resolveApiBaseUrl() {
   }
 
   if (typeof window !== 'undefined' && window.location) {
+    if (window.location.port === '5173') {
+      return ''; // Use Vite dev proxy (/api -> :3001, /health -> :3001)
+    }
     const hostname = window.location.hostname;
     return `http://${hostname}:3001`;
   }

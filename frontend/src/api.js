@@ -42,8 +42,11 @@ class ApiService {
   }
 
   async fetchBuses(bbox = null, since = null, zoom = null) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 6000);
     try {
-      const url = new URL(`${this.baseUrl}/api/buses`);
+      const origin = (typeof window !== 'undefined' && window.location) ? window.location.origin : 'http://localhost:5173';
+      const url = this.baseUrl ? new URL(`${this.baseUrl}/api/buses`) : new URL('/api/buses', origin);
       if (bbox) url.searchParams.set('bbox', bbox);
       if (since) url.searchParams.set('since', since);
       if (zoom !== null && zoom !== undefined) url.searchParams.set('zoom', String(Number(zoom).toFixed(2)));
@@ -53,7 +56,8 @@ class ApiService {
         headers['If-None-Match'] = this.lastETag;
       }
 
-      const res = await fetch(url.toString(), { headers });
+      const res = await fetch(url.toString(), { headers, signal: controller.signal });
+      clearTimeout(timeoutId);
 
       if (res.status === 304 && this.lastCachedBuses) {
         return { notModified: true, ...this.lastCachedBuses };
@@ -95,6 +99,7 @@ class ApiService {
       this.lastCachedBuses = data;
       return data;
     } catch (err) {
+      clearTimeout(timeoutId);
       if (!err.type) {
         err.type = 'backend_unreachable';
       }

@@ -1258,8 +1258,13 @@ class BussinApp {
       const data = await api.fetchBuses(bbox, null, zoom);
 
       if (data && Array.isArray(data.buses)) {
+        const wasUnreachable = this.pollFailureCount >= 2 || this.errorState === 'backend_unreachable';
         this.errorState = null;
         this.pollFailureCount = 0;
+        if (this.map?.interpolator) this.map.interpolator.isServerUnreachable = false;
+        const banner = document.getElementById('server-unreachable-banner');
+        if (banner) banner.style.display = 'none';
+        if (wasUnreachable) this.updateStatusDisplay();
         this.currentBuses = data.buses;
         this.lastBackendCounts = data.counts || null;
         this.lastUpdateTime = Date.now();
@@ -1301,8 +1306,21 @@ class BussinApp {
     } catch (err) {
       this.errorState = err.type || 'backend_unreachable';
       this.pollFailureCount = (this.pollFailureCount || 0) + 1;
-      const backoffMs = Math.min(20000, Math.round(3000 * Math.pow(1.5, Math.min(4, this.pollFailureCount))));
-      console.warn(`[App] Poll failed (${this.errorState}), retrying in ${backoffMs}ms`);
+      if (this.pollFailureCount >= 2) {
+        if (this.map?.interpolator) this.map.interpolator.isServerUnreachable = true;
+        api.lastETag = null; // Force full state rebuild when server recovers
+        let banner = document.getElementById('server-unreachable-banner');
+        if (!banner) {
+          banner = document.createElement('div');
+          banner.id = 'server-unreachable-banner';
+          banner.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:60;background:#991B1B;color:#FFFFFF;padding:8px 16px;border-radius:999px;font-size:12px;font-weight:700;box-shadow:0 4px 14px rgba(0,0,0,0.25);pointer-events:none;';
+          document.body.appendChild(banner);
+        }
+        banner.textContent = "Can't reach server — retrying";
+        banner.style.display = 'block';
+      }
+      const backoffMs = Math.min(15000, Math.round(3000 * Math.pow(1.5, Math.min(4, this.pollFailureCount))));
+      console.warn(`[App] Poll failed (${this.errorState}, #${this.pollFailureCount}), retrying in ${backoffMs}ms`);
       this.updateStatusDisplay();
       this.scheduleNextPoll(backoffMs);
     }
