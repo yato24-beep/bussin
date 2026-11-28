@@ -34,6 +34,7 @@ export const CONFIG = {
   BUS_TTL_MS: 300 * 1000, // 5 minutes TTL
   ROUTES_CACHE_FILE: path.join(__dirname, 'data', 'routes_cache.json'),
   STOPS_CACHE_FILE: path.join(__dirname, 'data', 'stops_cache.json'),
+  ROUTE_STOPS_CACHE_FILE: path.join(__dirname, 'data', 'route_stops_cache.json'),
   ACTIVE_ROUTES_FILE: path.join(__dirname, 'data', 'active_routes.json'),
   SEED_ROUTES_FILE: path.join(__dirname, 'data', 'seed_routes.json'),
   ROUTE_HOURLY_FILE: path.join(__dirname, 'data', 'route_hourly_stats.json'),

@@ -78,35 +78,47 @@ export function computeNextStopAndEta(busPos, stops = [], speedMs = 0) {
     cumStops[i] = distM;
   }
 
-  // Find closest stop to bus's displayed position
-  let closestIdx = 0;
-  let minD = Infinity;
-  for (let i = 0; i < stops.length; i++) {
-    const d = haversineM(busPos.lat, busPos.lng, stops[i].lat, stops[i].lng);
-    if (d < minD) {
-      minD = d;
-      closestIdx = i;
+  // Find next stop from s along polyline if available, else closestIdx by haversine
+  let nextIdx = -1;
+  if (Number.isFinite(busPos.s) && busPos.s > 0) {
+    for (let i = 0; i < stops.length; i++) {
+      const stopS = Number.isFinite(stops[i].s) ? stops[i].s : cumStops[i];
+      if (stopS > busPos.s + 15) {
+        nextIdx = i;
+        break;
+      }
     }
+    if (nextIdx === -1) nextIdx = stops.length - 1;
   }
 
-  // Next stop is closestIdx if > 40m away and ahead, otherwise closestIdx + 1 (clamped to last stop)
-  let nextIdx = closestIdx;
-  if (minD < 40 && closestIdx < stops.length - 1) {
-    nextIdx = closestIdx + 1;
-  } else if (closestIdx < stops.length - 1) {
-    // Check if bus is already past closestIdx toward closestIdx + 1
-    const dNext = haversineM(busPos.lat, busPos.lng, stops[closestIdx + 1].lat, stops[closestIdx + 1].lng);
-    const segLen = haversineM(stops[closestIdx].lat, stops[closestIdx].lng, stops[closestIdx + 1].lat, stops[closestIdx + 1].lng);
-    if (segLen > 10 && dNext < segLen && minD > 20) {
+  if (nextIdx === -1) {
+    let closestIdx = 0;
+    let minD = Infinity;
+    for (let i = 0; i < stops.length; i++) {
+      const d = haversineM(busPos.lat, busPos.lng, stops[i].lat, stops[i].lng);
+      if (d < minD) {
+        minD = d;
+        closestIdx = i;
+      }
+    }
+
+    nextIdx = closestIdx;
+    if (minD < 40 && closestIdx < stops.length - 1) {
       nextIdx = closestIdx + 1;
+    } else if (closestIdx < stops.length - 1) {
+      const dNext = haversineM(busPos.lat, busPos.lng, stops[closestIdx + 1].lat, stops[closestIdx + 1].lng);
+      const segLen = haversineM(stops[closestIdx].lat, stops[closestIdx].lng, stops[closestIdx + 1].lat, stops[closestIdx + 1].lng);
+      if (segLen > 10 && dNext < segLen && minD > 20) {
+        nextIdx = closestIdx + 1;
+      }
     }
   }
 
   const nextStop = stops[nextIdx];
   const remDistM = Math.max(0, haversineM(busPos.lat, busPos.lng, nextStop.lat, nextStop.lng));
 
-  // Smoothed speed (clamp 3.5..15.5 m/s, ~12.6..55.8 km/h; fallback 5.5 m/s ~ 20 km/h urban BMTC)
-  const vMs = speedMs >= 1.5 ? Math.max(3.5, Math.min(15.5, speedMs)) : 5.5;
+  // Moving speed with 8 km/h (2.22 m/s) floor, fallback 5.5 m/s (~20 km/h)
+  const vMs = speedMs >= 0.6 ? Math.max(2.22, Math.min(15.5, speedMs)) : 5.5;
   const DWELL_SEC = 15;
 
   const stopEtas = new Array(stops.length).fill(null);

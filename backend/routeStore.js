@@ -76,6 +76,22 @@ class RouteStore {
         }
       }
 
+      if (CONFIG.ROUTE_STOPS_CACHE_FILE && fs.existsSync(CONFIG.ROUTE_STOPS_CACHE_FILE)) {
+        const rawRouteStops = JSON.parse(fs.readFileSync(CONFIG.ROUTE_STOPS_CACHE_FILE, 'utf-8'));
+        if (rawRouteStops && typeof rawRouteStops === 'object') {
+          for (const [pidStr, dirs] of Object.entries(rawRouteStops)) {
+            const pid = Number(pidStr);
+            if (pid && dirs) {
+              this.routeStops.set(pid, {
+                up: Array.isArray(dirs.up) ? dirs.up : [],
+                down: Array.isArray(dirs.down) ? dirs.down : []
+              });
+            }
+          }
+          console.log(`[RouteStore] Loaded route stop sequences for ${this.routeStops.size} routes from route_stops_cache.json.`);
+        }
+      }
+
       // Merge GTFS stops into unified stop table (single ID per physical stop)
       if (gtfsLookup.loaded && Array.isArray(gtfsLookup.stops)) {
         let mergedNew = 0;
@@ -136,6 +152,14 @@ class RouteStore {
       fs.promises.writeFile(CONFIG.STOPS_CACHE_FILE, JSON.stringify(list), 'utf-8')
         .catch(() => {})
         .finally(() => { this._savingStops = false; });
+
+      if (CONFIG.ROUTE_STOPS_CACHE_FILE && this.routeStops.size > 0) {
+        const rsObj = {};
+        for (const [pid, dirs] of this.routeStops.entries()) {
+          rsObj[pid] = dirs;
+        }
+        fs.promises.writeFile(CONFIG.ROUTE_STOPS_CACHE_FILE, JSON.stringify(rsObj), 'utf-8').catch(() => {});
+      }
     } catch {
       this._savingStops = false;
     }
@@ -281,7 +305,22 @@ class RouteStore {
 
   indexRouteStops(routeParentId, upStops = [], downStops = []) {
     const pid = Number(routeParentId);
-    // Do not retain raw upStops/downStops arrays in memory (saves ~100MB RSS on free tier)
+    const compactDir = (arr) => {
+      if (!Array.isArray(arr)) return [];
+      const out = [];
+      for (const s of arr) {
+        const lat = parseFloat(s.centerlat || s.centerLat || s.latitude || s.lat);
+        const lng = parseFloat(s.centerlong || s.centerLong || s.longitude || s.lng);
+        const name = String(s.stationname || s.stationName || s.name || '').trim();
+        if (!isNaN(lat) && !isNaN(lng)) out.push({ lat, lng, name });
+      }
+      return out;
+    };
+    const upCompact = compactDir(upStops);
+    const downCompact = compactDir(downStops);
+    if (upCompact.length || downCompact.length) {
+      this.routeStops.set(pid, { up: upCompact, down: downCompact });
+    }
 
     const processStop = (s) => {
       const id = s.stationid || s.stationId;

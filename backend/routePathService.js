@@ -243,28 +243,8 @@ class RoutePathService {
         } catch {}
 
         let { coords, gapCount } = cleanAndDedupePoints(rawPoints);
-        if ((coords.length < 2 || gapCount > 0) && Array.isArray(fallbackCoords) && fallbackCoords.length >= 2) {
-          // Try free OSRM driving route snap over sampled stops when BMTC RoutePoints is missing/gapped
-          try {
-            const step = Math.max(1, Math.floor(fallbackCoords.length / 18));
-            const sampled = fallbackCoords.filter((_, i) => i % step === 0 || i === fallbackCoords.length - 1);
-            const coordStr = sampled.map(p => `${p[1].toFixed(5)},${p[0].toFixed(5)}`).join(';');
-            const osrmRes = await fetch(`https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson`, {
-              headers: { 'User-Agent': 'bussin-bmtc-radar/2.0 (https://github.com/bmtcsite)' },
-              signal: AbortSignal.timeout(4000)
-            });
-            if (osrmRes.ok) {
-              const osrmJson = await osrmRes.json();
-              const geomCoords = osrmJson?.routes?.[0]?.geometry?.coordinates;
-              if (Array.isArray(geomCoords) && geomCoords.length >= 2) {
-                coords = geomCoords.map(([lng, lat]) => [lat, lng]);
-                gapCount = 0;
-              }
-            }
-          } catch {}
-          if (coords.length < 2) {
-            ({ coords, gapCount } = cleanAndDedupePoints(fallbackCoords));
-          }
+        if (coords.length < 2 && Array.isArray(fallbackCoords) && fallbackCoords.length >= 2) {
+          ({ coords, gapCount } = cleanAndDedupePoints(fallbackCoords));
         }
         if (coords.length < 2) return null;
 
@@ -462,19 +442,27 @@ class RoutePathService {
     let proj = this.projectToCorridor(primaryPath, lat, lng, prevDist);
     let resolvedDir = primaryDir;
 
+    // If windowed projection missed (>60m), retry full primary polyline before trying opposite direction
+    if ((!proj || proj.perpDist > 60) && prevDist !== null) {
+      const fullProj = this.projectToCorridor(primaryPath, lat, lng, null);
+      if (fullProj && (!proj || fullProj.perpDist < proj.perpDist)) {
+        proj = fullProj;
+      }
+    }
+
     const headingDisagrees = (p) => rawHeading > 0 && p && Math.abs(shortestAngleDiff(p.heading, rawHeading)) > 90;
 
-    // Retry opposite direction if > 50m or heading disagrees by > 90 deg
-    if (!proj || proj.perpDist > 50 || headingDisagrees(proj)) {
+    // Retry opposite direction if > 60m or heading disagrees by > 90 deg
+    if (!proj || proj.perpDist > 60 || headingDisagrees(proj)) {
       const altProj = this.projectToCorridor(altPath, lat, lng, null);
-      if (altProj && altProj.perpDist <= 50 && !headingDisagrees(altProj)) {
+      if (altProj && altProj.perpDist <= 60 && !headingDisagrees(altProj)) {
         proj = altProj;
         resolvedDir = altDir;
       }
     }
 
-    // Plausibility gate: verified ONLY if within 50m of assigned route's polyline
-    if (!proj || proj.perpDist > 50) {
+    // Plausibility gate: snapped if within 60m of assigned route's polyline
+    if (!proj || proj.perpDist > 60) {
       return {
         isVerified: false,
         isOffRoute: true,
@@ -490,22 +478,7 @@ class RoutePathService {
     }
 
     const activePath = resolvedDir === 'DOWN' ? paths.downPath : paths.upPath;
-    // Mark bus unverified if its snapped segment is inside a >100m geometry gap
-    if (activePath.gapSegs && activePath.gapSegs.has(proj.segIdx)) {
-      return {
-        isVerified: false,
-        unverifiedReason: 'gap_gt_100m',
-        isOffRoute: true,
-        isSnapped: false,
-        lat,
-        lng,
-        heading: rawHeading,
-        s: 0,
-        perpDist: Math.round(proj.perpDist),
-        direction: resolvedDir,
-        lookahead: []
-      };
-    }
+    const inGap = Boolean(activePath.gapSegs && activePath.gapSegs.has(proj.segIdx));
 
     const lookahead = [];
     const { coords, cumDist, totalDist } = activePath;
@@ -518,7 +491,8 @@ class RoutePathService {
     }
 
     return {
-      isVerified: true,
+      isVerified: !inGap,
+      unverifiedReason: inGap ? 'gap_gt_100m' : undefined,
       isOffRoute: false,
       isSnapped: true,
       lat: proj.snapLat,

@@ -24,12 +24,11 @@ class BusRadar {
     this.buses = new Map(); // vehicleId -> compact bus record
     this.droppedBusIds = new Set(); // recently dropped bus IDs for delta updates
     
-    // Adaptive routing queues
-    this.hotRoutes = new Set();
-    this.coldRoutes = new Set();
+    // Unified priority-queue routing state
+    this.activeRoutes = [];
+    this.activeRouteSet = new Set();
     this.routeMissCount = new Map();
-    this.coldQueue = [];
-    this.coldQueueIndex = 0;
+    this.routeBackoffUntil = new Map(); // routeParentId -> backoffUntilMs ("Data not found" 300s cooldown)
     this.routeHourlyStats = new Map(); // routeId -> { [hour]: { h, p } }
 
     // Adaptive concurrency (4..8) & polite request budget (<= 16 req/s; 10% trickle when idle > 5m)
@@ -81,9 +80,6 @@ class BusRadar {
     this.httpStatusCounts = { s429: 0, s403: 0, s5xx: 0 };
     this.liveRoutes = new Set();
     this.routeLiveMeta = new Map(); // routeParentId -> { count, allParked, maxAgeSec }
-    this.demotedRoutes = new Map(); // routeParentId -> demotedAtMs
-    this.demotedQueue = [];
-    this.demotedIndex = 0;
     this.routeLastPolledAt = new Map();
     this.routePollIntervals = [];
     this.parkedRoutesUntil = new Map();
@@ -125,7 +121,7 @@ class BusRadar {
       this.droppedBusIds.clear();
     }, 30000);
 
-    console.log(`[BusRadar] Started adaptive bus radar | concurrency=${this.minConcurrency}..${this.maxConcurrency} (start=${this.activeConcurrency}) reqPerSecCap=${this.maxReqPerSec} scheduler=value_priority+hot+demoted+cold`);
+    console.log(`[BusRadar] Started bus radar | concurrency=${this.minConcurrency}..${this.maxConcurrency} (start=${this.activeConcurrency}) reqPerSecCap=${this.maxReqPerSec} scheduler=priority_queue`);
   }
 
   loadSnapshot() {
@@ -175,8 +171,8 @@ class BusRadar {
   saveSnapshot() {
     try {
       // Persist active route IDs & hourly probability counts only (never positions)
-      if (this.hotRoutes.size > 0 && CONFIG.ACTIVE_ROUTES_FILE) {
-        fs.writeFileSync(CONFIG.ACTIVE_ROUTES_FILE, JSON.stringify(Array.from(this.hotRoutes)));
+      if (this.liveRoutes.size > 0 && CONFIG.ACTIVE_ROUTES_FILE) {
+        fs.writeFileSync(CONFIG.ACTIVE_ROUTES_FILE, JSON.stringify(Array.from(this.liveRoutes)));
       }
       if (this.routeHourlyStats.size > 0 && CONFIG.ROUTE_HOURLY_FILE) {
         const obj = {};
@@ -213,8 +209,14 @@ class BusRadar {
 
   initAdaptiveQueues() {
     const allIds = routeStore.getAllRouteIds();
+    const now = Date.now();
     for (const id of allIds) {
-      this.coldRoutes.add(id);
+      if (!this.activeRouteSet.has(id)) {
+        this.activeRouteSet.add(id);
+        this.activeRoutes.push(id);
+        // Slightly stagger initial lastPolledAt so seed/active routes go first on cold start
+        this.routeLastPolledAt.set(id, now - 30000);
+      }
     }
 
     // Load persisted hourly route activity counts (route IDs & counts only, never positions)
@@ -230,7 +232,8 @@ class BusRadar {
       }
     } catch {}
 
-    // Load persisted active route IDs (or committed seed_routes.json on fresh/ephemeral boot)
+    // Prioritize persisted active route IDs (or committed seed_routes.json on fresh/ephemeral boot)
+    let prioritized = 0;
     try {
       const routeIdsFile = (CONFIG.ACTIVE_ROUTES_FILE && fs.existsSync(CONFIG.ACTIVE_ROUTES_FILE))
         ? CONFIG.ACTIVE_ROUTES_FILE
@@ -240,12 +243,12 @@ class BusRadar {
         if (Array.isArray(savedIds)) {
           for (const id of savedIds) {
             const num = Number(id);
-            if (num && this.coldRoutes.has(num)) {
-              this.hotRoutes.add(num);
-              this.coldRoutes.delete(num);
+            if (num && this.activeRouteSet.has(num)) {
+              this.routeLastPolledAt.set(num, 0);
+              prioritized++;
             }
           }
-          console.log(`[BusRadar] Prioritized ${this.hotRoutes.size} route IDs from ${routeIdsFile.includes('seed_routes') ? 'seed_routes.json' : 'active_routes.json'}.`);
+          console.log(`[BusRadar] Prioritized ${prioritized} route IDs from ${routeIdsFile.includes('seed_routes') ? 'seed_routes.json' : 'active_routes.json'}.`);
         }
       }
     } catch {}
@@ -261,11 +264,9 @@ class BusRadar {
         no.startsWith('G-') ||
         no.startsWith('MF-')
       ) {
-        this.hotRoutes.add(id);
-        this.coldRoutes.delete(id);
+        this.routeLastPolledAt.set(id, 0);
       }
     }
-    this.coldQueue = Array.from(this.coldRoutes);
   }
 
   startPriorityLoop() {
@@ -382,7 +383,7 @@ class BusRadar {
   }
 
   getNextRouteToPoll(workerId) {
-    if (this.hotRoutes.size === 0) {
+    if (this.activeRoutes.length === 0) {
       this.initAdaptiveQueues();
     }
 
@@ -394,96 +395,55 @@ class BusRadar {
       const limit = Math.min(30, this.watchedRoutesList.length);
       for (let i = 0; i < limit; i++) {
         const rid = this.watchedRoutesList[i];
+        if (this.inFlightRoutes.has(rid)) continue;
         const last = this.watchedRouteLastPolled.get(rid) || 0;
         if (now - last >= 10000) {
           this.watchedRouteLastPolled.set(rid, now);
+          this.routeLastPolledAt.set(rid, now);
           return { routeId: rid, isCold: false, isWatched: true };
         }
       }
     }
 
-    // 2. Periodic re-check of recently demoted routes (every 2-5 min, ~10% share)
-    if (this.totalPollCount % 10 === 3 && this.demotedRoutes.size > 0) {
-      if (this.demotedIndex >= this.demotedQueue.length) {
-        this.demotedQueue = Array.from(this.demotedRoutes.keys());
-        this.demotedIndex = 0;
-      }
-      while (this.demotedIndex < this.demotedQueue.length) {
-        const rid = this.demotedQueue[this.demotedIndex++];
-        const demotedAt = this.demotedRoutes.get(rid) || 0;
-        if (now - demotedAt >= 120000) {
-          this.watchedRouteLastPolled.set(rid, now);
-          return { routeId: rid, isCold: false, isDemotedCheck: true };
-        }
-      }
-    }
+    // 2. Single priority queue: (live buses last seen on route) * (seconds since last poll)
+    // "Data not found" routes are backed off for 300s (never forgotten).
+    let bestRid = null;
+    let bestScore = -1;
+    let fallbackRid = null;
+    let oldestLast = Infinity;
 
-    // 3. Low fixed share (~8%) for cold route discovery
-    if (this.totalPollCount % 12 === 0 && this.coldQueue.length > 0) {
-      if (this.coldQueueIndex >= this.coldQueue.length) {
-        this.coldQueueIndex = 0;
-        this.coldQueue.sort((a, b) => this.getRouteHourProb(b, hour) - this.getRouteHourProb(a, hour));
-      }
-      return { routeId: this.coldQueue[this.coldQueueIndex++], isCold: true };
-    }
+    for (let i = 0; i < this.activeRoutes.length; i++) {
+      const rid = this.activeRoutes[i];
+      if (this.inFlightRoutes.has(rid)) continue;
 
-    // 4. Value-based polling: while liveRoutes < 500 (cold start), split 50/50 with hotRoutes; once warmed, 83% liveRoutes
-    const liveGate = this.liveRoutes.size < 500 ? (this.totalPollCount % 2 === 0) : (this.totalPollCount % 6 !== 5);
-    if (this.liveRoutes.size >= 20 && liveGate) {
-      let bestRid = null;
-      let bestScore = -1;
-      for (const rid of this.liveRoutes) {
-        const last = this.watchedRouteLastPolled.get(rid) || 0;
-        const secSince = Math.max(1, (now - last) / 1000);
-        if (secSince < 8) continue;
-        const meta = this.routeLiveMeta.get(rid);
-        const cnt = meta?.count || 1;
-        const parkedMult = meta?.allParked ? 0.25 : 1.0;
-        const staleBoost = (meta?.maxAgeSec || 0) > 60 ? 2.5 : 1.0;
-        const score = cnt * secSince * parkedMult * staleBoost;
-        if (score > bestScore) {
-          bestScore = score;
-          bestRid = rid;
-        }
+      const last = this.routeLastPolledAt.get(rid) || 0;
+      if (last < oldestLast) {
+        oldestLast = last;
+        fallbackRid = rid;
       }
-      if (bestRid !== null && !this.inFlightRoutes.has(bestRid)) {
-        this.watchedRouteLastPolled.set(bestRid, now);
-        return { routeId: bestRid, isCold: false };
+
+      const backoffUntil = this.routeBackoffUntil.get(rid) || 0;
+      if (backoffUntil > now) continue;
+
+      const secSince = last === 0 ? 180 : Math.max(1, (now - last) / 1000);
+      if (secSince < 8) continue;
+
+      const meta = this.routeLiveMeta.get(rid);
+      const liveCount = meta?.count || 0;
+      const baseWeight = liveCount > 0 ? liveCount : (0.5 + this.getRouteHourProb(rid, hour));
+      const parkedMult = meta?.allParked ? 0.35 : 1.0;
+      const score = baseWeight * secSince * parkedMult;
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestRid = rid;
       }
     }
 
-    if (!this.hotList || this.hotList.length === 0) {
-      this.hotList = Array.from(this.hotRoutes).sort((a, b) => this.getRouteHourProb(b, hour) - this.getRouteHourProb(a, hour));
-      this.hotIndex = 0;
-    }
-
-    // 5. Hot route sweep (skip routes with >=3 polls & 0 hits in this hour; dedupe in-flight)
-    if (this.hotIndex >= this.hotList.length) {
-      this.lastSweepDuration = parseFloat(((now - this.currentSweepStartTime) / 1000).toFixed(1));
-      this.lastSweepAt = new Date().toISOString();
-      this.routesPolledInSweep = this.hotList.length;
-      this.sweepCount++;
-      this.currentSweepStartTime = now;
-      this.hotList = Array.from(this.hotRoutes).sort((a, b) => this.getRouteHourProb(b, hour) - this.getRouteHourProb(a, hour));
-      this.hotIndex = 0;
-      this.coldQueue = Array.from(this.coldRoutes);
-    }
-
-    let scanned = 0;
-    while (scanned < this.hotList.length) {
-      if (this.hotIndex >= this.hotList.length) this.hotIndex = 0;
-      const candidate = this.hotList[this.hotIndex++];
-      scanned++;
-      if (this.inFlightRoutes.has(candidate)) continue;
-      const hs = this.routeHourlyStats.get(candidate)?.[hour];
-      if (hs && hs.p >= 3 && hs.h === 0) continue;
-      this.watchedRouteLastPolled.set(candidate, now);
-      return { routeId: candidate, isCold: false };
-    }
-
-    const routeId = this.hotList[this.hotIndex++ % this.hotList.length];
-    this.watchedRouteLastPolled.set(routeId, now);
-    return { routeId, isCold: false };
+    const chosen = bestRid !== null ? bestRid : (fallbackRid !== null ? fallbackRid : this.activeRoutes[0]);
+    this.routeLastPolledAt.set(chosen, now);
+    this.watchedRouteLastPolled.set(chosen, now);
+    return { routeId: chosen, isCold: false };
   }
 
   canMakeRequest() {
@@ -491,12 +451,10 @@ class BusRadar {
     if (this.circuitState === 'OPEN') {
       return false;
     }
-    const isIdle = (now - this.lastViewerPollAt) > 5 * 60 * 1000;
+    // Steady 8-10 req/s polling at all times (never throttled when idle)
     const cap = Math.min(this.maxReqPerSec, this.effectiveReqPerSec || this.maxReqPerSec);
-    // Keep 45% baseline polling active even when idle so first visitors never see a half-empty map
-    const budget = isIdle ? Math.max(3, Math.round(cap * 0.45)) : cap;
     const recent = this.pollTimestamps.filter(ts => now - ts <= 1000).length;
-    return recent < budget;
+    return recent < cap;
   }
 
   recordCircuitOutcome(routeId, details, count) {
@@ -554,12 +512,6 @@ class BusRadar {
 
   async workerLoop(workerId) {
     while (this.isPolling) {
-      const isIdle = (Date.now() - this.lastViewerPollAt) > 5 * 60 * 1000;
-      const idleWorkers = Math.max(2, Math.ceil(this.activeConcurrency * 0.5));
-      if (isIdle && workerId >= idleWorkers) {
-        await new Promise(r => setTimeout(r, 1000));
-        continue;
-      }
       if (workerId >= this.activeConcurrency) {
         await new Promise(r => setTimeout(r, 400));
         continue;
@@ -604,6 +556,14 @@ class BusRadar {
         if (details?.issuccess === false || (details?.responsecode && details.responsecode !== 200)) {
           this.errorPayloadsCount++;
         }
+        const upStops = details?.up?.data || [];
+        const downStops = details?.down?.data || [];
+        if (upStops.length || downStops.length) {
+          const existingRs = routeStore.routeStops.get(routeId);
+          if (!existingRs || (!existingRs.up?.[0]?.name && !existingRs.down?.[0]?.name)) {
+            routeStore.indexRouteStops(routeId, upStops, downStops);
+          }
+        }
         const count = await this.extractBusesFromRouteDetails(routeId, details);
         if (count === 0) this.emptyResponsesCount++;
         this.recordCircuitOutcome(routeId, details, count);
@@ -623,15 +583,10 @@ class BusRadar {
 
         if (count > 0) {
           this.liveRoutes.add(routeId);
-          this.demotedRoutes.delete(routeId);
-          if (isCold) {
-            this.coldRoutes.delete(routeId);
-            this.hotRoutes.add(routeId);
-            if (this.hotList && !this.hotList.includes(routeId)) this.hotList.push(routeId);
-          }
+          this.routeBackoffUntil.delete(routeId);
           this.routeMissCount.set(routeId, 0);
         } else {
-          // Never demote a route if it still has any live bus in this.buses
+          // Never drop/backoff a route if it still has any live bus in this.buses
           let hasLiveBus = false;
           for (const b of this.buses.values()) {
             if (b.routeParentId === routeId && (pollNow - (b.fixTs || b.lastSeen)) <= 150000) {
@@ -641,21 +596,12 @@ class BusRadar {
           }
           if (!hasLiveBus) {
             this.liveRoutes.delete(routeId);
-            if (!isCold) {
-              const misses = (this.routeMissCount.get(routeId) || 0) + 1;
-              this.routeMissCount.set(routeId, misses);
-              if (misses >= 6 && this.hotRoutes.size > 200) {
-                this.hotRoutes.delete(routeId);
-                this.demotedRoutes.set(routeId, pollNow);
-              }
+            const misses = (this.routeMissCount.get(routeId) || 0) + 1;
+            this.routeMissCount.set(routeId, misses);
+            if (details?.issuccess === false || details?.msg === 'Data not found' || misses >= 3) {
+              this.routeBackoffUntil.set(routeId, pollNow + 300000);
             }
           }
-        }
-
-        const upStops = details?.up?.data || [];
-        const downStops = details?.down?.data || [];
-        if ((upStops.length || downStops.length) && !routeStore.routeStops.has(routeId)) {
-          routeStore.indexRouteStops(routeId, upStops, downStops);
         }
       } catch (err) {
         this.errorCount++;
@@ -940,6 +886,28 @@ class BusRadar {
         const missingGeom = unverifiedReason === 'missing_geometry';
         if (missingGeom) dirUnclear = true;
 
+        let resolvedNextStop = String(nextStop || '').trim();
+        if (!resolvedNextStop) {
+          const rs = routeStore.routeStops.get(routeParentId);
+          const dirStops = (projection.direction === 'DOWN' ? rs?.down : rs?.up) || rs?.up || rs?.down;
+          if (Array.isArray(dirStops) && dirStops.length > 0) {
+            let bestIdx = -1;
+            let bestD = Infinity;
+            for (let si = 0; si < dirStops.length; si++) {
+              const st = dirStops[si];
+              const d = haversineMeters(projection.lat, projection.lng, st.lat, st.lng);
+              if (d < bestD) {
+                bestD = d;
+                bestIdx = si;
+              }
+            }
+            if (bestIdx !== -1) {
+              const nextIdx = (bestD < 40 && bestIdx < dirStops.length - 1) ? bestIdx + 1 : bestIdx;
+              resolvedNextStop = dirStops[nextIdx]?.name || existing?.nextStop || '';
+            }
+          }
+        }
+
         const busRecord = {
           id,
           plate,
@@ -967,7 +935,7 @@ class BusRadar {
           isAC: typeClassification.isAC ? 1 : 0,
           isFeeder: typeClassification.isFeeder ? 1 : 0,
           isStandard: typeClassification.isStandard ? 1 : 0,
-          nextStop: String(nextStop).trim(),
+          nextStop: resolvedNextStop,
           eta: String(eta).trim(),
           isVerified: projection.isVerified,
           unverifiedReason,
@@ -1518,12 +1486,8 @@ class BusRadar {
       errorPayloadsCount: this.errorPayloadsCount,
       decisionCounts: this.decisionCounts,
       liveRoutesCount: this.liveRoutes.size,
-      tierCounts: {
-        live: this.liveRoutes.size,
-        hot: this.hotRoutes.size,
-        demoted: this.demotedRoutes.size,
-        cold: this.coldRoutes.size
-      },
+      activeRoutesCount: this.activeRoutes.length,
+      backedOffRoutesCount: this.routeBackoffUntil.size,
       routePollP50Sec: pct(rpSorted, 0.5),
       routePollP90Sec: pct(rpSorted, 0.9),
       routePollP99Sec: pct(rpSorted, 0.99),
@@ -1555,17 +1519,13 @@ class BusRadar {
       worstOffenders: offenders.slice(0, 20),
       expressBusesCount: expressCount,
       regularBusesCount: this.buses.size - expressCount,
-      routesPolled: this.routesPolledInSweep || this.hotRoutes.size,
+      routesPolled: this.routesPolledInSweep || this.activeRoutes.length,
       watchedRoutesCount: this.watchedRoutesList.length,
       sweepSeconds: this.lastSweepDuration,
       lastSweepAt: this.lastSweepAt,
       discoveredRoutes: routeStore.routes.size,
       busTypeCounts: c,
       classificationSources: classSources,
-      adaptiveTiers: {
-        hotRoutesCount: this.hotRoutes.size,
-        coldRoutesCount: this.coldRoutes.size
-      },
       pollCount: this.totalPollCount,
       errorCount: this.errorCount,
       stalenessSec: this.lastSuccessfulPoll > 0 ? Math.floor((Date.now() - this.lastSuccessfulPoll) / 1000) : Math.floor((Date.now() - this.bootTime) / 1000),

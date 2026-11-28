@@ -400,10 +400,6 @@ app.get('/api/directions', async (req, res) => {
   }
 });
 
-app.get('/api/debug/waterfall', (req, res) => {
-  res.json(busRadar.getWaterfallAudit());
-});
-
 // 9. GET /health
 // Fast and cheap for uptime monitors with complete sweep and adaptive tier telemetry
 app.get('/health', (req, res) => {
@@ -416,15 +412,6 @@ app.get('/health', (req, res) => {
     monthlyTileRequests: mapProxyService.getMonthlyTileRequests(),
     ...stats
   });
-});
-
-app.get('/api/debug/set-rate', (req, res) => {
-  const rps = Number(req.query.rps);
-  if (!Number.isFinite(rps) || rps < 1 || rps > 24) {
-    return res.status(400).json({ error: 'rps must be 1..24' });
-  }
-  busRadar.setRateLimit(rps);
-  res.json({ ok: true, effectiveReqPerSec: busRadar.effectiveReqPerSec, activeConcurrency: busRadar.activeConcurrency });
 });
 
 // Root welcome

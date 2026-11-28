@@ -14,10 +14,6 @@ import { api } from './api.js';
 const METERS_PER_LAT = 110574;
 const METERS_PER_LNG = 111320 * Math.cos(12.97 * (Math.PI / 180));
 const MAX_SPEED_MS = 20.0; // 72 km/h hard cap (zero buses > 80 km/h)
-const GLIDE_MIN_SEC = 8;
-const GLIDE_MAX_SEC = 60;
-const GLIDE_DEFAULT_SEC = 16;
-const GLIDE_SMOOTH_ALPHA = 0.35;
 
 function shortestAngleDiff(target, current) {
   return ((target - current + 540) % 360) - 180;
@@ -229,13 +225,6 @@ export class BusInterpolator {
     this.animId = requestAnimationFrame(loop);
   }
 
-  setGlideMaxSec(sec) {
-    const val = Number(sec);
-    if (Number.isFinite(val) && val >= GLIDE_MIN_SEC && val <= 120) {
-      this.glideMaxSec = val;
-    }
-  }
-
   stop() {
     this.isRunning = false;
     if (this.animId) {
@@ -345,13 +334,13 @@ export class BusInterpolator {
           isStopped: false,
           stoppedSince: null,
           isWaitingUpdate: false,
-          intervalSec: GLIDE_DEFAULT_SEC,
+          intervalSec: 16,
           interpFixMonoT: now - ageSec * 1000,
           renderLagSec: ageSec,
           glideFrom: null,
           glideTo: null,
           glideStartAt: now,
-          glideDurMs: GLIDE_DEFAULT_SEC * 1000,
+          glideDurMs: 16000,
           rawLat: newLat,
           rawLng: newLng,
           nextStop,
@@ -466,13 +455,9 @@ export class BusInterpolator {
         track.fixTs = packetFixTs;
         track.lastFixReceivedTime = now;
 
-        // Update per-bus smoothed interval clamped [GLIDE_MIN_SEC, this.glideMaxSec || GLIDE_MAX_SEC]
-        const maxGlide = this.glideMaxSec || GLIDE_MAX_SEC;
+        // Track real fix interval without artificial clamp
         if (dtFixSec >= 2 && dtFixSec <= 180) {
-          const clampedSec = Math.max(GLIDE_MIN_SEC, Math.min(maxGlide, dtFixSec));
-          track.intervalSec = track.intervalSec
-            ? Math.max(GLIDE_MIN_SEC, Math.min(maxGlide, track.intervalSec * (1 - GLIDE_SMOOTH_ALPHA) + clampedSec * GLIDE_SMOOTH_ALPHA))
-            : clampedSec;
+          track.intervalSec = dtFixSec;
         }
 
         // Respawn rule: gap > 1.5 km AND prior fix > 120s old -> 200ms fade respawn (excluded from continuous jump metric)
@@ -648,7 +633,7 @@ export class BusInterpolator {
         if (track.glideFrom && track.glideTo) {
           const f0 = track.glideFrom;
           const f1 = track.glideTo;
-          const durMs = Math.max(1000, track.glideDurMs || GLIDE_DEFAULT_SEC * 1000);
+          const durMs = Math.max(1000, track.glideDurMs || 16000);
           const u = Math.max(0, Math.min(1, (now - track.glideStartAt) / durMs));
           track.isWaitingUpdate = u >= 1;
           track.interpFixMonoT = f0.monoT + u * (f1.monoT - f0.monoT);

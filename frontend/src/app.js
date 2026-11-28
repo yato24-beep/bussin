@@ -8,13 +8,8 @@ import { api } from './api.js';
 import { RadarMap } from './radarMap.js';
 import { ICONS } from './icons.js';
 import { BRAND } from '../config.js';
-import { RenderBenchmark } from './renderBenchmark.js';
 import { computeFleetCounts } from './fleetCounts.js';
 import { computeNextStopAndEta, formatEtaDisplayIst, getCurrentIstHm, haversineM } from './stopEta.js';
-
-if (typeof window !== 'undefined') {
-  window.RenderBenchmark = RenderBenchmark;
-}
 
 const RECENT_SEARCHES_KEY = 'bussin_recent_searches';
 const FILTER_KEY = 'bussin_filter';
@@ -267,6 +262,7 @@ class BussinApp {
       }
     });
     this.map.init();
+    if (typeof window !== 'undefined') window.radarMap = this.map;
   }
 
   openDrawer(tab = 'routes') {
@@ -1344,7 +1340,7 @@ class BussinApp {
         banner.style.display = 'block';
       }
       const backoffMs = Math.min(15000, Math.round(3000 * Math.pow(1.5, Math.min(4, this.pollFailureCount))));
-      console.warn(`[App] Poll failed (${this.errorState}, #${this.pollFailureCount}), retrying in ${backoffMs}ms`);
+      console.warn(`[App] Poll failed (${this.errorState}, #${this.pollFailureCount}), retrying in ${backoffMs}ms`, err?.message || err);
       this.updateStatusDisplay();
       this.scheduleNextPoll(backoffMs);
     }
