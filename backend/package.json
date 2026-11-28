@@ -1,0 +1,20 @@
+{
+  "name": "bmtc-backend",
+  "version": "1.0.0",
+  "description": "Real-time BMTC Bus Radar & Route Finder backend",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node --max-old-space-size=384 server.js",
+    "dev": "node --watch --max-old-space-size=384 server.js",
+    "soak": "node scripts/soak.mjs"
+  },
+  "dependencies": {
+    "compression": "^1.8.0",
+    "cors": "^2.8.5",
+    "express": "^4.21.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

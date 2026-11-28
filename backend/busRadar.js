@@ -1,0 +1,1368 @@
+import fs from 'fs';
+import { CONFIG } from './config.js';
+import { bmtc } from './bmtcClient.js';
+import { routeStore } from './routeStore.js';
+import { priorityLane } from './priorityLane.js';
+import { classifyBusType, BUS_TYPES } from './routeClassifier.js';
+import { routePathService } from './routePathService.js';
+import { parseBmtcTimestamp } from './timeUtils.js';
+import crypto from 'crypto';
+import zlib from 'zlib';
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLng = (lng2 - lng1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLng / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+class BusRadar {
+  constructor() {
+    this.buses = new Map(); // vehicleId -> compact bus record
+    this.droppedBusIds = new Set(); // recently dropped bus IDs for delta updates
+    
+    // Adaptive routing queues
+    this.hotRoutes = new Set();
+    this.coldRoutes = new Set();
+    this.routeMissCount = new Map();
+    this.coldQueue = [];
+    this.coldQueueIndex = 0;
+    this.routeHourlyStats = new Map(); // routeId -> { [hour]: { h, p } }
+
+    // Adaptive concurrency (4..8) & polite request budget (<= 16 req/s; 10% trickle when idle > 5m)
+    this.activeConcurrency = 12;
+    this.maxConcurrency = 18;
+    this.minConcurrency = 6;
+    this.maxReqPerSec = 16;
+    this.lastViewerPollAt = Date.now();
+    this.watchedRoutesSet = new Set();
+    this.latencyWindow = []; // last 120 SearchByRouteDetails_v4 durations (ms)
+    this.pollTimestamps = []; // timestamps of recent polls for req/s
+    this.recentErrorCount = 0;
+    this.lastConcurrencyAdjust = Date.now();
+    this.backoffUntil = 0;
+    this.lastCpuUsage = process.cpuUsage();
+    this.lastCpuSampleAt = Date.now();
+    this.cpuSecPerMin = 0;
+    this.cachedGzipBuffer = null;
+    this.cachedJsonBuffer = null;
+    this.cachedGzipTime = 0;
+    this.cachedGzipEtag = null;
+
+    // Viewport-priority watched routes (cap 80, refreshed every 6-10s)
+    this.viewerBboxes = new Map(); // bboxKey -> { minLng, minLat, maxLng, maxLat, expiresAt }
+    this.watchedRouteLastPolled = new Map(); // routeParentId -> lastPolledMs
+    this.watchedRoutesList = [];
+    this.lastWatchedRebuild = 0;
+
+    // Metrics
+    this.currentSweepStartTime = Date.now();
+    this.sweepCount = 0;
+    this.lastSweepDuration = 0;
+    this.lastSweepAt = null;
+    this.routesPolledInSweep = 0;
+    this.totalPollCount = 0;
+    this.errorCount = 0;
+    this.httpStatusCounts = { s429: 0, s403: 0, s5xx: 0 };
+    this.liveRoutes = new Set();
+    this.liveList = [];
+    this.liveIndex = 0;
+    this.demotedRoutes = new Map(); // routeParentId -> demotedAtMs
+    this.demotedQueue = [];
+    this.demotedIndex = 0;
+    this.routeLastPolledAt = new Map();
+    this.routePollIntervals = [];
+    this.parkedRoutesUntil = new Map();
+    this.lastSuccessfulPoll = 0;
+    this.snapshotTimestamp = 0;
+    this.classificationStats = { upstream: 0, heuristic: 0 };
+    this.multiRouteVehicles = new Set();
+    this.candidateDecisions = { closerPolyline: 0, newerFix: 0, runningStatus: 0, keptExisting: 0 };
+
+    this.isPolling = false;
+    this.cachedCompactResponse = null;
+    this.cachedResponseTime = 0;
+    this.bootTime = Date.now();
+  }
+
+  start() {
+    if (this.isPolling) return;
+    this.isPolling = true;
+
+    this.loadSnapshot();
+    this.initAdaptiveQueues();
+    this.startPriorityLoop();
+
+    const maxWorkers = this.maxConcurrency;
+    for (let i = 0; i < maxWorkers; i++) {
+      setTimeout(() => this.workerLoop(i), i * 350);
+    }
+    setInterval(() => this.adjustConcurrency(), 20000);
+
+    // Cleanup stale buses (inactive for 5+ min) every 10 seconds
+    setInterval(() => this.cleanupStaleBuses(), 10000);
+
+    // Save snapshot periodically every 60 seconds
+    setInterval(() => this.saveSnapshot(), 60000);
+
+    // Clear old dropped bus IDs every 30 seconds
+    setInterval(() => {
+      this.droppedBusIds.clear();
+    }, 30000);
+
+    console.log(`[BusRadar] Started adaptive bus radar with ${this.activeConcurrency}..${this.maxConcurrency} adaptive workers.`);
+  }
+
+  loadSnapshot() {
+    try {
+      if (CONFIG.FLEET_SNAPSHOT_FILE && fs.existsSync(CONFIG.FLEET_SNAPSHOT_FILE)) {
+        const raw = fs.readFileSync(CONFIG.FLEET_SNAPSHOT_FILE, 'utf8');
+        const data = JSON.parse(raw);
+        // Only load snapshot if it was saved from genuine earlier live polls
+        if (data.isGenuineLive === true && typeof data.timestamp === 'number' && Array.isArray(data.buses) && data.buses.length > 0) {
+          const now = Date.now();
+          this.snapshotTimestamp = data.timestamp;
+          for (const b of data.buses) {
+            this.buses.set(b[0], {
+              id: b[0],
+              plate: b[1],
+              route: b[2],
+              lat: b[3],
+              lng: b[4],
+              heading: b[5],
+              speed: 0,
+              typeCode: b[7],
+              nextStop: b[8],
+              eta: b[9],
+              ageSec: Math.floor((now - data.timestamp) / 1000),
+              isOffRoute: b[11] === 1,
+              lookahead: [],
+              isExpress: b[13] === 1,
+              routeParentId: b[14] || 0,
+              direction: b[15] || 'UP',
+              s: b[16] || 0,
+              speedMs: 0,
+              fixTs: data.timestamp,
+              isSnapped: b[19] === 1,
+              typeClass: b[20] || 'standard',
+              isCachedFallback: true,
+              lastSeen: data.timestamp
+            });
+          }
+          console.log(`[BusRadar] Loaded ${this.buses.size} cached fallback buses from genuine snapshot (${Math.floor((now - data.timestamp) / 1000)}s old).`);
+        }
+      }
+    } catch (err) {
+      console.warn('[BusRadar] Could not load fleet snapshot:', err.message);
+    }
+  }
+
+  saveSnapshot() {
+    try {
+      // Persist active route IDs & hourly probability counts only (never positions)
+      if (this.hotRoutes.size > 0 && CONFIG.ACTIVE_ROUTES_FILE) {
+        fs.writeFileSync(CONFIG.ACTIVE_ROUTES_FILE, JSON.stringify(Array.from(this.hotRoutes)));
+      }
+      if (this.routeHourlyStats.size > 0 && CONFIG.ROUTE_HOURLY_FILE) {
+        const obj = {};
+        for (const [rid, hours] of this.routeHourlyStats.entries()) obj[rid] = hours;
+        fs.writeFileSync(CONFIG.ROUTE_HOURLY_FILE, JSON.stringify(obj));
+      }
+      // Only persist snapshot if we have genuine live upstream polls
+      if (this.totalPollCount >= 10 && this.buses.size >= 50 && CONFIG.FLEET_SNAPSHOT_FILE) {
+        const liveBuses = [];
+        const now = Date.now();
+        for (const b of this.buses.values()) {
+          if (b.isCachedFallback) continue;
+          liveBuses.push([
+            b.id, b.plate, b.route, b.lat, b.lng, b.heading, b.speed, b.typeCode,
+            b.nextStop, b.eta, Math.floor((now - b.lastSeen) / 1000),
+            b.isOffRoute ? 1 : 0, [], b.isExpress ? 1 : 0, b.routeParentId || 0,
+            b.direction || 'UP', b.s || 0, b.speedMs || 0, b.fixTs || now,
+            b.isSnapped ? 1 : 0, b.typeClass || 'standard'
+          ]);
+        }
+        if (liveBuses.length >= 50) {
+          fs.writeFileSync(CONFIG.FLEET_SNAPSHOT_FILE, JSON.stringify({
+            isGenuineLive: true,
+            timestamp: now,
+            total: liveBuses.length,
+            buses: liveBuses
+          }));
+        }
+      }
+    } catch (err) {
+      console.warn('[BusRadar] Could not save fleet snapshot:', err.message);
+    }
+  }
+
+  initAdaptiveQueues() {
+    const allIds = routeStore.getAllRouteIds();
+    for (const id of allIds) {
+      this.coldRoutes.add(id);
+    }
+
+    // Load persisted hourly route activity counts (route IDs & counts only, never positions)
+    try {
+      if (CONFIG.ROUTE_HOURLY_FILE && fs.existsSync(CONFIG.ROUTE_HOURLY_FILE)) {
+        const rawHourly = JSON.parse(fs.readFileSync(CONFIG.ROUTE_HOURLY_FILE, 'utf8'));
+        if (rawHourly && typeof rawHourly === 'object') {
+          for (const [rid, hours] of Object.entries(rawHourly)) {
+            this.routeHourlyStats.set(Number(rid), hours);
+          }
+          console.log(`[BusRadar] Loaded hourly activity stats for ${this.routeHourlyStats.size} routes.`);
+        }
+      }
+    } catch {}
+
+    // Load persisted active route IDs (or committed seed_routes.json on fresh/ephemeral boot)
+    try {
+      const routeIdsFile = (CONFIG.ACTIVE_ROUTES_FILE && fs.existsSync(CONFIG.ACTIVE_ROUTES_FILE))
+        ? CONFIG.ACTIVE_ROUTES_FILE
+        : (CONFIG.SEED_ROUTES_FILE && fs.existsSync(CONFIG.SEED_ROUTES_FILE) ? CONFIG.SEED_ROUTES_FILE : null);
+      if (routeIdsFile) {
+        const savedIds = JSON.parse(fs.readFileSync(routeIdsFile, 'utf8'));
+        if (Array.isArray(savedIds)) {
+          for (const id of savedIds) {
+            const num = Number(id);
+            if (num && this.coldRoutes.has(num)) {
+              this.hotRoutes.add(num);
+              this.coldRoutes.delete(num);
+            }
+          }
+          console.log(`[BusRadar] Prioritized ${this.hotRoutes.size} route IDs from ${routeIdsFile.includes('seed_routes') ? 'seed_routes.json' : 'active_routes.json'}.`);
+        }
+      }
+    } catch {}
+
+    for (const [id, r] of routeStore.routes.entries()) {
+      const no = r.routeNo.toUpperCase();
+      if (
+        no.startsWith('KIA') ||
+        no.startsWith('500') ||
+        no.startsWith('335') ||
+        no.startsWith('365') ||
+        no.startsWith('201') ||
+        no.startsWith('G-') ||
+        no.startsWith('MF-')
+      ) {
+        this.hotRoutes.add(id);
+        this.coldRoutes.delete(id);
+      }
+    }
+    this.coldQueue = Array.from(this.coldRoutes);
+  }
+
+  startPriorityLoop() {
+    setInterval(async () => {
+      const activeIds = priorityLane.getActiveRouteIds();
+      if (activeIds.length === 0) return;
+
+      for (const routeId of activeIds) {
+        try {
+          await priorityLane.getRouteDetails(routeId, (id, details) => {
+            this.extractBusesFromRouteDetails(id, details);
+          });
+        } catch {}
+      }
+    }, 3000);
+  }
+
+  recordViewerBbox(minLng, minLat, maxLng, maxLat) {
+    const now = Date.now();
+    this.lastViewerPollAt = now;
+    const key = `${minLng.toFixed(2)},${minLat.toFixed(2)},${maxLng.toFixed(2)},${maxLat.toFixed(2)}`;
+    this.viewerBboxes.set(key, { minLng, minLat, maxLng, maxLat, expiresAt: now + 60000 });
+
+    if (now - this.lastWatchedRebuild > 4000) {
+      this.rebuildWatchedRoutes();
+    }
+  }
+
+  rebuildWatchedRoutes() {
+    const now = Date.now();
+    this.lastWatchedRebuild = now;
+    const activeBoxes = [];
+    for (const [k, box] of this.viewerBboxes.entries()) {
+      if (box.expiresAt < now) {
+        this.viewerBboxes.delete(k);
+      } else {
+        activeBoxes.push(box);
+      }
+    }
+
+    if (activeBoxes.length === 0) {
+      this.watchedRoutesList = [];
+      return;
+    }
+
+    const counts = new Map(); // routeParentId -> visible bus count
+    for (const b of this.buses.values()) {
+      if (!b.routeParentId) continue;
+      for (const box of activeBoxes) {
+        if (b.lng >= box.minLng && b.lng <= box.maxLng && b.lat >= box.minLat && b.lat <= box.maxLat) {
+          counts.set(b.routeParentId, (counts.get(b.routeParentId) || 0) + 1);
+          break;
+        }
+      }
+    }
+
+    // Cap at 120 watched routes in 60s interest set
+    this.watchedRoutesList = Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 120)
+      .map(([rid]) => rid);
+    this.watchedRoutesSet = new Set(this.watchedRoutesList);
+  }
+
+  getIstHour() {
+    return new Date(Date.now() + 5.5 * 3600 * 1000).getUTCHours();
+  }
+
+  getRouteHourProb(routeId, hour = this.getIstHour()) {
+    const s = this.routeHourlyStats.get(routeId)?.[hour];
+    if (!s) return 0.25; // Neutral prior for unvisited route-hour
+    return (s.h + 0.5) / (s.p + 2);
+  }
+
+  recordRouteHourlyPoll(routeId, hadBuses) {
+    const h = this.getIstHour();
+    let entry = this.routeHourlyStats.get(routeId);
+    if (!entry) {
+      entry = {};
+      this.routeHourlyStats.set(routeId, entry);
+    }
+    if (!entry[h]) entry[h] = { h: 0, p: 0 };
+    entry[h].p++;
+    if (hadBuses) entry[h].h++;
+  }
+
+  getLatencyMetrics() {
+    const now = Date.now();
+    this.pollTimestamps = this.pollTimestamps.filter(ts => now - ts <= 10000);
+    const reqPerSec = parseFloat((this.pollTimestamps.length / 10).toFixed(2));
+    if (this.latencyWindow.length === 0) return { p50: 0, p95: 0, reqPerSec };
+    const sorted = [...this.latencyWindow].sort((a, b) => a - b);
+    const p50 = Math.round(sorted[Math.floor(sorted.length * 0.5)]);
+    const p95 = Math.round(sorted[Math.floor(sorted.length * 0.95)]);
+    return { p50, p95, reqPerSec };
+  }
+
+  adjustConcurrency() {
+    const { p95 } = this.getLatencyMetrics();
+    if (this.recentErrorCount > 0 || p95 > 8000) {
+      const next = Math.max(this.minConcurrency, Math.floor(this.activeConcurrency / 2));
+      if (next !== this.activeConcurrency) {
+        console.warn(`[BusRadar] Backing off concurrency ${this.activeConcurrency} -> ${next} (p95=${p95}ms, recentErrors=${this.recentErrorCount})`);
+        this.activeConcurrency = next;
+      }
+      this.recentErrorCount = 0;
+      return;
+    }
+    if (p95 > 0 && p95 < 5000 && this.activeConcurrency < this.maxConcurrency) {
+      this.activeConcurrency = Math.min(this.maxConcurrency, this.activeConcurrency + 2);
+      console.log(`[BusRadar] Ramping concurrency -> ${this.activeConcurrency} (p95=${p95}ms)`);
+    }
+    this.recentErrorCount = 0;
+  }
+
+  getNextRouteToPoll(workerId) {
+    if (this.hotRoutes.size === 0) {
+      this.initAdaptiveQueues();
+    }
+
+    const now = Date.now();
+    const hour = this.getIstHour();
+
+    // 1. Viewport-priority interest routes: refresh every 10s (capped at 30 routes = <=3 req/s)
+    if (this.watchedRoutesList.length > 0) {
+      const limit = Math.min(30, this.watchedRoutesList.length);
+      for (let i = 0; i < limit; i++) {
+        const rid = this.watchedRoutesList[i];
+        const last = this.watchedRouteLastPolled.get(rid) || 0;
+        if (now - last >= 10000) {
+          this.watchedRouteLastPolled.set(rid, now);
+          return { routeId: rid, isCold: false, isWatched: true };
+        }
+      }
+    }
+
+    // 2. Periodic re-check of recently demoted routes (every 2-5 min, ~10% share)
+    if (this.totalPollCount % 10 === 3 && this.demotedRoutes.size > 0) {
+      if (this.demotedIndex >= this.demotedQueue.length) {
+        this.demotedQueue = Array.from(this.demotedRoutes.keys());
+        this.demotedIndex = 0;
+      }
+      while (this.demotedIndex < this.demotedQueue.length) {
+        const rid = this.demotedQueue[this.demotedIndex++];
+        const demotedAt = this.demotedRoutes.get(rid) || 0;
+        if (now - demotedAt >= 120000) {
+          this.watchedRouteLastPolled.set(rid, now);
+          return { routeId: rid, isCold: false, isDemotedCheck: true };
+        }
+      }
+    }
+
+    // 3. Low fixed share (~8%) for cold route discovery
+    if (this.totalPollCount % 12 === 0 && this.coldQueue.length > 0) {
+      if (this.coldQueueIndex >= this.coldQueue.length) {
+        this.coldQueueIndex = 0;
+        this.coldQueue.sort((a, b) => this.getRouteHourProb(b, hour) - this.getRouteHourProb(a, hour));
+      }
+      return { routeId: this.coldQueue[this.coldQueueIndex++], isCold: true };
+    }
+
+    // 4. Interleave liveRoutes (~83%) and hotRoutes (~17%) so live buses stay fresh (low p90) AND hot routes never starve
+    const useLive = this.liveRoutes.size >= 20 && (this.totalPollCount % 6 !== 5);
+    if (useLive) {
+      if (!this.liveList || this.liveIndex >= this.liveList.length) {
+        this.liveList = Array.from(this.liveRoutes).sort((a, b) => this.getRouteHourProb(b, hour) - this.getRouteHourProb(a, hour));
+        this.liveIndex = 0;
+      }
+      while (this.liveIndex < this.liveList.length) {
+        const rid = this.liveList[this.liveIndex++];
+        const parkedUntil = this.parkedRoutesUntil.get(rid) || 0;
+        if (parkedUntil > now) continue;
+        this.watchedRouteLastPolled.set(rid, now);
+        return { routeId: rid, isCold: false };
+      }
+    }
+
+    if (!this.hotList || this.hotList.length === 0) {
+      this.hotList = Array.from(this.hotRoutes).sort((a, b) => this.getRouteHourProb(b, hour) - this.getRouteHourProb(a, hour));
+      this.hotIndex = 0;
+    }
+
+    // 5. Hot route sweep (ordered by hour-of-day hit probability)
+    if (this.hotIndex >= this.hotList.length) {
+      this.lastSweepDuration = parseFloat(((now - this.currentSweepStartTime) / 1000).toFixed(1));
+      this.lastSweepAt = new Date().toISOString();
+      this.routesPolledInSweep = this.hotList.length;
+      this.sweepCount++;
+      this.currentSweepStartTime = now;
+      this.hotList = Array.from(this.hotRoutes).sort((a, b) => this.getRouteHourProb(b, hour) - this.getRouteHourProb(a, hour));
+      this.hotIndex = 0;
+      this.coldQueue = Array.from(this.coldRoutes);
+    }
+
+    const routeId = this.hotList[this.hotIndex++];
+    this.watchedRouteLastPolled.set(routeId, now);
+    return { routeId, isCold: false };
+  }
+
+  canMakeRequest() {
+    const now = Date.now();
+    const isIdle = (now - this.lastViewerPollAt) > 5 * 60 * 1000;
+    const budget = isIdle ? Math.max(1, Math.round(this.maxReqPerSec * 0.1)) : this.maxReqPerSec;
+    const recent = this.pollTimestamps.filter(ts => now - ts <= 1000).length;
+    return recent < budget;
+  }
+
+  async workerLoop(workerId) {
+    while (this.isPolling) {
+      const isIdle = (Date.now() - this.lastViewerPollAt) > 5 * 60 * 1000;
+      if (isIdle && workerId >= 1) {
+        await new Promise(r => setTimeout(r, 1000));
+        continue;
+      }
+      if (workerId >= this.activeConcurrency) {
+        await new Promise(r => setTimeout(r, 400));
+        continue;
+      }
+      if (Date.now() < this.backoffUntil || !this.canMakeRequest()) {
+        await new Promise(r => setTimeout(r, 120));
+        continue;
+      }
+
+      const task = this.getNextRouteToPoll(workerId);
+      if (!task || !task.routeId) {
+        await new Promise(r => setTimeout(r, 1000));
+        continue;
+      }
+
+      const { routeId, isCold } = task;
+      const t0 = performance.now();
+
+      try {
+        const details = await bmtc.getRouteDetails(routeId, 0);
+        const dtMs = performance.now() - t0;
+        this.latencyWindow.push(dtMs);
+        if (this.latencyWindow.length > 120) this.latencyWindow.shift();
+        this.pollTimestamps.push(Date.now());
+
+        const count = await this.extractBusesFromRouteDetails(routeId, details);
+        const prevPolledAt = this.routeLastPolledAt.get(routeId);
+        const pollNow = Date.now();
+        this.routeLastPolledAt.set(routeId, pollNow);
+        if (prevPolledAt && count > 0) {
+          const ivSec = Math.round((pollNow - prevPolledAt) / 1000);
+          if (ivSec >= 1 && ivSec <= 600) {
+            this.routePollIntervals.push(ivSec);
+            if (this.routePollIntervals.length > 1000) this.routePollIntervals.shift();
+          }
+        }
+        this.recordRouteHourlyPoll(routeId, count > 0);
+        this.lastSuccessfulPoll = pollNow;
+        this.totalPollCount++;
+
+        if (count > 0) {
+          this.liveRoutes.add(routeId);
+          this.demotedRoutes.delete(routeId);
+          if (isCold) {
+            this.coldRoutes.delete(routeId);
+            this.hotRoutes.add(routeId);
+            if (this.hotList && !this.hotList.includes(routeId)) this.hotList.push(routeId);
+          }
+          this.routeMissCount.set(routeId, 0);
+        } else {
+          // Never demote a route if it still has any live bus in this.buses
+          let hasLiveBus = false;
+          for (const b of this.buses.values()) {
+            if (b.routeParentId === routeId && (pollNow - (b.fixTs || b.lastSeen)) <= 150000) {
+              hasLiveBus = true;
+              break;
+            }
+          }
+          if (!hasLiveBus) {
+            this.liveRoutes.delete(routeId);
+            if (!isCold) {
+              const misses = (this.routeMissCount.get(routeId) || 0) + 1;
+              this.routeMissCount.set(routeId, misses);
+              if (misses >= 6 && this.hotRoutes.size > 200) {
+                this.hotRoutes.delete(routeId);
+                this.demotedRoutes.set(routeId, pollNow);
+              }
+            }
+          }
+        }
+
+        const upStops = details?.up?.data || [];
+        const downStops = details?.down?.data || [];
+        if ((upStops.length || downStops.length) && !routeStore.routeStops.has(routeId)) {
+          routeStore.indexRouteStops(routeId, upStops, downStops);
+        }
+      } catch (err) {
+        this.errorCount++;
+        this.recentErrorCount++;
+        const msg = String(err?.message || '');
+        if (msg.includes('429')) this.httpStatusCounts.s429++;
+        if (msg.includes('403')) this.httpStatusCounts.s403++;
+        if (msg.includes('500') || msg.includes('502') || msg.includes('503') || msg.includes('504')) this.httpStatusCounts.s5xx++;
+        if (msg.includes('429') || msg.includes('503') || msg.includes('502') || msg.includes('500')) {
+          this.activeConcurrency = Math.max(this.minConcurrency, Math.floor(this.activeConcurrency / 2));
+          this.backoffUntil = Date.now() + 2500;
+        }
+        await new Promise(r => setTimeout(r, 600));
+      }
+
+      const jitter = 45 + Math.floor(Math.random() * 75);
+      await new Promise(r => setTimeout(r, jitter));
+    }
+  }
+
+  async extractBusesFromRouteDetails(routeParentId, details) {
+    if (!details) return 0;
+    const now = Date.now();
+    let busesFoundOnRoute = 0;
+
+    const routeInfo = routeStore.getRoute(routeParentId);
+    const defaultRouteNo = routeInfo ? routeInfo.routeNo : '';
+
+    const upRouteId = (details.up?.data?.[0]?.routeid) ? Number(details.up.data[0].routeid) : 0;
+    const downRouteId = (details.down?.data?.[0]?.routeid) ? Number(details.down.data[0].routeid) : 0;
+    if (upRouteId || downRouteId) {
+      routePathService.registerRouteDirections(routeParentId, upRouteId, downRouteId);
+    }
+
+    const upStopsCoords = (details.up?.data || []).map(s => [parseFloat(s.centerlat), parseFloat(s.centerlong)]).filter(([lat, lng]) => !isNaN(lat) && !isNaN(lng));
+    const downStopsCoords = (details.down?.data || []).map(s => [parseFloat(s.centerlat), parseFloat(s.centerlong)]).filter(([lat, lng]) => !isNaN(lat) && !isNaN(lng));
+    const isPriorityRoute = priorityLane.getActiveRouteIds().includes(Number(routeParentId)) || this.watchedRoutesSet.has(routeParentId);
+    const cachedPaths = routePathService.parentGeomCache.get(`v2:parent:${Number(routeParentId)}`);
+    const hasCachedGeom = Boolean(cachedPaths);
+    const shouldProject = hasCachedGeom || isPriorityRoute;
+
+    const processVehicles = async (list, direction = 'UP') => {
+      if (!Array.isArray(list)) return;
+      const targetRouteId = (direction === 'DOWN') ? downRouteId : upRouteId;
+      const targetFallbackCoords = (direction === 'DOWN') ? downStopsCoords : upStopsCoords;
+
+      for (const item of list) {
+        const id = Number(item.vehicleid || item.vehicleId);
+        if (!id) continue;
+
+        const plate = String(item.vehiclenumber || item.busno || item.vehicle_no || item.vehicleregno || `BMTC-${id}`).trim();
+        const rawLat = parseFloat(item.centerlat || item.centerLat || item.currlatitude || item.latitude);
+        const rawLng = parseFloat(item.centerlong || item.centerLong || item.currlongitude || item.longitude);
+
+        if (isNaN(rawLat) || isNaN(rawLng) || rawLat === 0 || rawLng === 0) continue;
+        // Karnataka bounding box
+        if (rawLat < 11.5 || rawLat > 18.5 || rawLng < 74.0 || rawLng > 78.6) continue;
+
+        const rawHeading = parseInt(item.heading || 0, 10);
+        const rawSpeed = Math.max(0, parseInt(item.speed || item.currentspeed || 0, 10));
+        const serviceType = item.servicetype || item.serviceType || item.webservicetype || '';
+        const serviceTypeId = item.servicetypeid || item.serviceTypeId || 0;
+        const routeNo = item.routeno || defaultRouteNo;
+        const typeClassification = classifyBusType(serviceType, routeNo, plate, serviceTypeId);
+
+        const nextStop = item.nextstop || item.nextStop || item.currentstop || '';
+        const eta = item.eta || item.sch_arrivaltime || '';
+
+        // Extract upstream fix timestamp (BMTC uses lastrefreshon: "DD-MM-YYYY HH:MM:SS" IST)
+        let fixTs = now;
+        const rawTs = item.lastrefreshon || item.gpstime || item.packet_time || item.calltime || item.lastupdated || item.time || item.recorded_time;
+        if (rawTs) {
+          const parsed = parseBmtcTimestamp(rawTs);
+          if (!isNaN(parsed) && parsed > 0) {
+            fixTs = parsed;
+          }
+        }
+
+        // Previous bus record if known
+        const existing = this.buses.get(id);
+        const movedFromExisting = existing ? haversineMeters(existing.rawLat, existing.rawLng, rawLat, rawLng) : 999;
+
+        // Fast path: identical upstream fix & position -> skip 5 polyline projections + object allocation
+        if (existing && !existing.isCachedFallback && existing.routeParentId === routeParentId && fixTs <= existing.fixTs && movedFromExisting < 2) {
+          existing.lastSeen = now;
+          existing.ageAtPollSec = Math.max(0, Math.round((now - existing.fixTs) / 1000));
+          busesFoundOnRoute++;
+          continue;
+        }
+
+        const stationarySince = (existing && movedFromExisting < 15) ? (existing.stationarySince || now) : now;
+        const nearTerminal = targetFallbackCoords.length >= 2 && (
+          haversineMeters(rawLat, rawLng, targetFallbackCoords[0][0], targetFallbackCoords[0][1]) < 250 ||
+          haversineMeters(rawLat, rawLng, targetFallbackCoords[targetFallbackCoords.length - 1][0], targetFallbackCoords[targetFallbackCoords.length - 1][1]) < 250
+        );
+
+        const prevS = (existing && existing.routeParentId === routeParentId) ? existing.s : null;
+        const fixHist = existing && existing.routeParentId === routeParentId && Array.isArray(existing.fixHist)
+          ? existing.fixHist.slice(-5)
+          : [];
+        if (fixHist.length === 0 || fixTs > fixHist[fixHist.length - 1].ts) {
+          fixHist.push({ lat: rawLat, lng: rawLng, ts: fixTs });
+        }
+
+        // Movement-validated per-bus direction over recent fixes (60-120s) with hysteresis & terminus turnaround
+        let validatedDir = existing && existing.routeParentId === routeParentId ? existing.direction : direction;
+        let dirLockedByMovement = existing && existing.routeParentId === routeParentId ? !!existing.dirLockedByMovement : false;
+        let dirUnclear = false;
+        if (cachedPaths?.upPath && cachedPaths?.downPath && fixHist.length >= 2 && movedFromExisting >= 10) {
+          const firstF = fixHist[0];
+          const lastF = fixHist[fixHist.length - 1];
+          const netDispM = haversineMeters(firstF.lat, firstF.lng, lastF.lat, lastF.lng);
+          const upFirst = routePathService.projectToCorridor(cachedPaths.upPath, firstF.lat, firstF.lng, null);
+          const upLast = routePathService.projectToCorridor(cachedPaths.upPath, lastF.lat, lastF.lng, null);
+          const dnFirst = routePathService.projectToCorridor(cachedPaths.downPath, firstF.lat, firstF.lng, null);
+          const dnLast = routePathService.projectToCorridor(cachedPaths.downPath, lastF.lat, lastF.lng, null);
+          const upProg = (upFirst && upLast) ? (upLast.s - upFirst.s) : 0;
+          const dnProg = (dnFirst && dnLast) ? (dnLast.s - dnFirst.s) : 0;
+          const upPerp = upLast ? upLast.perpDist : 999;
+          const dnPerp = dnLast ? dnLast.perpDist : 999;
+
+          const nearUpEnd = validatedDir === 'UP' && existing && existing.s >= (cachedPaths.upPath.totalDist - 350);
+          const nearDnEnd = validatedDir === 'DOWN' && existing && existing.s >= (cachedPaths.downPath.totalDist - 350);
+
+          if (nearUpEnd && dnPerp <= 60 && dnProg >= 50) {
+            validatedDir = 'DOWN';
+            dirLockedByMovement = true;
+          } else if (nearDnEnd && upPerp <= 60 && upProg >= 50) {
+            validatedDir = 'UP';
+            dirLockedByMovement = true;
+          } else if (fixHist.length >= 3 && netDispM >= 80) {
+            if (upPerp <= 60 && upProg >= 50 && dnProg <= -20) {
+              validatedDir = 'UP';
+              dirLockedByMovement = true;
+            } else if (dnPerp <= 60 && dnProg >= 50 && upProg <= -20) {
+              validatedDir = 'DOWN';
+              dirLockedByMovement = true;
+            } else if (upPerp > 60 && dnPerp > 60) {
+              dirUnclear = true;
+            }
+          } else if (upPerp > 60 && dnPerp > 60) {
+            dirUnclear = true;
+          }
+        }
+
+        // Project onto route polyline whenever cached or in viewer interest set (reuse if moved < 3m)
+        const canReuseSnap = existing && existing.isSnapped && existing.routeParentId === routeParentId && existing.direction === validatedDir && movedFromExisting < 3;
+        let projection = canReuseSnap
+          ? {
+              isSnapped: true,
+              isVerified: existing.isVerified,
+              isOffRoute: existing.isOffRoute,
+              lat: existing.lat,
+              lng: existing.lng,
+              heading: existing.heading,
+              direction: existing.direction,
+              s: existing.s,
+              perpDist: existing.perpDist || 0,
+              lookahead: existing.lookahead || []
+            }
+          : (shouldProject
+              ? await routePathService.projectBus({
+                  routeParentId,
+                  routeId: targetRouteId,
+                  direction: validatedDir,
+                  lat: rawLat,
+                  lng: rawLng,
+                  prevDist: (existing && existing.routeParentId === routeParentId && existing.direction === validatedDir) ? prevS : null,
+                  rawHeading: isNaN(rawHeading) ? 0 : rawHeading,
+                  fallbackCoords: targetFallbackCoords
+                })
+              : {
+                  isSnapped: false,
+                  isVerified: false,
+                  isOffRoute: true,
+                  lat: rawLat,
+                  lng: rawLng,
+                  heading: isNaN(rawHeading) ? 0 : rawHeading,
+                  direction,
+                  s: 0,
+                  perpDist: 0,
+                  lookahead: []
+                });
+
+        // Phase 2: if fix is >60 m from its route polyline, hold at last good s instead of drawing off-road (e.g. in a lake)
+        if (!projection.isSnapped && projection.perpDist > 60 && existing && existing.isSnapped && existing.routeParentId === routeParentId) {
+          projection = {
+            ...projection,
+            lat: existing.lat,
+            lng: existing.lng,
+            s: existing.s,
+            heading: existing.heading,
+            direction: existing.direction,
+            isOffRoute: true
+          };
+        }
+
+        // Noise rule: reject fix implying > 90 km/h (25 m/s) or jump > 500 m without plausible interval
+        if (existing && !existing.isCachedFallback && fixTs > existing.fixTs) {
+          const dtFixSec = (fixTs - existing.fixTs) / 1000;
+          const jumpM = haversineMeters(existing.rawLat, existing.rawLng, rawLat, rawLng);
+          if ((dtFixSec > 0 && jumpM / dtFixSec > 25) || (jumpM > 500 && dtFixSec < 25)) {
+            continue;
+          }
+        }
+
+        // Identity stability: key by vehicleid; require 3 consecutive fixes on another route before switching
+        if (existing && !existing.isCachedFallback && existing.routeParentId !== routeParentId) {
+          this.multiRouteVehicles.add(id);
+          const samePending = existing.pendingRouteId === routeParentId;
+          const nextCount = samePending ? (existing.pendingRouteCount || 1) + 1 : 1;
+          existing.pendingRouteId = routeParentId;
+          existing.pendingRouteCount = nextCount;
+          if (nextCount < 3) {
+            this.candidateDecisions.keptExisting++;
+            continue;
+          }
+          this.candidateDecisions.newerFix++;
+        } else if (existing) {
+          existing.pendingRouteId = null;
+          existing.pendingRouteCount = 0;
+        }
+
+        // Derive genuine speed (m/s) from consecutive fix deltas
+        let speedMs = rawSpeed > 0 ? parseFloat(((rawSpeed * 1000) / 3600).toFixed(2)) : 0;
+        if (rawSpeed === 0 && existing && !existing.isCachedFallback && existing.routeParentId === routeParentId && fixTs > existing.fixTs) {
+          const dtFixSec = (fixTs - existing.fixTs) / 1000;
+          if (dtFixSec >= 3 && dtFixSec <= 120) {
+            let deltaDist = 0;
+            if (projection.isSnapped && existing.isSnapped && existing.direction === projection.direction && projection.s >= existing.s) {
+              deltaDist = projection.s - existing.s;
+            } else {
+              deltaDist = haversineMeters(existing.rawLat, existing.rawLng, rawLat, rawLng);
+            }
+            if (deltaDist >= 4 && deltaDist < 1800) {
+              const observedMs = Math.min(22, deltaDist / dtFixSec);
+              speedMs = existing.speedMs > 0
+                ? parseFloat((0.6 * observedMs + 0.4 * existing.speedMs).toFixed(2))
+                : parseFloat(observedMs.toFixed(2));
+            } else if (deltaDist < 4 && dtFixSec >= 10) {
+              speedMs = 0;
+            } else {
+              speedMs = existing.speedMs || 0;
+            }
+          } else if (existing.speedMs > 0) {
+            speedMs = existing.speedMs;
+          }
+        } else if (rawSpeed === 0 && existing && !existing.isCachedFallback && existing.routeParentId === routeParentId && fixTs === existing.fixTs) {
+          speedMs = existing.speedMs || 0;
+        }
+
+        const speed = Math.round(speedMs * 3.6);
+
+        let unverifiedReason = null;
+        if (!projection.isVerified) {
+          if (projection.unverifiedReason) unverifiedReason = projection.unverifiedReason;
+          else if (projection.perpDist >= 999 && !projection.isSnapped && projection.s === 0 && projection.perpDist === 999) unverifiedReason = 'missing_geometry';
+          else if (now - fixTs > 90000) unverifiedReason = 'stale_fix';
+          else if (projection.perpDist > 5000) unverifiedReason = 'at_depot_terminal';
+          else unverifiedReason = 'distance_gt_50m';
+        }
+
+        const busRecord = {
+          id,
+          plate,
+          route: routeNo,
+          routeParentId,
+          routeId: targetRouteId,
+          direction: projection.direction,
+          lat: projection.lat,
+          lng: projection.lng,
+          rawLat,
+          rawLng,
+          heading: projection.heading,
+          speed,
+          speedMs,
+          typeCode: typeClassification.code,
+          typeName: typeClassification.name,
+          typeClass: typeClassification.typeCode, // 'standard' | 'ac' | 'express' | 'feeder'
+          subFamily: typeClassification.subFamily || 'std',
+          classSource: typeClassification.source, // 'upstream' | 'heuristic'
+          serviceType: String(serviceType || ''),
+          serviceTypeId: Number(serviceTypeId || 0),
+          stationarySince,
+          nearTerminal,
+          isExpress: typeClassification.isExpress ? 1 : 0,
+          isAC: typeClassification.isAC ? 1 : 0,
+          isFeeder: typeClassification.isFeeder ? 1 : 0,
+          isStandard: typeClassification.isStandard ? 1 : 0,
+          nextStop: String(nextStop).trim(),
+          eta: String(eta).trim(),
+          isVerified: projection.isVerified,
+          unverifiedReason,
+          isOffRoute: projection.isOffRoute,
+          isSnapped: projection.isSnapped,
+          isRunning: item.tripposition === 1 || item.stopCoveredStatus === 1,
+          tripposition: item.tripposition !== undefined ? Number(item.tripposition) : 1,
+          isOnDuty: item.tripposition === undefined || item.tripposition === null ? true : Number(item.tripposition) === 1,
+          ageAtPollSec: Math.max(0, Math.round((now - fixTs) / 1000)),
+          s: Math.round(projection.s),
+          perpDist: Math.round(projection.perpDist),
+          lookahead: projection.lookahead,
+          fixTs,
+          fixHist,
+          dirLockedByMovement,
+          dirUnclear,
+          isCachedFallback: false,
+          lastSeen: now
+        };
+
+        this.buses.set(id, busRecord);
+        busesFoundOnRoute++;
+      }
+    };
+
+    if (details.up) {
+      if (details.up.mapData) await processVehicles(details.up.mapData, 'UP');
+      if (details.up.data) {
+        for (const stop of details.up.data) {
+          if (stop.vehicleDetails) await processVehicles(stop.vehicleDetails, 'UP');
+        }
+      }
+    }
+
+    if (details.down) {
+      if (details.down.mapData) await processVehicles(details.down.mapData, 'DOWN');
+      if (details.down.data) {
+        for (const stop of details.down.data) {
+          if (stop.vehicleDetails) await processVehicles(stop.vehicleDetails, 'DOWN');
+        }
+      }
+    }
+
+    if (busesFoundOnRoute > 0) {
+      this.cachedCompactResponse = null;
+    }
+    return busesFoundOnRoute;
+  }
+
+  cleanupStaleBuses() {
+    const now = Date.now();
+    let removed = 0;
+
+    for (const [id, bus] of this.buses.entries()) {
+      if (bus.isCachedFallback) continue;
+      // Prune only on age (> 5 minutes since lastrefreshon), never on upstream errors
+      const ageMs = now - (bus.fixTs || bus.lastSeen);
+      if (ageMs > CONFIG.BUS_TTL_MS) {
+        this.buses.delete(id);
+        this.droppedBusIds.add(id);
+        removed++;
+      }
+    }
+    if (removed > 0) {
+      this.cachedCompactResponse = null;
+    }
+  }
+
+  getBusById(id) {
+    const bus = this.buses.get(Number(id));
+    if (!bus) return null;
+    return {
+      ...bus,
+      ageSec: Math.floor((Date.now() - bus.lastSeen) / 1000)
+    };
+  }
+
+  getBusesForRoute(routeParentId) {
+    const pid = Number(routeParentId);
+    const result = [];
+    const now = Date.now();
+    for (const bus of this.buses.values()) {
+      if (bus.routeParentId === pid) {
+        result.push({
+          ...bus,
+          ageSec: Math.floor((now - bus.lastSeen) / 1000)
+        });
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Returns top busiest routes by active bus count
+   */
+  getBusiestRoutes(limit = 8) {
+    const counts = new Map();
+    for (const b of this.buses.values()) {
+      const pid = b.routeParentId;
+      if (!counts.has(pid)) {
+        counts.set(pid, { routeParentId: pid, routeNo: b.route, busCount: 0 });
+      }
+      counts.get(pid).busCount++;
+    }
+
+    return Array.from(counts.values())
+      .sort((a, b) => b.busCount - a.busCount)
+      .slice(0, limit);
+  }
+
+  /**
+   * Generates compact wire format supporting ?since= and ?bbox=
+   */
+  getCompactBuses(since = null, bbox = null) {
+    const now = Date.now();
+    this.lastViewerPollAt = now;
+    const uptimeSec = Math.floor((now - this.bootTime) / 1000);
+    const sinceTs = since ? parseInt(since, 10) : 0;
+
+    let minLng = -180, minLat = -90, maxLng = 180, maxLat = 90;
+    let hasBbox = false;
+    if (bbox && typeof bbox === 'string') {
+      const parts = bbox.split(',').map(Number);
+      if (parts.length === 4 && !parts.some(isNaN)) {
+        [minLng, minLat, maxLng, maxLat] = parts;
+        hasBbox = true;
+        this.recordViewerBbox(minLng, minLat, maxLng, maxLat);
+      }
+    }
+
+    // Cached response check when no since (3s cache matching 3s client poll)
+    if (!sinceTs && this.cachedCompactResponse && (now - this.cachedResponseTime < 3000)) {
+      if (!hasBbox) return this.cachedCompactResponse;
+      // Compute inViewCount for this viewer's bbox on cached fleet
+      let inViewCount = 0;
+      for (const b of this.cachedCompactResponse.buses) {
+        if (b[4] >= minLng && b[4] <= maxLng && b[3] >= minLat && b[3] <= maxLat) inViewCount++;
+      }
+      return { ...this.cachedCompactResponse, inViewCount };
+    }
+
+    const busesArray = [];
+    let standardCount = 0;
+    let acCount = 0;
+    let expressCount = 0;
+    let feederCount = 0;
+    let inViewCount = 0;
+    let unverifiedCount = 0;
+    let maxBusLastSeen = 0;
+    let liveCount = 0;
+    let cachedCount = 0;
+    const seenPlates = new Set();
+
+    const subCounts = { all: 0, exp: 0, ring: 0, g: 0, kbs: 0 };
+    const rpSorted = this.routePollIntervals.length ? [...this.routePollIntervals].sort((a, b) => a - b) : [];
+    const rp90 = rpSorted.length ? rpSorted[Math.min(rpSorted.length - 1, Math.floor(rpSorted.length * 0.9))] : 120;
+    const LIVE_AGE_SEC = Math.max(150, Math.min(240, rp90 + 45));
+
+    for (const b of this.buses.values()) {
+      if (b.isOnDuty === false) continue; // Off-duty buses (tripposition !== 1) hidden by default
+      const ageSec = Math.max(0, Math.floor((now - (b.fixTs || b.lastSeen)) / 1000));
+      if (ageSec > 300) continue; // >300s hidden; 150-300s sent for dimmed display only
+
+      const plateKey = String(b.plate || b.id).toUpperCase().trim();
+      if (seenPlates.has(plateKey)) continue; // Deduplicated by plate & vehicleId
+      seenPlates.add(plateKey);
+
+      const isLive = ageSec <= LIVE_AGE_SEC;
+      if (isLive) {
+        // Mutually exclusive 4-category counts over live (<=150s) deduped fleet
+        if (b.typeClass === 'express') {
+          expressCount++;
+          subCounts.all++;
+          const sf = b.subFamily || 'exp';
+          if (subCounts[sf] !== undefined) subCounts[sf]++;
+        } else if (b.typeClass === 'feeder') feederCount++;
+        else if (b.typeClass === 'ac') acCount++;
+        else standardCount++;
+
+        if (b.isCachedFallback) cachedCount++;
+        else liveCount++;
+
+        if (hasBbox && b.lng >= minLng && b.lng <= maxLng && b.lat >= minLat && b.lat <= maxLat) {
+          inViewCount++;
+        }
+      }
+
+      if (b.isVerified === false || b.isOffRoute) unverifiedCount++;
+      if (b.lastSeen > maxBusLastSeen) maxBusLastSeen = b.lastSeen;
+
+      if (sinceTs > 0 && b.lastSeen < sinceTs) {
+        continue;
+      }
+
+      busesArray.push([
+        b.id,
+        b.plate,
+        b.route,
+        b.lat,
+        b.lng,
+        b.heading,
+        b.speed,
+        b.typeCode,
+        b.nextStop,
+        b.eta,
+        ageSec,
+        b.isOffRoute ? 1 : 0,
+        b.lookahead || [],
+        b.isExpress ? 1 : 0,
+        b.routeParentId || 0,
+        b.direction || 'UP',
+        b.s || 0,
+        b.speedMs || 0,
+        b.fixTs || now,
+        b.isSnapped ? 1 : 0,
+        b.typeClass || 'standard',
+        b.subFamily || 'std',
+        b.dirUnclear ? 1 : 0
+      ]);
+    }
+
+    const hasLivePolls = this.lastSuccessfulPoll > 0;
+    const stalenessSec = hasLivePolls ? Math.floor((now - this.lastSuccessfulPoll) / 1000) : uptimeSec;
+    const cachedAgeSec = this.snapshotTimestamp > 0 ? Math.floor((now - this.snapshotTimestamp) / 1000) : stalenessSec;
+    const isUpstreamOffline = hasLivePolls ? (stalenessSec > 90) : (uptimeSec > 30);
+    const isUsingCached = liveCount === 0 && cachedCount > 0;
+
+    let status = 'live';
+    if (this.buses.size < 20 && uptimeSec < 30 && !isUsingCached) {
+      status = 'warming';
+    } else if (isUsingCached) {
+      status = 'cached';
+    } else if (isUpstreamOffline) {
+      status = 'upstream_offline';
+    }
+
+    const liveTotal = standardCount + acCount + expressCount + feederCount;
+    const payload = {
+      serverTs: now,
+      ts: now,
+      status,
+      stale: status !== 'live' && status !== 'warming',
+      isCached: isUsingCached,
+      cachedAgeSec: isUsingCached ? cachedAgeSec : 0,
+      upstreamOffline: isUpstreamOffline,
+      stalenessSec,
+      total: liveTotal,
+      unverifiedCount,
+      inViewCount: hasBbox ? inViewCount : liveTotal,
+      counts: {
+        all: liveTotal,
+        standard: standardCount,
+        ac: acCount,
+        express: expressCount,
+        feeder: feederCount,
+        regular: standardCount + acCount + feederCount,
+        subCounts
+      },
+      fields: [
+        'id', 'plate', 'route', 'lat', 'lng', 'heading', 'speed', 'type',
+        'nextStop', 'eta', 'ageSec', 'isOffRoute', 'lookahead', 'isExpress',
+        'routeParentId', 'direction', 's', 'speedMs', 'fixTs', 'isSnapped', 'typeClass'
+      ],
+      buses: busesArray,
+      dropped: sinceTs > 0 ? Array.from(this.droppedBusIds) : []
+    };
+
+    const hash = crypto.createHash('md5').update(`${maxBusLastSeen}-${busesArray.length}-${status}`).digest('hex').slice(0, 12);
+    payload.etag = `W/"${hash}"`;
+
+    if (!sinceTs) {
+      this.cachedCompactResponse = payload;
+      this.cachedResponseTime = now;
+    }
+
+    return payload;
+  }
+
+  getCompactBusesSerialized(since = null, bbox = null) {
+    const now = Date.now();
+    const data = this.getCompactBuses(since, bbox);
+    if (!since && !bbox && this.cachedGzipBuffer && this.cachedGzipEtag === data.etag && (now - this.cachedGzipTime < 3000)) {
+      return { etag: this.cachedGzipEtag, jsonBuf: this.cachedJsonBuffer, gzipBuf: this.cachedGzipBuffer };
+    }
+    const jsonBuf = Buffer.from(JSON.stringify(data));
+    const gzipBuf = zlib.gzipSync(jsonBuf, { level: 1 });
+    if (!since && !bbox) {
+      this.cachedJsonBuffer = jsonBuf;
+      this.cachedGzipBuffer = gzipBuf;
+      this.cachedGzipEtag = data.etag;
+      this.cachedGzipTime = now;
+    }
+    return { etag: data.etag, jsonBuf, gzipBuf };
+  }
+
+  getWaterfallAudit() {
+    const now = Date.now();
+    const seenPlates = new Set();
+    let dedupStore = 0;
+    let validCoords = 0;
+    let onDuty = 0;
+    let offDuty = 0;
+    const ageBuckets = { le60: 0, le90: 0, le120: 0, bt120_300: 0, gt300: 0 };
+    const serviceTypes = {};
+    const tripPositions = {};
+    const families = { ex: 0, r500NonAc: 0, gSeries: 0, kbs: 0, mf: 0, vSeries: 0, kia: 0, acSuffix: 0, other: 0 };
+    const mfBuses = [];
+    const tp1Stats = [];
+
+    for (const b of this.buses.values()) {
+      const pk = String(b.plate || b.id).toUpperCase().trim();
+      if (seenPlates.has(pk)) continue;
+      seenPlates.add(pk);
+      dedupStore++;
+
+      if (b.lat >= 11.5 && b.lat <= 18.5 && b.lng >= 74.0 && b.lng <= 78.6) validCoords++;
+      const tp = b.tripposition ?? 1;
+      tripPositions[tp] = (tripPositions[tp] || 0) + 1;
+      const stKey = `${b.serviceTypeId || 0}:${b.serviceType || 'unknown'}`;
+      serviceTypes[stKey] = (serviceTypes[stKey] || 0) + 1;
+
+      const ageSec = Math.max(0, Math.round((now - (b.fixTs || b.lastSeen)) / 1000));
+      const statMin = b.stationarySince ? parseFloat(((now - b.stationarySince) / 60000).toFixed(1)) : 0;
+
+      if (b.isOnDuty !== false) {
+        onDuty++;
+        if (ageSec <= 60) ageBuckets.le60++;
+        if (ageSec <= 90) ageBuckets.le90++;
+        if (ageSec <= 120) ageBuckets.le120++;
+        else if (ageSec <= 300) ageBuckets.bt120_300++;
+        else ageBuckets.gt300++;
+
+        tp1Stats.push({
+          ageSec,
+          statMin,
+          perpDist: b.perpDist ?? 0,
+          nearTerminal: !!b.nearTerminal,
+          speed: b.speed || 0
+        });
+      } else {
+        offDuty++;
+      }
+
+      if (b.isOnDuty !== false && ageSec <= 120) {
+        const rn = String(b.route || '').toUpperCase().trim();
+        const toks = rn.split(/[\s\-_/]+/).filter(Boolean);
+        const isAC = Number(b.serviceTypeId) === 73 || /^V-/i.test(rn) || /^KIA-/i.test(rn) || /-AC\b/i.test(rn);
+        let matchedAny = false;
+        if (toks.some(t => t.startsWith('EX'))) { families.ex++; matchedAny = true; }
+        if (!isAC && /^500/i.test(rn)) { families.r500NonAc++; matchedAny = true; }
+        if (/^G-/i.test(rn) || /^G\s/i.test(rn)) { families.gSeries++; matchedAny = true; }
+        if (rn.includes('KBS')) { families.kbs++; matchedAny = true; }
+        if (toks.some(t => t.startsWith('MF'))) {
+          families.mf++;
+          matchedAny = true;
+          mfBuses.push({
+            id: b.id, plate: b.plate, route: b.route, tp, ageAtPoll: b.ageAtPollSec ?? ageSec,
+            ageSec, speed: b.speed || 0, statMin, perpDist: b.perpDist ?? 0, nearTerminal: !!b.nearTerminal
+          });
+        }
+        if (/^V-/i.test(rn)) { families.vSeries++; matchedAny = true; }
+        if (/^KIA-/i.test(rn)) { families.kia++; matchedAny = true; }
+        if (/-AC\b/i.test(rn)) { families.acSuffix++; matchedAny = true; }
+        if (!matchedAny) families.other++;
+      }
+    }
+
+    const compact = this.getCompactBuses(null, null);
+    return {
+      ts: new Date(now).toISOString(),
+      rawStoreSize: this.buses.size,
+      dedupStore,
+      validCoords,
+      onDuty,
+      offDuty,
+      ageBuckets,
+      apiBusesPayload: compact.buses.length,
+      healthActiveBuses: this.getStats().activeBuses,
+      serviceTypes,
+      tripPositions,
+      families,
+      mfBuses,
+      tp1Count: tp1Stats.length,
+      tp1Summary: {
+        ageLe90: tp1Stats.filter(x => x.ageSec <= 90).length,
+        ageLe120: tp1Stats.filter(x => x.ageSec <= 120).length,
+        ageGt120: tp1Stats.filter(x => x.ageSec > 120).length,
+        statGt5m: tp1Stats.filter(x => x.statMin >= 5).length,
+        statGt10m: tp1Stats.filter(x => x.statMin >= 10).length,
+        nearTerm: tp1Stats.filter(x => x.nearTerminal).length,
+        perpGt200: tp1Stats.filter(x => x.perpDist > 200).length
+      }
+    };
+  }
+
+  getStats() {
+    const mem = process.memoryUsage();
+    let verifiedBuses = 0;
+    let unverifiedBuses = 0;
+    let expressCount = 0;
+    const offenders = [];
+    const unverifiedReasons = { distance_gt_50m: 0, gap_gt_100m: 0, missing_geometry: 0, at_depot_terminal: 0, stale_fix: 0, other: 0 };
+    for (const b of this.buses.values()) {
+      if (b.isVerified === false || b.isOffRoute) {
+        unverifiedBuses++;
+        const r = b.unverifiedReason || 'distance_gt_50m';
+        unverifiedReasons[r] = (unverifiedReasons[r] || 0) + 1;
+        offenders.push({ id: b.id, plate: b.plate, route: b.route, perpDistM: b.perpDist || 999, reason: r });
+      } else {
+        verifiedBuses++;
+      }
+      if (b.isExpress) expressCount++;
+    }
+    offenders.sort((a, b) => b.perpDistM - a.perpDistM);
+
+    const c = { Standard: 0, AC: 0, Express: 0, Feeder: 0 };
+    const classSources = { upstream: 0, heuristic: 0 };
+    const nowMs = Date.now();
+    const seenPlatesHealth = new Set();
+    let liveAll = 0;
+    let busesFixLt20s = 0;
+    let offDutyHidden = 0;
+    let muted120to300 = 0;
+    let staleOver300 = 0;
+    const ageAtPollList = [];
+    const lagSincePollList = [];
+
+    for (const b of this.buses.values()) {
+      if (b.isOnDuty === false) {
+        offDutyHidden++;
+        continue;
+      }
+      const ageSec = Math.max(0, Math.floor((nowMs - (b.fixTs || b.lastSeen)) / 1000));
+      if (ageSec > 300) {
+        staleOver300++;
+        continue;
+      }
+      const pk = String(b.plate || b.id).toUpperCase().trim();
+      if (seenPlatesHealth.has(pk)) continue;
+      seenPlatesHealth.add(pk);
+
+      if (ageSec > 240) {
+        muted120to300++;
+        continue;
+      }
+      liveAll++;
+      if (ageSec < 20) busesFixLt20s++;
+      const t = BUS_TYPES[b.typeCode] || 'Standard';
+      c[t] = (c[t] || 0) + 1;
+      if (b.classSource === 'upstream') classSources.upstream++;
+      else classSources.heuristic++;
+      if (typeof b.ageAtPollSec === 'number') ageAtPollList.push(b.ageAtPollSec);
+      lagSincePollList.push(Math.max(0, Math.round((nowMs - b.lastSeen) / 1000)));
+    }
+    ageAtPollList.sort((a, b) => a - b);
+    lagSincePollList.sort((a, b) => a - b);
+    const pct = (arr, p) => arr.length ? arr[Math.min(arr.length - 1, Math.floor(arr.length * p))] : 0;
+
+    const dtSec = Math.max(1, (nowMs - this.lastCpuSampleAt) / 1000);
+    if (dtSec >= 10) {
+      const diff = process.cpuUsage(this.lastCpuUsage);
+      this.cpuSecPerMin = parseFloat((((diff.user + diff.system) / 1e6) / dtSec * 60).toFixed(2));
+      this.lastCpuUsage = process.cpuUsage();
+      this.lastCpuSampleAt = nowMs;
+    }
+
+    const latMetrics = this.getLatencyMetrics();
+    const rpSorted = [...this.routePollIntervals].sort((a, b) => a - b);
+    return {
+      activeBuses: liveAll,
+      busesFixLt20s,
+      liveRoutesCount: this.liveRoutes.size,
+      tierCounts: {
+        live: this.liveRoutes.size,
+        hot: this.hotRoutes.size,
+        demoted: this.demotedRoutes.size,
+        cold: this.coldRoutes.size
+      },
+      routePollP50Sec: pct(rpSorted, 0.5),
+      routePollP90Sec: pct(rpSorted, 0.9),
+      routePollP99Sec: pct(rpSorted, 0.99),
+      httpStatusCounts: this.httpStatusCounts,
+      storeSize: this.buses.size,
+      offDutyHidden,
+      muted120to300,
+      staleOver300,
+      ageAtPollP50Sec: pct(ageAtPollList, 0.5),
+      ageAtPollP90Sec: pct(ageAtPollList, 0.9),
+      lagSincePollP50Sec: pct(lagSincePollList, 0.5),
+      lagSincePollP90Sec: pct(lagSincePollList, 0.9),
+      busesTracked: this.buses.size,
+      busesRendered: liveAll,
+      activeConcurrency: this.activeConcurrency,
+      cpuSecPerMin: this.cpuSecPerMin,
+      polylineCacheSize: routePathService.dirPathCache.size,
+      latencyP50Ms: latMetrics.p50,
+      latencyP95Ms: latMetrics.p95,
+      requestsPerSec: latMetrics.reqPerSec,
+      verifiedBuses,
+      unverifiedBuses,
+      unverifiedReasons,
+      snappedBusesCount: verifiedBuses,
+      offRouteBusesCount: unverifiedBuses,
+      multiRouteVehiclesCount: this.multiRouteVehicles.size,
+      candidateDecisions: this.candidateDecisions,
+      worstOffenders: offenders.slice(0, 20),
+      expressBusesCount: expressCount,
+      regularBusesCount: this.buses.size - expressCount,
+      routesPolled: this.routesPolledInSweep || this.hotRoutes.size,
+      watchedRoutesCount: this.watchedRoutesList.length,
+      sweepSeconds: this.lastSweepDuration,
+      lastSweepAt: this.lastSweepAt,
+      discoveredRoutes: routeStore.routes.size,
+      busTypeCounts: c,
+      classificationSources: classSources,
+      adaptiveTiers: {
+        hotRoutesCount: this.hotRoutes.size,
+        coldRoutesCount: this.coldRoutes.size
+      },
+      pollCount: this.totalPollCount,
+      errorCount: this.errorCount,
+      stalenessSec: this.lastSuccessfulPoll > 0 ? Math.floor((Date.now() - this.lastSuccessfulPoll) / 1000) : Math.floor((Date.now() - this.bootTime) / 1000),
+      memory: {
+        rssMB: (mem.rss / 1024 / 1024).toFixed(1),
+        heapUsedMB: (mem.heapUsed / 1024 / 1024).toFixed(1),
+        heapTotalMB: (mem.heapTotal / 1024 / 1024).toFixed(1),
+        externalMB: (mem.external / 1024 / 1024).toFixed(1),
+        arrayBuffersMB: (mem.arrayBuffers / 1024 / 1024).toFixed(1)
+      }
+    };
+  }
+}
+
+export const busRadar = new BusRadar();

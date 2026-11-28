@@ -1,0 +1,8 @@
+{
+  "scripts": {
+    "soak": "node backend/scripts/soak.mjs"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^25.19.0"
+  }
+}

@@ -1,0 +1,20 @@
+# UNTESTED: Requires Docker Desktop running locally
+services:
+  valhalla:
+    image: ghcr.io/gis-ops/docker-valhalla/valhalla:latest
+    container_name: bussin-valhalla
+    ports:
+      - "8002:8002"
+    volumes:
+      - ./custom_files:/custom_files
+    environment:
+      - tile_urls=
+      - min_x=77.30
+      - min_y=12.70
+      - max_x=77.90
+      - max_y=13.25
+      - use_tiles_ignore_pbf=True
+      - build_elevation=False
+      - build_admins=False
+      - build_time_zones=False
+      - serve_tiles=True

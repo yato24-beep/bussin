@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>bussin — live bengaluru bus radar</title>
+    <meta name="description" content="bussin — where's my bus? Live BMTC bus radar, route telemetry, and transit directions for Bengaluru." />
+    <meta name="theme-color" content="#FFFFFF" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+
+    <!-- PWA Manifest & Favicon -->
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icon-192.svg" />
+
+    <!-- Pre-CSS Theme Initializer (Light default unless prefers-color-scheme: dark) -->
+    <script>
+      (function() {
+        var saved = localStorage.getItem('bussin_theme');
+        var theme = saved || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme', theme);
+      })();
+    </script>
+
+    <!-- MapLibre GL CSS (bundled via Vite/local or fallback) -->
+    <link rel="stylesheet" href="/src/styles/main.css" />
+
+    <!-- Optional Runtime Config Override -->
+    <script src="/runtime-config.js"></script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/app.js"></script>
+  </body>
+</html>

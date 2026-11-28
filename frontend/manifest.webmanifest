@@ -1,0 +1,24 @@
+{
+  "name": "VECTRA // BMTC Radar",
+  "short_name": "VECTRA",
+  "description": "Bengaluru Live BMTC Bus Radar & Route Telemetry",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0A0D10",
+  "theme_color": "#0A0D10",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "icon-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "icon-512.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

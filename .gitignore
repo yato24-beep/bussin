@@ -1,0 +1,14 @@
+node_modules
+dist
+.env
+.env.local
+.env.*
+backend/.env
+backend/.env.local
+backend/.env.*
+*.png
+.DS_Store
+Thumbs.db
+backend/data/*.log
+backend/data/gtfs_lookup.json
+scratch/gtfs_tmp/

@@ -1,0 +1,13 @@
+{"tMin":0,"ts":"2026-11-28T07:57:27.080Z","total":1074,"Standard":693,"AC":227,"Express":68,"Feeder":86,"routesPolled":134,"hotRoutes":560,"concurrency":5,"p50Ms":139,"p95Ms":447,"reqPerSec":13.4,"errors":0}
+{"tMin":5,"ts":"2026-11-28T08:02:27.102Z","total":1081,"Standard":675,"AC":226,"Express":78,"Feeder":102,"routesPolled":3115,"hotRoutes":587,"concurrency":4,"p50Ms":306,"p95Ms":960,"reqPerSec":8.1,"errors":0}
+{"tMin":10,"ts":"2026-11-28T08:07:27.120Z","total":768,"Standard":497,"AC":188,"Express":57,"Feeder":26,"routesPolled":5308,"hotRoutes":585,"concurrency":4,"p50Ms":276,"p95Ms":1078,"reqPerSec":7.5,"errors":0}
+{"tMin":15,"ts":"2026-11-28T08:12:27.136Z","total":1456,"Standard":1032,"AC":215,"Express":95,"Feeder":114,"routesPolled":9821,"hotRoutes":488,"concurrency":8,"p50Ms":138,"p95Ms":222,"reqPerSec":33,"errors":0}
+{"tMin":20,"ts":"2026-11-28T08:17:27.155Z","total":2170,"Standard":1631,"AC":275,"Express":146,"Feeder":118,"routesPolled":18668,"hotRoutes":709,"concurrency":8,"p50Ms":154,"p95Ms":569,"reqPerSec":29,"errors":0}
+{"tMin":25,"ts":"2026-11-28T08:22:27.171Z","total":2592,"Standard":2033,"AC":277,"Express":174,"Feeder":108,"routesPolled":26259,"hotRoutes":930,"concurrency":8,"p50Ms":144,"p95Ms":328,"reqPerSec":31.2,"errors":0}
+{"tMin":30,"ts":"2026-11-28T08:27:27.178Z","total":2544,"Standard":2088,"AC":207,"Express":165,"Feeder":84,"routesPolled":31544,"hotRoutes":1019,"concurrency":6,"p50Ms":159,"p95Ms":300,"reqPerSec":21.3,"errors":0}
+{"tMin":35,"ts":"2026-11-28T08:32:27.199Z","total":2847,"Standard":2453,"AC":277,"Express":6,"Feeder":111,"routesPolled":4957,"hotRoutes":1357,"concurrency":4,"p50Ms":235,"p95Ms":453,"reqPerSec":11.2,"errors":0}
+{"tMin":40,"ts":"2026-11-28T08:37:27.210Z","total":2820,"Standard":2456,"AC":254,"Express":4,"Feeder":106,"routesPolled":10439,"hotRoutes":1405,"concurrency":4,"p50Ms":579,"p95Ms":2070,"reqPerSec":6.9,"errors":0}
+{"tMin":45,"ts":"2026-11-28T08:42:27.223Z","total":2594,"Standard":2277,"AC":225,"Express":2,"Feeder":90,"routesPolled":15741,"hotRoutes":1256,"concurrency":8,"p50Ms":151,"p95Ms":248,"reqPerSec":31.3,"errors":0}
+{"tMin":50,"ts":"2026-11-28T08:47:27.246Z","total":2979,"Standard":2641,"AC":239,"Express":2,"Feeder":97,"routesPolled":22728,"hotRoutes":1202,"concurrency":8,"p50Ms":164,"p95Ms":428,"reqPerSec":28.2,"errors":0}
+{"tMin":55,"ts":"2026-11-28T08:52:27.259Z","total":3169,"Standard":2813,"AC":245,"Express":2,"Feeder":109,"routesPolled":31719,"hotRoutes":1197,"concurrency":8,"p50Ms":152,"p95Ms":338,"reqPerSec":29.9,"errors":0}
+{"tMin":60,"ts":"2026-11-28T08:57:27.269Z","total":3311,"Standard":2945,"AC":255,"Express":0,"Feeder":111,"routesPolled":10,"hotRoutes":1486,"concurrency":4,"p50Ms":165,"p95Ms":404,"reqPerSec":4.4,"errors":621}

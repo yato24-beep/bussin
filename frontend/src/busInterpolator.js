@@ -1,0 +1,837 @@
+/**
+ * bussin Buffered Chase Motion Engine
+ *
+ * - Ordered by upstream device timestamp (lastrefreshon, IST)
+ * - Buffered chase interpolation per vehicleId (never restarts on unchanged 3s polls)
+ * - Per-segment path rule: polyline if both fixes snap to same corridor with no gap >150m, else Catmull-Rom curve
+ * - Noise rejection (>90 km/h or >500m jump) & parked deadband (<2 km/h & 3 fixes within 15m)
+ * - Rate-limited heading from smoothed path (stopped buses keep last heading)
+ * - 5-minute TTL (normal up to 2m, muted 2-5m); never hides buses for geometry mismatch
+ */
+
+import { api } from './api.js';
+
+const METERS_PER_LAT = 110574;
+const METERS_PER_LNG = 111320 * Math.cos(12.97 * (Math.PI / 180));
+const MAX_SPEED_MS = 20.0; // 72 km/h hard cap (zero buses > 80 km/h)
+const GLIDE_MIN_SEC = 8;
+const GLIDE_MAX_SEC = 60;
+const GLIDE_DEFAULT_SEC = 16;
+const GLIDE_SMOOTH_ALPHA = 0.35;
+
+function shortestAngleDiff(target, current) {
+  return ((target - current + 540) % 360) - 180;
+}
+
+function haversineMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLng = (lng2 - lng1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLng / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function catmullRomClamped(p0, p1, p2, p3, t) {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const lat = 0.5 * (
+    (2 * p1[0]) +
+    (-p0[0] + p2[0]) * t +
+    (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 +
+    (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3
+  );
+  const lng = 0.5 * (
+    (2 * p1[1]) +
+    (-p0[1] + p2[1]) * t +
+    (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 +
+    (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3
+  );
+  // Clamp against overshoot outside the p1-p2 bounding box + small 10% chord margin
+  const minLat = Math.min(p1[0], p2[0]);
+  const maxLat = Math.max(p1[0], p2[0]);
+  const minLng = Math.min(p1[1], p2[1]);
+  const maxLng = Math.max(p1[1], p2[1]);
+  const padLat = (maxLat - minLat) * 0.08 + 0.00002;
+  const padLng = (maxLng - minLng) * 0.08 + 0.00002;
+  return [
+    Math.max(minLat - padLat, Math.min(maxLat + padLat, lat)),
+    Math.max(minLng - padLng, Math.min(maxLng + padLng, lng))
+  ];
+}
+
+function hasGapGt150m(corridor, s0, s1) {
+  if (!corridor || !corridor.points || !corridor.cumDist) return true;
+  const lo = Math.min(s0, s1);
+  const hi = Math.max(s0, s1);
+  const cum = corridor.cumDist;
+  for (let i = 0; i < cum.length - 1; i++) {
+    if (cum[i + 1] < lo) continue;
+    if (cum[i] > hi) break;
+    if (cum[i + 1] - cum[i] > 150) return true;
+  }
+  return false;
+}
+
+export function deriveShortRoute(routeNo = '') {
+  const cleaned = String(routeNo || '')
+    .trim()
+    .replace(/\s+(UP|DOWN)$/i, '')
+    .trim();
+  if (!cleaned) return '?';
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
+  let idx = 0;
+  while (idx < tokens.length - 1 && /^[A-Za-z]$/.test(tokens[idx])) {
+    idx++;
+  }
+  const first = tokens[idx] || tokens[0];
+  if (!first) return cleaned;
+  if (/^(EXP|EXPRESS|VV-EXP|BUS)$/i.test(first) && tokens[idx + 1]) {
+    return `${first} ${tokens[idx + 1]}`;
+  }
+  return first;
+}
+
+export class BusInterpolator {
+  constructor(onFrame) {
+    this.busTracks = new Map();
+    this.onFrame = onFrame;
+    this.animId = null;
+    this.isRunning = false;
+    this.lastFrameTime = performance.now();
+
+    this.filter = 'all';
+    this.selectedBusId = null;
+    this.selectedRouteNo = null;
+    this.selectedRouteParentId = null;
+    this.selectedRouteBusIds = new Set();
+    this.filter = 'all';
+    this.subFilter = 'all';
+    this.respawnCount = 0;
+    this.segGt500Polyline = 0;
+    this.segGt500Curve = 0;
+
+    this.selectedBusTrail = [];
+    this.lastTrailTime = 0;
+    this.routeGeoms = new Map();
+
+    this.debug = typeof window !== 'undefined' && window.location.search.includes('debug=1');
+    this.lastFpsSampleTime = performance.now();
+    this.frameCount = 0;
+    this.fps = 60;
+    this.frameTimeMs = 16.6;
+    this.frameIntervals = [];
+    this.fixIntervals = [];
+    this.interpMs = 0;
+    this.sourceUpdateMs = 0;
+    this.renderedBusCount = 0;
+    this.hiddenReasons = { stale: 0, filtered: 0, invalid: 0 };
+
+    this.longTasksCount = 0;
+    this.maxLongTaskMs = 0;
+    if (typeof PerformanceObserver !== 'undefined') {
+      try {
+        const obs = new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            this.longTasksCount++;
+            if (entry.duration > this.maxLongTaskMs) {
+              this.maxLongTaskMs = Math.round(entry.duration);
+            }
+          }
+        });
+        obs.observe({ entryTypes: ['longtask'] });
+      } catch {}
+    }
+
+    this.geoJson = { type: 'FeatureCollection', features: [] };
+    this.ticksGeoJson = { type: 'FeatureCollection', features: [] };
+    this.trailGeoJson = {
+      type: 'FeatureCollection',
+      features: [{ type: 'Feature', geometry: { type: 'LineString', coordinates: [] } }]
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          this.stop();
+        } else {
+          this.lastFrameTime = performance.now();
+          this.start();
+        }
+      });
+    }
+  }
+
+  setFilter(filterMode) {
+    const valid = ['all', 'standard', 'ac', 'express', 'feeder'];
+    this.filter = valid.includes(filterMode) ? filterMode : 'all';
+    if (this.filter !== 'express') this.subFilter = 'all';
+  }
+
+  setSubFilter(subFilter) {
+    const valid = ['all', 'exp', 'ring', 'g', 'kbs'];
+    this.subFilter = valid.includes(subFilter) ? subFilter : 'all';
+  }
+
+  setShowUnverified() {
+    // Kept as no-op for backwards compatibility; all valid buses < 5 min are always shown
+  }
+
+  setSelectedBus(id, routeNo = null, routeParentId = null, routeBusIds = null) {
+    const newId = id ? Number(id) : null;
+    if (this.selectedBusId !== newId) {
+      this.selectedBusTrail = [];
+    }
+    this.selectedBusId = newId;
+    this.selectedRouteNo = routeNo;
+    this.selectedRouteParentId = routeParentId ? Number(routeParentId) : null;
+    this.selectedRouteBusIds = Array.isArray(routeBusIds) ? new Set(routeBusIds.map(Number)) : new Set();
+  }
+
+  start() {
+    if (this.isRunning) return;
+    this.isRunning = true;
+    this.lastFrameTime = performance.now();
+
+    const loop = (now) => {
+      if (!this.isRunning) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        this.lastFrameTime = now;
+        this.animId = requestAnimationFrame(loop);
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(0.001, (now - this.lastFrameTime) / 1000));
+      this.frameTimeMs = now - this.lastFrameTime;
+      this.lastFrameTime = now;
+
+      this.frameIntervals.push(this.frameTimeMs);
+      if (this.frameIntervals.length > 120) this.frameIntervals.shift();
+
+      this.frameCount++;
+      if (now - this.lastFpsSampleTime >= 1000) {
+        this.fps = Math.round((this.frameCount * 1000) / (now - this.lastFpsSampleTime));
+        this.frameCount = 0;
+        this.lastFpsSampleTime = now;
+      }
+
+      const tInterp0 = performance.now();
+      this.step(now, dt);
+      this.interpMs = performance.now() - tInterp0;
+      this.renderedBusCount = this.geoJson.features.length;
+
+      if (this.onFrame) {
+        this.onFrame(this.geoJson, this.trailGeoJson, this.ticksGeoJson);
+      }
+
+      this.animId = requestAnimationFrame(loop);
+    };
+
+    this.animId = requestAnimationFrame(loop);
+  }
+
+  setGlideMaxSec(sec) {
+    const val = Number(sec);
+    if (Number.isFinite(val) && val >= GLIDE_MIN_SEC && val <= 120) {
+      this.glideMaxSec = val;
+    }
+  }
+
+  stop() {
+    this.isRunning = false;
+    if (this.animId) {
+      cancelAnimationFrame(this.animId);
+      this.animId = null;
+    }
+  }
+
+  async ensureRouteGeom(routeParentId) {
+    const pid = Number(routeParentId);
+    if (!pid || this.routeGeoms.has(pid)) return this.routeGeoms.get(pid);
+    try {
+      const geom = await api.fetchRouteGeom(pid);
+      if (geom) {
+        if (this.routeGeoms.size >= 400) {
+          const oldest = this.routeGeoms.keys().next().value;
+          this.routeGeoms.delete(oldest);
+        }
+        this.routeGeoms.set(pid, geom);
+        return geom;
+      }
+    } catch {}
+    return null;
+  }
+
+  updateTelemetry(busesArray, droppedIds = [], serverTs = null, isCached = false) {
+    const now = performance.now();
+    const srvNow = serverTs || Date.now();
+    this.isCachedMode = !!isCached;
+
+    if (Array.isArray(droppedIds)) {
+      for (const id of droppedIds) {
+        this.busTracks.delete(id);
+      }
+    }
+
+    if (!Array.isArray(busesArray)) return;
+
+    for (let i = 0; i < busesArray.length; i++) {
+      const b = busesArray[i];
+      const id = b[0];
+      const plate = b[1];
+      const route = b[2];
+      const newLat = b[3];
+      const newLng = b[4];
+      const newHeading = b[5] || 0;
+      const speedKmH = b[6] || 0;
+      const typeCode = b[7];
+      const nextStop = b[8] || '';
+      const eta = b[9] || '';
+      const ageSec = b[10] || 0;
+      const isOffRoute = b[11] === 1;
+      const isExpress = b[13] === 1;
+      const routeParentId = b[14] || 0;
+      const direction = b[15] || 'UP';
+      const packetS = b[16] || 0;
+      const speedMs = b[17] || (speedKmH * 1000) / 3600;
+      const packetFixTs = b[18] || srvNow;
+      const isSnapped = b[19] === 1;
+      const typeClass = b[20] || (isExpress ? 'express' : (typeCode === 1 ? 'ac' : 'standard'));
+      const subFamily = b[21] || (typeClass === 'express' ? 'exp' : (typeClass === 'ac' ? 'ac' : (typeClass === 'feeder' ? 'mf' : 'std')));
+
+      // Invalid coordinate guard (outside Karnataka or 0,0)
+      if (!newLat || !newLng || newLat < 11.5 || newLat > 18.5 || newLng < 74.0 || newLng > 78.6) {
+        continue;
+      }
+
+      let track = this.busTracks.get(id);
+
+      if (!track) {
+        track = {
+          id,
+          plate,
+          route,
+          routeParentId,
+          pendingRouteId: null,
+          pendingRouteCount: 0,
+          direction,
+          typeCode,
+          typeClass,
+          subFamily,
+          isExpress,
+          dispHist: [{ t: now, lat: newLat, lng: newLng }],
+          isSnapped,
+          isOffRoute,
+          lat: newLat,
+          lng: newLng,
+          heading: newHeading,
+          s: packetS,
+          v: Math.min(MAX_SPEED_MS, speedMs),
+          vTarget: Math.min(MAX_SPEED_MS, speedMs),
+          fixTs: packetFixTs,
+          lastFixReceivedTime: now,
+          firstSeenAt: now,
+          segIdx: 0,
+          opacity: 1.0,
+          segMode: isSnapped ? 'polyline' : 'curve',
+          segStartLat: newLat,
+          segStartLng: newLng,
+          segTargetLat: newLat,
+          segTargetLng: newLng,
+          segT: 1.0,
+          segDuration: 15.0,
+          fixHistory: [{ ts: packetFixTs, lat: newLat, lng: newLng, s: packetS, direction, speedKmH }],
+          fixBuffer: [{ t: now - ageSec * 1000, ts: packetFixTs, lat: newLat, lng: newLng, s: packetS, direction, speedKmH, isSnapped }],
+          isParked: false,
+          isStopped: false,
+          stoppedSince: null,
+          isWaitingUpdate: false,
+          intervalSec: GLIDE_DEFAULT_SEC,
+          interpFixMonoT: now - ageSec * 1000,
+          renderLagSec: ageSec,
+          glideFrom: null,
+          glideTo: null,
+          glideStartAt: now,
+          glideDurMs: GLIDE_DEFAULT_SEC * 1000,
+          rawLat: newLat,
+          rawLng: newLng,
+          nextStop,
+          eta,
+          ageSec
+        };
+        this.busTracks.set(id, track);
+
+        if (routeParentId && isSnapped) {
+          this.ensureRouteGeom(routeParentId);
+        }
+        continue;
+      }
+
+      // Identity stability: require 3 consecutive packets before switching route
+      let justSwitchedRoute = false;
+      if (track.routeParentId !== routeParentId) {
+        const nextCount = track.pendingRouteId === routeParentId ? track.pendingRouteCount + 1 : 1;
+        track.pendingRouteId = routeParentId;
+        track.pendingRouteCount = nextCount;
+        if (nextCount >= 3) {
+          track.routeParentId = routeParentId;
+          track.route = route;
+          track.pendingRouteId = null;
+          track.pendingRouteCount = 0;
+          justSwitchedRoute = true;
+        }
+      } else {
+        track.pendingRouteId = null;
+        track.pendingRouteCount = 0;
+        track.route = route;
+      }
+
+      track.plate = plate;
+      track.typeCode = typeCode;
+      track.typeClass = typeClass;
+      track.subFamily = subFamily;
+      track.isExpress = isExpress;
+      track.nextStop = nextStop;
+      track.eta = eta;
+      track.ageSec = ageSec;
+      track.lastFixReceivedTime = now; // Always refresh sync time so ageSec is never double-counted
+
+      // Only retarget animation when a genuinely newer device timestamp arrives
+      if (packetFixTs > track.fixTs) {
+        const dtFixSec = Math.max(1, (packetFixTs - track.fixTs) / 1000);
+        const jumpM = haversineMeters(track.rawLat, track.rawLng, newLat, newLng);
+
+        // Noise rule: reject >90 km/h (25 m/s) or >500m jump without plausible interval
+        if ((jumpM / dtFixSec > 25) || (jumpM > 500 && dtFixSec < 25)) {
+          continue;
+        }
+
+        if (dtFixSec >= 2 && dtFixSec <= 180) {
+          this.fixIntervals.push(dtFixSec);
+          if (this.fixIntervals.length > 400) this.fixIntervals.shift();
+        }
+
+        track.fixHistory.push({ ts: packetFixTs, lat: newLat, lng: newLng, s: packetS, direction, speedKmH });
+        if (track.fixHistory.length > 4) track.fixHistory.shift();
+
+        if (!track.fixBuffer) track.fixBuffer = [];
+        const fixMonoT = now - ageSec * 1000;
+        const lastBuf = track.fixBuffer[track.fixBuffer.length - 1];
+        let pushedNewFix = false;
+        if (!lastBuf || packetFixTs > lastBuf.ts) {
+          track.fixBuffer.push({ t: fixMonoT, receivedAt: now, ts: packetFixTs, lat: newLat, lng: newLng, s: packetS, direction, speedKmH, isSnapped });
+          if (track.fixBuffer.length > 8) track.fixBuffer.shift();
+          pushedNewFix = true;
+        }
+
+        // Stopped rule: ONLY when >= 2 NEW fixes (distinct upstream timestamps) have < 10m movement (and if >= 20s apart or speed < 2 km/h)
+        const buf = track.fixBuffer;
+        let stoppedNow = false;
+        if (pushedNewFix && buf.length >= 2) {
+          const prevFix = buf[buf.length - 2];
+          const currFix = buf[buf.length - 1];
+          const movedM = haversineMeters(prevFix.lat, prevFix.lng, currFix.lat, currFix.lng);
+          const dtBufSec = Math.max(1, (currFix.ts - prevFix.ts) / 1000);
+          const impliedKmH = (movedM / dtBufSec) * 3.6;
+          stoppedNow = movedM < 10 && (impliedKmH < 2 || (currFix.speedKmH || 0) < 2);
+        } else if (!pushedNewFix) {
+          stoppedNow = track.isStopped;
+        }
+        track.isStopped = !!stoppedNow;
+        track.isParked = track.isStopped;
+        if (stoppedNow) {
+          if (!track.stoppedSince) track.stoppedSince = now;
+        } else {
+          track.stoppedSince = null;
+        }
+
+        const prevDirection = track.direction;
+        const prevSnapped = track.isSnapped;
+        const prevAgeSec = track.ageSec + (now - track.lastFixReceivedTime) / 1000;
+
+        // Capture current displayed point BEFORE updating track metadata so segment switch has 0m jump
+        const prevDisplayed = {
+          lat: track.lat,
+          lng: track.lng,
+          s: track.s,
+          monoT: track.interpFixMonoT || (lastBuf ? lastBuf.t : fixMonoT),
+          direction: prevDirection,
+          isSnapped: prevSnapped
+        };
+
+        track.direction = direction;
+        track.isSnapped = isSnapped;
+        track.isOffRoute = isOffRoute;
+        track.rawLat = newLat;
+        track.rawLng = newLng;
+        track.fixTs = packetFixTs;
+        track.lastFixReceivedTime = now;
+
+        // Update per-bus smoothed interval clamped [GLIDE_MIN_SEC, this.glideMaxSec || GLIDE_MAX_SEC]
+        const maxGlide = this.glideMaxSec || GLIDE_MAX_SEC;
+        if (dtFixSec >= 2 && dtFixSec <= 180) {
+          const clampedSec = Math.max(GLIDE_MIN_SEC, Math.min(maxGlide, dtFixSec));
+          track.intervalSec = track.intervalSec
+            ? Math.max(GLIDE_MIN_SEC, Math.min(maxGlide, track.intervalSec * (1 - GLIDE_SMOOTH_ALPHA) + clampedSec * GLIDE_SMOOTH_ALPHA))
+            : clampedSec;
+        }
+
+        // Respawn rule: gap > 1.5 km AND prior fix > 120s old -> 200ms fade respawn (excluded from continuous jump metric)
+        const dispFromDisplayed = haversineMeters(track.lat, track.lng, newLat, newLng);
+        if (dispFromDisplayed > 1500 && prevAgeSec > 120) {
+          this.respawnCount++;
+          if (!this.jumpLog) this.jumpLog = [];
+          if (this.jumpLog.length < 100) {
+            this.jumpLog.push({ route: track.route, plate: track.plate, stepM: Math.round(dispFromDisplayed), reason: 'respawn', isRespawn: true });
+          }
+          track.lat = newLat;
+          track.lng = newLng;
+          track.s = packetS;
+          track.interpFixMonoT = fixMonoT;
+          track.glideFrom = null;
+          track.glideTo = null;
+          track.respawnFadeAt = now;
+          track.isRespawnFrame = true;
+          track.segT = 1.0;
+          continue;
+        }
+
+        if (track.isStopped) {
+          track.v = 0;
+          track.vTarget = 0;
+          track.glideFrom = null;
+          track.glideTo = null;
+          track.segT = 1.0;
+          continue;
+        }
+
+        // Set up per-bus real-fix glide using the REAL timestamp gap (never faster than 1.15x real speed)
+        const prevFix = buf.length >= 2 ? buf[buf.length - 2] : null;
+        const realGapMs = prevFix ? Math.max(1000, packetFixTs - prevFix.ts) : Math.max(1000, dtFixSec * 1000);
+        const realDistM = prevFix ? haversineMeters(prevFix.lat, prevFix.lng, newLat, newLng) : 0;
+        const realSpeedMs = Math.min(MAX_SPEED_MS, realDistM / (realGapMs / 1000));
+        const dispDistM = haversineMeters(prevDisplayed.lat, prevDisplayed.lng, newLat, newLng);
+
+        // If displayed icon fell far behind a nearly stationary bus, fade instead of racing
+        if (dispDistM > 600 && dispDistM > realDistM * 2.2) {
+          track.lat = newLat;
+          track.lng = newLng;
+          track.s = packetS;
+          track.interpFixMonoT = fixMonoT;
+          track.glideFrom = null;
+          track.glideTo = null;
+          track.respawnFadeAt = now;
+          track.isRespawnFrame = true;
+          track.segT = 1.0;
+          continue;
+        }
+
+        const maxAllowedMs = Math.max(0.5, realSpeedMs * 1.15);
+        const minDurForRealSpeedMs = (dispDistM / maxAllowedMs) * 1000;
+        track.maxAllowedSpeedMs = Math.min(MAX_SPEED_MS, maxAllowedMs);
+        track.glideFrom = prevDisplayed;
+        track.glideTo = {
+          lat: newLat,
+          lng: newLng,
+          s: packetS,
+          monoT: fixMonoT,
+          direction,
+          isSnapped
+        };
+        track.glideStartAt = now;
+        track.glideDurMs = Math.round(Math.max(realGapMs, minDurForRealSpeedMs));
+        track.isWaitingUpdate = false;
+
+        const expectedInterval = Math.max(4, Math.min(45, dtFixSec));
+        const geom = this.routeGeoms.get(track.routeParentId);
+        const corridor = geom ? (direction === 'DOWN' ? geom.down : geom.up) : null;
+
+        // Path rule per segment: polyline iff both fixes snap to same corridor and segment has no gap > 150m
+        const canUsePolyline = !justSwitchedRoute && isSnapped && prevSnapped && prevDirection === direction &&
+          corridor && corridor.points?.length >= 2 &&
+          !hasGapGt150m(corridor, track.s, packetS) && packetS >= track.s;
+
+        if (canUsePolyline) {
+          track.segMode = 'polyline';
+          const dist = Math.max(0, packetS - track.s);
+          if (dist > 500) this.segGt500Polyline++;
+          track.vTarget = Math.min(MAX_SPEED_MS, dist / expectedInterval);
+          track.targetS = packetS;
+        } else if (!isSnapped && dtFixSec > 60) {
+          // Issue 6: no trustworthy geometry and gap > 60s -> do not glide across blocks; hold & ease at next fix
+          track.lat = newLat;
+          track.lng = newLng;
+          track.s = packetS;
+          track.respawnFadeAt = now;
+          track.segT = 1.0;
+          track.v = 0;
+          track.vTarget = 0;
+        } else {
+          track.segMode = 'curve';
+          track.segStartLat = track.lat;
+          track.segStartLng = track.lng;
+          track.segTargetLat = newLat;
+          track.segTargetLng = newLng;
+          track.segT = 0;
+          const dist = dispFromDisplayed;
+          if (dist > 500) this.segGt500Curve++;
+          track.segDuration = Math.max(expectedInterval, dist / MAX_SPEED_MS);
+          track.vTarget = Math.min(MAX_SPEED_MS, dist / track.segDuration);
+        }
+      }
+
+      if (routeParentId && isSnapped && !this.routeGeoms.has(routeParentId)) {
+        this.ensureRouteGeom(routeParentId);
+      }
+    }
+  }
+
+  step(now, dt) {
+    const filter = this.filter;
+    this.geoJson.features = [];
+    this.ticksGeoJson.features = [];
+    const hidden = { stale: 0, filtered: 0, invalid: 0 };
+
+    for (const [id, track] of this.busTracks.entries()) {
+      if (!track.lat || !track.lng || track.lat < 11.5 || track.lat > 18.5 || track.lng < 74.0 || track.lng > 78.6) {
+        hidden.invalid++;
+        continue;
+      }
+
+      const timeSinceFix = (now - track.lastFixReceivedTime) / 1000;
+      const totalAge = track.ageSec + timeSinceFix;
+
+      // Live threshold = 150s (p95 gap 20s + sweep); 150-300s shown dimmed; >300s deleted
+      if (totalAge > 300) {
+        hidden.stale++;
+        this.busTracks.delete(id);
+        continue;
+      }
+
+      const isSelected = track.id === this.selectedBusId;
+      const isRouteMatch = (this.selectedRouteNo && track.route === this.selectedRouteNo) ||
+        (this.selectedRouteParentId && track.routeParentId === this.selectedRouteParentId) ||
+        this.selectedRouteBusIds.has(track.id);
+
+      // Selected route bypasses type filter so all buses of a searched route are drawn
+      if (filter !== 'all' && track.typeClass !== filter && !isRouteMatch && !isSelected) {
+        hidden.filtered++;
+        continue;
+      }
+      if (filter === 'express' && this.subFilter !== 'all' && track.subFamily !== this.subFilter && !isRouteMatch && !isSelected) {
+        hidden.filtered++;
+        continue;
+      }
+
+      // Dimmed (0.5 opacity) for 150-300s stale fixes, full opacity for live <=150s
+      if (track.respawnFadeAt && (now - track.respawnFadeAt) >= 200) {
+        track.respawnFadeAt = null;
+      }
+      const respawnFade = track.respawnFadeAt ? Math.min(1.0, (now - track.respawnFadeAt) / 200) : 1.0;
+      track.opacity = (totalAge > 150 ? 0.5 : 1.0) * respawnFade;
+
+      if (this.isCachedMode || track.isParked || track.isStopped) {
+        track.v = 0;
+        track.vTarget = 0;
+        track.isWaitingUpdate = false;
+        track.renderLagSec = track.interpFixMonoT ? Math.max(0, (now - track.interpFixMonoT) / 1000) : (track.ageSec || 0);
+      } else {
+        const prevLat = track.lat;
+        const prevLng = track.lng;
+        const geom = this.routeGeoms.get(track.routeParentId);
+        const corridor = geom ? (track.direction === 'DOWN' ? geom.down : geom.up) : null;
+
+        let nextLat = prevLat;
+        let nextLng = prevLng;
+        let targetV = track.vTarget || 0;
+
+        if (track.glideFrom && track.glideTo) {
+          const f0 = track.glideFrom;
+          const f1 = track.glideTo;
+          const durMs = Math.max(1000, track.glideDurMs || GLIDE_DEFAULT_SEC * 1000);
+          const u = Math.max(0, Math.min(1, (now - track.glideStartAt) / durMs));
+          track.isWaitingUpdate = u >= 1;
+          track.interpFixMonoT = f0.monoT + u * (f1.monoT - f0.monoT);
+          track.renderLagSec = Math.max(0, (now - track.interpFixMonoT) / 1000);
+
+          if (u >= 1) {
+            nextLat = f1.lat;
+            nextLng = f1.lng;
+            track.s = f1.s;
+            targetV = 0;
+          } else {
+            const directM = haversineMeters(f0.lat, f0.lng, f1.lat, f1.lng);
+            const canPoly = f0.isSnapped && f1.isSnapped && f0.direction === f1.direction && corridor && corridor.points?.length >= 2 && f1.s >= f0.s && (f1.s - f0.s) <= 1800 && (f1.s - f0.s) <= (directM * 1.35 + 30);
+            if (canPoly) {
+              const targetS = f0.s + u * (f1.s - f0.s);
+              track.s = targetS;
+              const points = corridor.points;
+              const cumDist = corridor.cumDist;
+              let seg = track.segIdx || 0;
+              if (seg >= points.length - 1) seg = points.length - 2;
+              while (seg < points.length - 2 && cumDist[seg + 1] < targetS) seg++;
+              while (seg > 0 && cumDist[seg] > targetS) seg--;
+              track.segIdx = seg;
+              const pA = points[seg];
+              const pB = points[seg + 1] || pA;
+              const segLen = cumDist[seg + 1] - cumDist[seg];
+              const ptT = segLen > 0 ? Math.max(0, Math.min(1, (targetS - cumDist[seg]) / segLen)) : 0;
+              nextLat = pA[0] + ptT * (pB[0] - pA[0]);
+              nextLng = pA[1] + ptT * (pB[1] - pA[1]);
+              if (haversineMeters(prevLat, prevLng, nextLat, nextLng) > 25) {
+                // Polyline s mismatch with f0.lat/lng -> disable polyline for this segment to prevent snap jump
+                f0.isSnapped = false;
+                nextLat = f0.lat + u * (f1.lat - f0.lat);
+                nextLng = f0.lng + u * (f1.lng - f0.lng);
+                targetV = haversineMeters(f0.lat, f0.lng, f1.lat, f1.lng) / (durMs / 1000);
+              } else {
+                targetV = (f1.s - f0.s) / (durMs / 1000);
+              }
+            } else {
+              nextLat = f0.lat + u * (f1.lat - f0.lat);
+              nextLng = f0.lng + u * (f1.lng - f0.lng);
+              targetV = haversineMeters(f0.lat, f0.lng, f1.lat, f1.lng) / (durMs / 1000);
+            }
+          }
+        } else {
+          // Only 1 fix seen so far -> hold at newest fix, not stopped
+          track.isWaitingUpdate = false;
+          track.renderLagSec = track.interpFixMonoT ? Math.max(0, (now - track.interpFixMonoT) / 1000) : (track.ageSec || 0);
+        }
+
+        track.v = Math.max(0, Math.min(MAX_SPEED_MS, targetV));
+        // Frame jump guard: never jump > 15 m between consecutive continuous frames
+        const stepM = haversineMeters(prevLat, prevLng, nextLat, nextLng);
+        const frameSpeedCapMs = track.maxAllowedSpeedMs ? Math.min(MAX_SPEED_MS, track.maxAllowedSpeedMs) : MAX_SPEED_MS;
+        const maxFrameM = Math.min(14.5, frameSpeedCapMs * Math.max(0.001, dt));
+        if (stepM > maxFrameM && !track.isRespawnFrame) {
+          if (!this.jumpLog) this.jumpLog = [];
+          if (this.jumpLog.length < 100 && stepM > 14.5) {
+            const reason = track.glideFrom && track.glideTo && track.glideFrom.direction !== track.glideTo.direction ? 'dirFlip' : 'snap';
+            this.jumpLog.push({ route: track.route, plate: track.plate, stepM: Math.round(stepM), reason, isRespawn: false });
+          }
+          const frac = maxFrameM / stepM;
+          track.lat = prevLat + (nextLat - prevLat) * frac;
+          track.lng = prevLng + (nextLng - prevLng) * frac;
+        } else {
+          track.lat = nextLat;
+          track.lng = nextLng;
+        }
+        track.isRespawnFrame = false;
+
+        // Recompute opacity so waiting buses look dimmed/distinct from live moving buses
+        if (track.isWaitingUpdate) {
+          track.opacity = (totalAge > 150 ? 0.42 : 0.55) * respawnFade;
+        }
+
+        // Heading from smoothed >=3s displayed movement; stopped buses keep last moving heading
+        if (!track.dispHist) track.dispHist = [];
+        const lastH = track.dispHist[track.dispHist.length - 1];
+        if (!lastH || (now - lastH.t) >= 250) {
+          track.dispHist.push({ t: now, lat: track.lat, lng: track.lng });
+          while (track.dispHist.length > 2 && (now - track.dispHist[1].t) >= 3500) {
+            track.dispHist.shift();
+          }
+        }
+        const ref = track.dispHist[0];
+        const wLatM = ref ? (track.lat - ref.lat) * METERS_PER_LAT : (track.lat - prevLat) * METERS_PER_LAT;
+        const wLngM = ref ? (track.lng - ref.lng) * METERS_PER_LNG : (track.lng - prevLng) * METERS_PER_LNG;
+        const wMovedM = Math.hypot(wLatM, wLngM);
+        if (wMovedM > 1.5 && track.v >= 0.4) {
+          const targetH = (Math.round(Math.atan2(wLngM, wLatM) * (180 / Math.PI)) + 360) % 360;
+          const diff = shortestAngleDiff(targetH, track.heading);
+          const maxTurn = 120 * dt;
+          const stepH = Math.abs(diff) <= maxTurn ? diff : Math.sign(diff) * maxTurn;
+          track.heading = Math.round((track.heading + stepH + 360) % 360);
+        }
+      }
+
+      const isDimmed = (this.selectedBusId !== null || this.selectedRouteNo !== null) && !isSelected && !isRouteMatch;
+      const suffix = (isSelected || isRouteMatch) ? '_selected' : (isDimmed ? '_dimmed' : '');
+      const badgeImage = `badge_${track.typeClass}${suffix}`;
+      const shortRoute = deriveShortRoute(track.route);
+
+      // Stable priority: selected > routeMatch > continuous visibility time > vehicleId hash (NEVER speed/position)
+      const visAgeSec = Math.min(3600, Math.floor((now - track.firstSeenAt) / 1000));
+      const idTie = ((track.id * 2654435761) >>> 0) / 4294967296;
+      const sortKey = isSelected ? 100000 : (isRouteMatch ? 50000 : (visAgeSec + idTie));
+
+      this.geoJson.features.push({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: [track.lng, track.lat] },
+        properties: {
+          id: track.id,
+          route: track.route,
+          routeParentId: track.routeParentId,
+          shortRoute,
+          suffix,
+          badgeImage,
+          sortKey,
+          serviceClass: track.typeClass,
+          subFamily: track.subFamily || 'std',
+          isSelected: isSelected ? 1 : 0,
+          isRouteMatch: isRouteMatch ? 1 : 0,
+          isDimmed: isDimmed ? 1 : 0,
+          opacity: track.opacity,
+          isWaitingUpdate: track.isWaitingUpdate ? 1 : 0,
+          heading: track.heading,
+          speed: Math.round(track.v * 3.6),
+          s: Math.round(track.s),
+          isSnapped: track.isSnapped ? 1 : 0,
+          rawLat: track.rawLat,
+          rawLng: track.rawLng
+        }
+      });
+
+      if (isSelected && now - this.lastTrailTime >= 1000) {
+        this.lastTrailTime = now;
+        this.selectedBusTrail.push([track.lng, track.lat]);
+        if (this.selectedBusTrail.length > 25) this.selectedBusTrail.shift();
+        this.trailGeoJson.features[0].geometry.coordinates = this.selectedBusTrail;
+      }
+    }
+    this.hiddenReasons = hidden;
+  }
+
+  getBus(id) {
+    return this.busTracks.get(Number(id)) || null;
+  }
+
+  getDebugMetrics(lastPollBytes = 0) {
+    const sorted = [...this.frameIntervals].sort((a, b) => a - b);
+    const p95Frame = sorted.length > 0 ? sorted[Math.floor(sorted.length * 0.95)].toFixed(1) : this.frameTimeMs.toFixed(1);
+    const maxFrame = sorted.length > 0 ? sorted[sorted.length - 1].toFixed(1) : this.frameTimeMs.toFixed(1);
+
+    const now = performance.now();
+    const ages = [];
+    let snappedCount = 0;
+    for (const track of this.busTracks.values()) {
+      ages.push(track.ageSec + (now - track.lastFixReceivedTime) / 1000);
+      if (track.isSnapped) snappedCount++;
+    }
+    ages.sort((a, b) => a - b);
+    const p50Fix = ages.length > 0 ? ages[Math.floor(ages.length * 0.5)].toFixed(1) : '0.0';
+    const p95Fix = ages.length > 0 ? ages[Math.floor(ages.length * 0.95)].toFixed(1) : '0.0';
+    const sortedInt = [...this.fixIntervals].sort((a, b) => a - b);
+    const medianFixInterval = sortedInt.length > 0 ? sortedInt[Math.floor(sortedInt.length * 0.5)].toFixed(1) : '15.0';
+
+    return {
+      fps: this.fps,
+      p95FrameMs: p95Frame,
+      maxFrameMs: maxFrame,
+      longTasksCount: this.longTasksCount,
+      maxLongTaskMs: this.maxLongTaskMs,
+      renderedBusCount: this.geoJson.features.length,
+      totalBusCount: this.busTracks.size,
+      snappedBusCount: snappedCount,
+      interpMs: this.interpMs.toFixed(2),
+      sourceUpdateMs: (this.sourceUpdateMs || 0).toFixed(2),
+      pollBytes: lastPollBytes,
+      p50FixSec: p50Fix,
+      p95FixSec: p95Fix,
+      medianFixIntervalSec: medianFixInterval,
+      respawnCount: this.respawnCount,
+      segGt500Polyline: this.segGt500Polyline,
+      segGt500Curve: this.segGt500Curve
+    };
+  }
+}
