@@ -493,7 +493,8 @@ class BusRadar {
     }
     const isIdle = (now - this.lastViewerPollAt) > 5 * 60 * 1000;
     const cap = Math.min(this.maxReqPerSec, this.effectiveReqPerSec || this.maxReqPerSec);
-    const budget = isIdle ? Math.max(1, Math.round(cap * 0.1)) : cap;
+    // Keep 45% baseline polling active even when idle so first visitors never see a half-empty map
+    const budget = isIdle ? Math.max(3, Math.round(cap * 0.45)) : cap;
     const recent = this.pollTimestamps.filter(ts => now - ts <= 1000).length;
     return recent < budget;
   }
@@ -554,7 +555,8 @@ class BusRadar {
   async workerLoop(workerId) {
     while (this.isPolling) {
       const isIdle = (Date.now() - this.lastViewerPollAt) > 5 * 60 * 1000;
-      if (isIdle && workerId >= 1) {
+      const idleWorkers = Math.max(2, Math.ceil(this.activeConcurrency * 0.5));
+      if (isIdle && workerId >= idleWorkers) {
         await new Promise(r => setTimeout(r, 1000));
         continue;
       }
@@ -1396,11 +1398,21 @@ class BusRadar {
   getStats() {
     const mem = process.memoryUsage();
     let verifiedBuses = 0;
+    let snappedLiveCount = 0;
     let unverifiedBuses = 0;
     let expressCount = 0;
     const offenders = [];
     const unverifiedReasons = { distance_gt_50m: 0, gap_gt_100m: 0, missing_geometry: 0, at_depot_terminal: 0, stale_fix: 0, other: 0 };
+    const dirUnclearReasons = { no_geometry: 0, too_far: 0, ambiguous: 0 };
+    const nowStatMs = Date.now();
     for (const b of this.buses.values()) {
+      const aSec = Math.max(0, Math.floor((nowStatMs - (b.fixTs || b.lastSeen)) / 1000));
+      if (b.isOnDuty !== false && aSec <= 300 && b.isSnapped) snappedLiveCount++;
+      if (b.dirUnclear) {
+        if (b.unverifiedReason === 'missing_geometry') dirUnclearReasons.no_geometry++;
+        else if ((b.perpDist || 0) > 60) dirUnclearReasons.too_far++;
+        else dirUnclearReasons.ambiguous++;
+      }
       if (b.isVerified === false || b.isOffRoute) {
         unverifiedBuses++;
         const r = b.unverifiedReason || 'distance_gt_50m';
@@ -1469,6 +1481,26 @@ class BusRadar {
       console.error(`[BusRadar] CRITICAL SELF-CHECK: pollCount=${this.totalPollCount} but activeBuses=0! emptyResponses=${this.emptyResponsesCount}, errorPayloads=${this.errorPayloadsCount}, decisions=${JSON.stringify(this.decisionCounts)}`);
     }
 
+    // Track daily peak in peak_stats.json and warn if < 50% of yesterday's peak after 5 min
+    try {
+      const todayIst = new Date(nowMs + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+      if (!this._peakStats) {
+        const peakFile = 'data/peak_stats.json';
+        this._peakStats = fs.existsSync(peakFile) ? JSON.parse(fs.readFileSync(peakFile, 'utf8')) : { date: todayIst, todayPeak: 0, yesterdayPeak: 0 };
+      }
+      if (this._peakStats.date !== todayIst) {
+        this._peakStats = { date: todayIst, todayPeak: liveAll, yesterdayPeak: this._peakStats.todayPeak || 0 };
+        fs.promises.writeFile('data/peak_stats.json', JSON.stringify(this._peakStats)).catch(() => {});
+      } else if (liveAll > (this._peakStats.todayPeak || 0)) {
+        this._peakStats.todayPeak = liveAll;
+        fs.promises.writeFile('data/peak_stats.json', JSON.stringify(this._peakStats)).catch(() => {});
+      }
+      if (process.uptime() > 300 && this._peakStats.yesterdayPeak > 0 && liveAll < 0.5 * this._peakStats.yesterdayPeak && !this._warnedLowPeak) {
+        this._warnedLowPeak = true;
+        console.warn(`[BusRadar] LOW COVERAGE WARNING: activeBuses=${liveAll} < 50% of yesterday's peak (${this._peakStats.yesterdayPeak})`);
+      }
+    } catch {}
+
     const latMetrics = this.getLatencyMetrics();
     const rpSorted = [...this.routePollIntervals].sort((a, b) => a - b);
     const out1m = this.outcomeHistory.filter(o => nowMs - o.ts <= 60000);
@@ -1515,7 +1547,8 @@ class BusRadar {
       verifiedBuses,
       unverifiedBuses,
       unverifiedReasons,
-      snappedBusesCount: verifiedBuses,
+      dirUnclearReasons,
+      snappedBusesCount: snappedLiveCount,
       offRouteBusesCount: unverifiedBuses,
       multiRouteVehiclesCount: this.multiRouteVehicles.size,
       candidateDecisions: this.candidateDecisions,

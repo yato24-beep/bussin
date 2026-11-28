@@ -903,9 +903,10 @@ class BussinApp {
       }
     };
 
+    this.routeDetailsCache = new Map();
     const cachedRouteData = (this._selectedBusRouteData && this._selectedBusRouteDataParentId === bus.routeParentId)
       ? this._selectedBusRouteData
-      : null;
+      : (this._routeDetailsCache?.get(bus.routeParentId) || null);
     const cachedBusData = (this._selectedBusDetails && this._selectedBusDetails.id === bus.id)
       ? this._selectedBusDetails.data
       : null;
@@ -928,6 +929,11 @@ class BussinApp {
       if (routeData) {
         this._selectedBusRouteData = routeData;
         this._selectedBusRouteDataParentId = bus.routeParentId;
+        if (!this._routeDetailsCache) this._routeDetailsCache = new Map();
+        if (this._routeDetailsCache.size >= 200) {
+          this._routeDetailsCache.delete(this._routeDetailsCache.keys().next().value);
+        }
+        this._routeDetailsCache.set(bus.routeParentId, routeData);
       }
       if (this.selectedBus?.id === bus.id && this.currentTab === 'bus') {
         patchCard(busData, routeData, false);
@@ -1294,6 +1300,7 @@ class BussinApp {
         }
         this.map.updateBuses(data.buses, this.activeFilter, data.dropped || [], data.serverTs || data.ts, isCached);
         this.syncUnifiedCounts(false);
+        this.prefetchInViewRoutes();
         if (this.drawerOpen && this.currentTab === 'routes' && !this.selectedRoute) {
           this.renderDrawerContent();
         } else if (this.drawerOpen && this.currentTab === 'bus' && this.selectedBus) {
@@ -1340,6 +1347,34 @@ class BussinApp {
       console.warn(`[App] Poll failed (${this.errorState}, #${this.pollFailureCount}), retrying in ${backoffMs}ms`);
       this.updateStatusDisplay();
       this.scheduleNextPoll(backoffMs);
+    }
+  }
+
+  async prefetchInViewRoutes() {
+    if (!this.map?.map || !this.map?.activeBusMetadata) return;
+    if (!this._routeDetailsCache) this._routeDetailsCache = new Map();
+    if (!this._routePrefetchInFlight) this._routePrefetchInFlight = new Set();
+    const b = this.map.map.getBounds();
+    const rps = new Set();
+    for (const m of this.map.activeBusMetadata.values()) {
+      if (!m.routeParentId) continue;
+      if (this._routeDetailsCache.has(m.routeParentId) || this._routePrefetchInFlight.has(m.routeParentId)) continue;
+      if (m.lng >= b.getWest() && m.lng <= b.getEast() && m.lat >= b.getSouth() && m.lat <= b.getNorth()) {
+        rps.add(m.routeParentId);
+        if (rps.size >= 6) break;
+      }
+    }
+    for (const rp of rps) {
+      this._routePrefetchInFlight.add(rp);
+      api.getRouteDetails(rp)
+        .then(rd => {
+          if (rd && (rd.upStops?.length || rd.downStops?.length)) {
+            if (this._routeDetailsCache.size >= 200) this._routeDetailsCache.delete(this._routeDetailsCache.keys().next().value);
+            this._routeDetailsCache.set(rp, rd);
+          }
+        })
+        .catch(() => {})
+        .finally(() => this._routePrefetchInFlight.delete(rp));
     }
   }
 
