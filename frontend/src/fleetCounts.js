@@ -23,9 +23,6 @@ export function computeFleetCounts(tracksIterable, activeFilter = 'all', bounds 
     if (!track.lat || !track.lng || track.lat < 11.5 || track.lat > 18.5 || track.lng < 74.0 || track.lng > 78.6) {
       continue;
     }
-    const totalAge = (track.ageSec || 0) + Math.max(0, (now - (track.lastFixReceivedTime || now)) / 1000);
-    // Unified 300s (5m) headline window matching /api/buses
-    if (totalAge > 300) continue;
 
     const pk = String(track.plate || track.id).toUpperCase().trim();
     if (seenPlates.has(pk)) continue;

@@ -86,6 +86,19 @@ class BusRadar {
     this.emptyResponsesCount = 0;
     this.errorPayloadsCount = 0;
     this.decisionCounts = { accepted: 0, fastPath: 0, notNewer: 0, invalidCoords: 0, deduped: 0 };
+    this.funnel = {
+      polledRoutes: new Set(),
+      successRoutes: new Set(),
+      dataNotFoundRoutes: new Set(),
+      failedRoutes: new Set(),
+      rawUpSum: 0,
+      rawDownSum: 0,
+      rawDistinctIds: new Set(),
+      rawDistinctPlates: new Set(),
+      plateRoutes: new Map(), // plate -> Set<routeParentId>
+      drops: { noId: 0, invalidCoords: 0, noiseJump: 0, multiRoutePending: 0 },
+      cleanupDropped: 0
+    };
     this.httpStatusCounts = { s429: 0, s403: 0, s5xx: 0 };
     this.liveRoutes = new Set();
     this.routeLiveMeta = new Map(); // routeParentId -> { count, allParked, maxAgeSec }
@@ -149,7 +162,7 @@ class BusRadar {
           for (const b of data.buses) {
             const fixTs = Number(b[18]) || data.timestamp;
             const ageMs = now - fixTs;
-            if (ageMs > 1800000) { // Drop buses older than 30 minutes
+            if (ageMs > 86400000) { // Keep vehicles seen in last 24 hours
               skippedOld++;
               continue;
             }
@@ -205,7 +218,7 @@ class BusRadar {
         const now = Date.now();
         for (const b of this.buses.values()) {
           const fixTs = b.fixTs || b.lastSeen || now;
-          if (now - fixTs > 1800000) continue; // Only save <= 30 min old
+          if (now - fixTs > 86400000) continue; // Keep <= 24h in snapshot
           liveBuses.push([
             b.id, b.plate, b.route, b.lat, b.lng, b.heading, b.speed || 0, b.typeCode,
             b.nextStop, b.eta, Math.max(0, Math.floor((now - fixTs) / 1000)),
@@ -667,6 +680,12 @@ class BusRadar {
 
       try {
         const details = await bmtc.getRouteDetails(routeId, 0, this.circuitState === 'HALF_OPEN' ? 0 : 1);
+        this.funnel.polledRoutes.add(routeId);
+        if (details?.issuccess === false || details?.msg === 'Data not found') {
+          this.funnel.dataNotFoundRoutes.add(routeId);
+        } else {
+          this.funnel.successRoutes.add(routeId);
+        }
         const dtMs = performance.now() - t0;
         this.latencyWindow.push(dtMs);
         if (this.latencyWindow.length > 120) this.latencyWindow.shift();
@@ -731,6 +750,8 @@ class BusRadar {
           }
         }
       } catch (err) {
+        this.funnel.polledRoutes.add(routeId);
+        this.funnel.failedRoutes.add(routeId);
         this.errorCount++;
         this.recentErrorCount++;
         const msg = String(err?.message || '');
@@ -779,18 +800,34 @@ class BusRadar {
       const targetFallbackCoords = (direction === 'DOWN') ? downStopsCoords : upStopsCoords;
 
       for (const item of list) {
+        if (direction === 'DOWN') this.funnel.rawDownSum++;
+        else this.funnel.rawUpSum++;
+
         const id = Number(item.vehicleid || item.vehicleId);
-        if (!id) continue;
+        if (!id) {
+          this.funnel.drops.noId++;
+          continue;
+        }
+        this.funnel.rawDistinctIds.add(id);
+        const rawPlate = String(item.vehiclenumber || item.busno || item.vehicle_no || item.vehicleregno || '').trim().toUpperCase();
+        if (rawPlate) {
+          this.funnel.rawDistinctPlates.add(rawPlate);
+          let pr = this.funnel.plateRoutes.get(rawPlate);
+          if (!pr) { pr = new Set(); this.funnel.plateRoutes.set(rawPlate, pr); }
+          pr.add(routeParentId);
+        }
 
         const rawLat = parseFloat(item.centerlat || item.centerLat || item.currlatitude || item.latitude);
         const rawLng = parseFloat(item.centerlong || item.centerLong || item.currlongitude || item.longitude);
         if (isNaN(rawLat) || isNaN(rawLng) || rawLat === 0 || rawLng === 0) {
           this.decisionCounts.invalidCoords++;
+          this.funnel.drops.invalidCoords++;
           continue;
         }
         // Karnataka bounding box
         if (rawLat < 11.5 || rawLat > 18.5 || rawLng < 74.0 || rawLng > 78.6) {
           this.decisionCounts.invalidCoords++;
+          this.funnel.drops.invalidCoords++;
           continue;
         }
 
@@ -984,25 +1021,15 @@ class BusRadar {
           const dtFixSec = (fixTs - existing.fixTs) / 1000;
           const jumpM = haversineMeters(existing.rawLat, existing.rawLng, rawLat, rawLng);
           if ((dtFixSec > 0 && jumpM / dtFixSec > 25) || (jumpM > 500 && dtFixSec < 25)) {
+            this.funnel.drops.noiseJump++;
             continue;
           }
         }
 
-        // Identity stability: key by vehicleid; require 3 consecutive fixes on another route before switching
+        // Track route changes immediately without dropping fixes
         if (existing && !existing.isCachedFallback && existing.routeParentId !== routeParentId) {
           this.multiRouteVehicles.add(id);
-          const samePending = existing.pendingRouteId === routeParentId;
-          const nextCount = samePending ? (existing.pendingRouteCount || 1) + 1 : 1;
-          existing.pendingRouteId = routeParentId;
-          existing.pendingRouteCount = nextCount;
-          if (nextCount < 3) {
-            this.candidateDecisions.keptExisting++;
-            continue;
-          }
           this.candidateDecisions.newerFix++;
-        } else if (existing) {
-          existing.pendingRouteId = null;
-          existing.pendingRouteCount = 0;
         }
 
         // Derive genuine speed (m/s) from consecutive fix deltas
@@ -1172,11 +1199,12 @@ class BusRadar {
     let removed = 0;
 
     for (const [id, bus] of this.buses.entries()) {
-      // Retain up to 30 minutes (1800s) so delayed/dimmed buses remain inspectable
-      const ageMs = now - (bus.fixTs || bus.lastSeen);
-      if (ageMs > 1800000) {
+      // Retain up to 24 hours (86400s) in store
+      const seenAgeMs = now - (bus.lastSeen || bus.fixTs);
+      if (seenAgeMs > 86400000) {
         this.buses.delete(id);
         this.droppedBusIds.add(id);
+        this.funnel.cleanupDropped++;
         removed++;
       }
     }
@@ -1274,38 +1302,39 @@ class BusRadar {
     const rpSorted = this.routePollIntervals.length ? [...this.routePollIntervals].sort((a, b) => a - b) : [];
     const rp95 = rpSorted.length ? rpSorted[Math.min(rpSorted.length - 1, Math.floor(rpSorted.length * 0.95))] : 120;
     const LIVE_AGE_SEC = 300;
+    let live5mCount = 0;
     let delayedCount = 0;
-    let inactiveCount = 0;
 
     for (const b of this.buses.values()) {
-      const ageSec = Math.max(0, Math.floor((now - (b.fixTs || b.lastSeen)) / 1000));
-      if (ageSec > 1800) {
-        continue; // >30m excluded
+      const seenSec = Math.max(0, Math.floor((now - (b.lastSeen || b.fixTs)) / 1000));
+      if (seenSec > 600) {
+        continue; // Headline "All" = every distinct vehicle BMTC returned in the last 10 minutes of polling
       }
+      const ageSec = Math.max(0, Math.floor((now - (b.fixTs || b.lastSeen)) / 1000));
 
       const plateKey = String(b.plate || b.id).toUpperCase().trim();
       if (seenPlates.has(plateKey)) continue; // Deduplicated by plate & vehicleId
       seenPlates.add(plateKey);
 
-      const isLive = ageSec <= LIVE_AGE_SEC;
-      if (!isLive || b.isOnDuty === false) delayedCount++;
-      if (isLive) {
-        // Mutually exclusive 4-category counts over live (<=150s) deduped fleet
-        if (b.typeClass === 'express') {
-          expressCount++;
-          subCounts.all++;
-          const sf = b.subFamily || 'exp';
-          if (subCounts[sf] !== undefined) subCounts[sf]++;
-        } else if (b.typeClass === 'feeder') feederCount++;
-        else if (b.typeClass === 'ac') acCount++;
-        else standardCount++;
+      const isDelayed = ageSec > LIVE_AGE_SEC || b.isOnDuty === false;
+      if (isDelayed) delayedCount++;
+      else live5mCount++;
 
-        if (b.isCachedFallback) cachedCount++;
-        else liveCount++;
+      // All distinct vehicles returned in the last 10m are counted in the headline
+      if (b.typeClass === 'express') {
+        expressCount++;
+        subCounts.all++;
+        const sf = b.subFamily || 'exp';
+        if (subCounts[sf] !== undefined) subCounts[sf]++;
+      } else if (b.typeClass === 'feeder') feederCount++;
+      else if (b.typeClass === 'ac') acCount++;
+      else standardCount++;
 
-        if (hasBbox && b.lng >= minLng && b.lng <= maxLng && b.lat >= minLat && b.lat <= maxLat) {
-          inViewCount++;
-        }
+      if (b.isCachedFallback) cachedCount++;
+      else liveCount++;
+
+      if (hasBbox && b.lng >= minLng && b.lng <= maxLng && b.lat >= minLat && b.lat <= maxLat) {
+        inViewCount++;
       }
 
       if (b.isVerified === false || b.isOffRoute) unverifiedCount++;
@@ -1374,13 +1403,14 @@ class BusRadar {
       upstreamOffline: isUpstreamOffline,
       stalenessSec,
       total: displayTotal,
+      liveCount: displayTotal,
       unverifiedCount,
       inViewCount: hasBbox ? inViewCount : displayTotal,
       counts: {
         all: displayTotal,
+        live5m: live5mCount,
         stale: status !== 'live' && status !== 'warming',
         delayed: delayedCount,
-        inactive: inactiveCount,
         liveThresholdSec: LIVE_AGE_SEC,
         standard: standardCount,
         ac: acCount,
@@ -1646,8 +1676,12 @@ class BusRadar {
     const out1m = this.outcomeHistory.filter(o => nowMs - o.ts <= 60000);
     const emptyShare1m = out1m.length ? parseFloat((out1m.filter(o => o.isEmpty).length / out1m.length).toFixed(3)) : 0;
     const emptyShare10m = this.outcomeHistory.length ? parseFloat((this.outcomeHistory.filter(o => o.isEmpty).length / this.outcomeHistory.length).toFixed(3)) : 0;
+    const compact = this.getCompactBuses(null, null);
+    const unifiedAll = compact.counts?.all || liveAll;
     return {
-      activeBuses: liveAll,
+      activeBuses: unifiedAll,
+      live5mBuses: compact.counts?.live5m ?? liveAll,
+      delayedBuses: compact.counts?.delayed ?? 0,
       busesFixLt20s,
       circuitState: this.circuitState,
       currentRate: this.currentRate,
@@ -1661,6 +1695,45 @@ class BusRadar {
       decisionCounts: this.decisionCounts,
       liveRoutesCount: this.liveRoutes.size,
       activeRoutesCount: this.activeRoutes.length,
+      funnel: (() => {
+        const n = Date.now();
+        let dupPlate2Routes = 0;
+        for (const s of this.funnel.plateRoutes.values()) {
+          if (s.size >= 2) dupPlate2Routes++;
+        }
+        const ageBuckets = { le2m: 0, le5m: 0, le30m: 0, le2h: 0, older: 0 };
+        const tpCounts = { tp1: 0, tp3: 0, other: 0 };
+        let seenLast10m = 0;
+        for (const b of this.buses.values()) {
+          const a = Math.max(0, Math.floor((n - (b.fixTs || b.lastSeen)) / 1000));
+          if (a <= 120) ageBuckets.le2m++;
+          else if (a <= 300) ageBuckets.le5m++;
+          else if (a <= 1800) ageBuckets.le30m++;
+          else if (a <= 7200) ageBuckets.le2h++;
+          else ageBuckets.older++;
+          if (b.tripposition === 1) tpCounts.tp1++;
+          else if (b.tripposition === 3) tpCounts.tp3++;
+          else tpCounts.other++;
+          if (n - (b.lastSeen || 0) <= 600000) seenLast10m++;
+        }
+        return {
+          routesPolled: this.funnel.polledRoutes.size,
+          routesSuccess: this.funnel.successRoutes.size,
+          routesDataNotFound: this.funnel.dataNotFoundRoutes.size,
+          routesFailed: this.funnel.failedRoutes.size,
+          rawUpSum: this.funnel.rawUpSum,
+          rawDownSum: this.funnel.rawDownSum,
+          rawTotalSum: this.funnel.rawUpSum + this.funnel.rawDownSum,
+          distinctVehicleIds: this.funnel.rawDistinctIds.size,
+          distinctPlates: this.funnel.rawDistinctPlates.size,
+          dupPlate2Routes,
+          ageBuckets,
+          tpCounts,
+          seenLast10m,
+          drops: { ...this.funnel.drops },
+          cleanupDropped: this.funnel.cleanupDropped
+        };
+      })(),
       backedOffRoutesCount: this.routeBackoffUntil.size,
       cooldown60sAffectedCount: this.cooldown60sRoutes.size,
       routePollP50Sec: pct(rpSorted, 0.5),

@@ -1452,7 +1452,10 @@ class BussinApp {
     this.inViewCount = Math.min(filteredLiveTotal, inViewLiveCount);
     this.lastCounts = counts;
 
-    document.getElementById('count-all').innerText = counts.all;
+    const allText = (counts.live5m !== undefined && counts.delayed !== undefined)
+      ? `${counts.all} (${counts.live5m} live <=5 min, ${counts.delayed} delayed)`
+      : String(counts.all);
+    document.getElementById('count-all').innerText = allText;
     document.getElementById('count-standard').innerText = counts.standard;
     document.getElementById('count-ac').innerText = counts.ac;
     document.getElementById('count-express').innerText = counts.express;
