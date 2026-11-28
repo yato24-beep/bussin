@@ -59,11 +59,11 @@ class BMTCClient {
     return res && res.data ? res.data : [];
   }
 
-  async getRouteDetails(routeid, servicetypeid = 0) {
+  async getRouteDetails(routeid, servicetypeid = 0, retries = 1) {
     const res = await this.post('SearchByRouteDetails_v4', {
       routeid: Number(routeid),
       servicetypeid: Number(servicetypeid)
-    });
+    }, 10000, retries);
     return res || { up: null, down: null };
   }
 

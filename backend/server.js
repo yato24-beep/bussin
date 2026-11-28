@@ -418,6 +418,15 @@ app.get('/health', (req, res) => {
   });
 });
 
+app.get('/api/debug/set-rate', (req, res) => {
+  const rps = Number(req.query.rps);
+  if (!Number.isFinite(rps) || rps < 1 || rps > 24) {
+    return res.status(400).json({ error: 'rps must be 1..24' });
+  }
+  busRadar.setRateLimit(rps);
+  res.json({ ok: true, effectiveReqPerSec: busRadar.effectiveReqPerSec, activeConcurrency: busRadar.activeConcurrency });
+});
+
 // Root welcome
 app.get('/', (req, res) => {
   res.json({

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 
 const __rpsDir = path.dirname(fileURLToPath(import.meta.url));
 const SHAPES_CACHE_FILE = path.join(__rpsDir, 'data', 'route_shapes_cache.json');
+const PARENT_DIR_MAP_FILE = path.join(__rpsDir, 'data', 'parent_dir_map.json');
 
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
@@ -141,10 +142,77 @@ class RoutePathService {
   registerRouteDirections(routeParentId, upRouteId, downRouteId) {
     const pid = Number(routeParentId);
     if (!pid) return;
-    this.parentToDirIds.set(pid, {
-      upRouteId: Number(upRouteId) || 0,
-      downRouteId: Number(downRouteId) || 0
-    });
+    const prev = this.parentToDirIds.get(pid);
+    const up = Number(upRouteId) || 0;
+    const down = Number(downRouteId) || 0;
+    if (prev && prev.upRouteId === up && prev.downRouteId === down) return;
+    this.parentToDirIds.set(pid, { upRouteId: up, downRouteId: down });
+    this._scheduleSaveParentDirMap();
+  }
+
+  _scheduleSaveParentDirMap() {
+    if (this._saveParentMapTimer) return;
+    this._saveParentMapTimer = setTimeout(() => {
+      this._saveParentMapTimer = null;
+      try {
+        const obj = {};
+        for (const [k, v] of this.parentToDirIds.entries()) obj[k] = v;
+        fs.promises.writeFile(PARENT_DIR_MAP_FILE, JSON.stringify(obj)).catch(() => {});
+      } catch {}
+    }, 10000);
+  }
+
+  preloadParentGeoms(routeStore, gtfsLookup) {
+    try {
+      if (fs.existsSync(PARENT_DIR_MAP_FILE)) {
+        const raw = JSON.parse(fs.readFileSync(PARENT_DIR_MAP_FILE, 'utf8')) || {};
+        for (const [k, v] of Object.entries(raw)) {
+          const pid = Number(k);
+          if (pid && v) this.parentToDirIds.set(pid, { upRouteId: Number(v.upRouteId) || 0, downRouteId: Number(v.downRouteId) || 0 });
+        }
+      }
+    } catch {}
+
+    let built = 0;
+    // 1. Build from preloaded dirPathCache via parentToDirIds
+    for (const [pid, dirs] of this.parentToDirIds.entries()) {
+      const cacheKey = `${this.schemaVersion}:parent:${pid}`;
+      if (this.parentGeomCache.has(cacheKey)) continue;
+      let upPath = dirs.upRouteId ? this.dirPathCache.get(`${this.schemaVersion}:dir:${dirs.upRouteId}`) || null : null;
+      let downPath = dirs.downRouteId ? this.dirPathCache.get(`${this.schemaVersion}:dir:${dirs.downRouteId}`) || null : null;
+      if (!upPath && downPath) upPath = this.buildProcessedPath([...downPath.coords].reverse(), downPath.gapCount);
+      if (!downPath && upPath) downPath = this.buildProcessedPath([...upPath.coords].reverse(), upPath.gapCount);
+      if (upPath || downPath) {
+        this.parentGeomCache.set(cacheKey, { upPath, downPath, upRouteId: dirs.upRouteId, downRouteId: dirs.downRouteId });
+        built++;
+      }
+    }
+
+    // 2. Fallback from routeStore.routeStops or GTFS stop sequences (zero upstream requests)
+    if (routeStore?.routes) {
+      for (const [pid, r] of routeStore.routes.entries()) {
+        const cacheKey = `${this.schemaVersion}:parent:${pid}`;
+        if (this.parentGeomCache.has(cacheKey)) continue;
+        const rs = routeStore.routeStops?.get(pid);
+        let upCoords = rs?.up?.length >= 2 ? rs.up.map(s => [Number(s.lat), Number(s.lng)]).filter(([a, b]) => a && b) : null;
+        let downCoords = rs?.down?.length >= 2 ? rs.down.map(s => [Number(s.lat), Number(s.lng)]).filter(([a, b]) => a && b) : null;
+        if ((!upCoords || upCoords.length < 2) && gtfsLookup?.getRouteStopsByNo && r.routeNo) {
+          const gStops = gtfsLookup.getRouteStopsByNo(r.routeNo);
+          if (Array.isArray(gStops) && gStops.length >= 2) {
+            upCoords = gStops.map(s => [Number(s.lat), Number(s.lng)]).filter(([a, b]) => a && b);
+          }
+        }
+        if (upCoords && upCoords.length >= 2) {
+          const upPath = this.buildProcessedPath(upCoords, 0);
+          const downPath = (downCoords && downCoords.length >= 2)
+            ? this.buildProcessedPath(downCoords, 0)
+            : this.buildProcessedPath([...upCoords].reverse(), 0);
+          this.parentGeomCache.set(cacheKey, { upPath, downPath, upRouteId: 0, downRouteId: 0 });
+          built++;
+        }
+      }
+    }
+    console.log(`[RoutePathService] Prebuilt ${built} parent geometries in parentGeomCache (total=${this.parentGeomCache.size}).`);
   }
 
   async getDirectionalPath(dirRouteId, fallbackCoords = null) {
@@ -269,7 +337,7 @@ class RoutePathService {
         if (!upPath && !downPath) return null;
 
         const result = { upPath, downPath, upRouteId: upId, downRouteId: downId };
-        if (this.parentGeomCache.size >= 1200) {
+        if (this.parentGeomCache.size >= 4000) {
           const oldest = this.parentGeomCache.keys().next().value;
           this.parentGeomCache.delete(oldest);
         }

@@ -1487,9 +1487,13 @@ class BussinApp {
     if (!timerEl || !dotEl || !labelEl) return;
 
     if (this.errorState === 'backend_unreachable') {
-      labelEl.innerText = 'buses';
+      labelEl.innerText = 'buses (stale)';
       timerEl.innerText = 'backend unreachable';
       dotEl.className = 'status-dot offline';
+    } else if (this.radarStatus === 'upstream_offline' || this.radarStatus === 'cached') {
+      labelEl.innerText = 'buses (stale)';
+      timerEl.innerText = `last update ${Math.max(1, Math.round((this.cachedAgeSec || 0) / 60))}m ago`;
+      dotEl.className = 'status-dot cached';
     } else if (this.errorState === 'bad_data') {
       labelEl.innerText = 'buses';
       timerEl.innerText = 'bad data';

@@ -40,6 +40,9 @@ class BusRadar {
     this.circuitState = 'CLOSED'; // CLOSED | OPEN | HALF_OPEN
     this.circuitBackoffIdx = 0;
     this.outageSinceTs = null;
+    this.lastThrottleAt = null;
+    this.outcomeHistory = []; // { ts, isEmpty }
+    this.inFlightRoutes = new Set();
     this.recentOutcomes = []; // { isEmpty, hadLiveRecently }
     this.consecutiveTrunkEmpty = 0;
     this.lastViewerPollAt = Date.now();
@@ -100,6 +103,7 @@ class BusRadar {
     this.isPolling = true;
 
     this.loadSnapshot();
+    routePathService.preloadParentGeoms(routeStore, gtfsLookup);
     this.initAdaptiveQueues();
     this.startPriorityLoop();
 
@@ -441,7 +445,7 @@ class BusRadar {
           bestRid = rid;
         }
       }
-      if (bestRid !== null) {
+      if (bestRid !== null && !this.inFlightRoutes.has(bestRid)) {
         this.watchedRouteLastPolled.set(bestRid, now);
         return { routeId: bestRid, isCold: false };
       }
@@ -452,7 +456,7 @@ class BusRadar {
       this.hotIndex = 0;
     }
 
-    // 5. Hot route sweep (ordered by hour-of-day hit probability)
+    // 5. Hot route sweep (skip routes with >=3 polls & 0 hits in this hour; dedupe in-flight)
     if (this.hotIndex >= this.hotList.length) {
       this.lastSweepDuration = parseFloat(((now - this.currentSweepStartTime) / 1000).toFixed(1));
       this.lastSweepAt = new Date().toISOString();
@@ -464,7 +468,19 @@ class BusRadar {
       this.coldQueue = Array.from(this.coldRoutes);
     }
 
-    const routeId = this.hotList[this.hotIndex++];
+    let scanned = 0;
+    while (scanned < this.hotList.length) {
+      if (this.hotIndex >= this.hotList.length) this.hotIndex = 0;
+      const candidate = this.hotList[this.hotIndex++];
+      scanned++;
+      if (this.inFlightRoutes.has(candidate)) continue;
+      const hs = this.routeHourlyStats.get(candidate)?.[hour];
+      if (hs && hs.p >= 3 && hs.h === 0) continue;
+      this.watchedRouteLastPolled.set(candidate, now);
+      return { routeId: candidate, isCold: false };
+    }
+
+    const routeId = this.hotList[this.hotIndex++ % this.hotList.length];
     this.watchedRouteLastPolled.set(routeId, now);
     return { routeId, isCold: false };
   }
@@ -488,6 +504,11 @@ class BusRadar {
     const hadLiveRecently = Boolean(meta && (now - (meta.lastSeenAt || 0)) <= 300000);
     const isTrunk = Boolean(meta && meta.count >= 5);
 
+    this.outcomeHistory.push({ ts: now, isEmpty });
+    const cutoff10m = now - 600000;
+    while (this.outcomeHistory.length > 0 && this.outcomeHistory[0].ts < cutoff10m) {
+      this.outcomeHistory.shift();
+    }
     this.recentOutcomes.push({ isEmpty, hadLiveRecently });
     if (this.recentOutcomes.length > 100) this.recentOutcomes.shift();
 
@@ -523,6 +544,7 @@ class BusRadar {
       const waitMs = stepsMs[this.circuitBackoffIdx];
       this.circuitState = 'OPEN';
       this.backoffUntil = now + waitMs;
+      this.lastThrottleAt = new Date(now).toISOString();
       if (!this.outageSinceTs) this.outageSinceTs = now;
       console.warn(`[BusRadar] CIRCUIT OPEN: emptyLiveShare=${Math.round(emptyLiveShare * 100)}%, consecTrunkEmpty=${this.consecutiveTrunkEmpty}. Pausing all polling for ${Math.round(waitMs / 60000)} min.`);
     }
@@ -567,9 +589,10 @@ class BusRadar {
 
       const { routeId, isCold } = task;
       const t0 = performance.now();
+      this.inFlightRoutes.add(routeId);
 
       try {
-        const details = await bmtc.getRouteDetails(routeId, 0);
+        const details = await bmtc.getRouteDetails(routeId, 0, this.circuitState === 'HALF_OPEN' ? 0 : 1);
         const dtMs = performance.now() - t0;
         this.latencyWindow.push(dtMs);
         if (this.latencyWindow.length > 120) this.latencyWindow.shift();
@@ -643,6 +666,8 @@ class BusRadar {
           this.backoffUntil = Date.now() + 2500;
         }
         await new Promise(r => setTimeout(r, 600));
+      } finally {
+        this.inFlightRoutes.delete(routeId);
       }
 
       const jitter = 45 + Math.floor(Math.random() * 75);
@@ -1357,6 +1382,15 @@ class BusRadar {
     };
   }
 
+  setRateLimit(rps) {
+    const val = Math.max(1, Math.min(24, Number(rps) || 10));
+    this.maxReqPerSec = val;
+    this.effectiveReqPerSec = val;
+    this.maxConcurrency = Math.max(4, Math.min(16, Math.ceil(val * 1.2)));
+    this.activeConcurrency = Math.min(this.maxConcurrency, Math.max(2, Math.ceil(val * 0.8)));
+    console.log(`[BusRadar] Rate limit updated -> ${val} req/s (concurrency=${this.activeConcurrency}..${this.maxConcurrency})`);
+  }
+
   getStats() {
     const mem = process.memoryUsage();
     let verifiedBuses = 0;
@@ -1435,11 +1469,17 @@ class BusRadar {
 
     const latMetrics = this.getLatencyMetrics();
     const rpSorted = [...this.routePollIntervals].sort((a, b) => a - b);
+    const out1m = this.outcomeHistory.filter(o => nowMs - o.ts <= 60000);
+    const emptyShare1m = out1m.length ? parseFloat((out1m.filter(o => o.isEmpty).length / out1m.length).toFixed(3)) : 0;
+    const emptyShare10m = this.outcomeHistory.length ? parseFloat((this.outcomeHistory.filter(o => o.isEmpty).length / this.outcomeHistory.length).toFixed(3)) : 0;
     return {
       activeBuses: liveAll,
       busesFixLt20s,
       circuitState: this.circuitState,
       effectiveReqPerSec: this.effectiveReqPerSec,
+      emptyShare1m,
+      emptyShare10m,
+      lastThrottleAt: this.lastThrottleAt,
       emptyResponsesCount: this.emptyResponsesCount,
       errorPayloadsCount: this.errorPayloadsCount,
       decisionCounts: this.decisionCounts,
