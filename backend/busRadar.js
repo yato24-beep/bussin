@@ -32,10 +32,10 @@ class BusRadar {
     this.routeHourlyStats = new Map(); // routeId -> { [hour]: { h, p } }
 
     // Adaptive concurrency (4..8) & polite request budget (<= 16 req/s; 10% trickle when idle > 5m)
-    this.activeConcurrency = 12;
-    this.maxConcurrency = 18;
-    this.minConcurrency = 6;
-    this.maxReqPerSec = 16;
+    this.activeConcurrency = 18;
+    this.maxConcurrency = 24;
+    this.minConcurrency = 8;
+    this.maxReqPerSec = 24;
     this.lastViewerPollAt = Date.now();
     this.watchedRoutesSet = new Set();
     this.latencyWindow = []; // last 120 SearchByRouteDetails_v4 durations (ms)
