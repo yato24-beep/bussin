@@ -695,7 +695,8 @@ class BusRadar {
     const isPriorityRoute = priorityLane.getActiveRouteIds().includes(Number(routeParentId)) || this.watchedRoutesSet.has(routeParentId);
     const cachedPaths = routePathService.parentGeomCache.get(`v2:parent:${Number(routeParentId)}`);
     const hasCachedGeom = Boolean(cachedPaths);
-    const shouldProject = hasCachedGeom || isPriorityRoute;
+    const hasDirShape = (upRouteId && routePathService.dirPathCache.has(`v2:dir:${upRouteId}`)) || (downRouteId && routePathService.dirPathCache.has(`v2:dir:${downRouteId}`));
+    const shouldProject = hasCachedGeom || hasDirShape || upStopsCoords.length >= 2 || downStopsCoords.length >= 2 || isPriorityRoute;
 
     const processVehicles = async (list, direction = 'UP') => {
       if (!Array.isArray(list)) return;
