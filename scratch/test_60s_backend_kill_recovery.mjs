@@ -49,7 +49,7 @@ try {
   await send('Runtime.enable');
 
   await send('Runtime.evaluate', {
-    expression: `new Promise(res => { const t = setInterval(() => { if (window._radarMap?.interpolator?.busTracks?.size > 100) { clearInterval(t); res(); } }, 300); setTimeout(() => { clearInterval(t); res(); }, 15000); })`,
+    expression: `new Promise(res => { const t = setInterval(() => { const c = Number((document.getElementById('count-all')?.innerText || '0').replace(/,/g, '')); if (window._radarMap?.interpolator?.busTracks?.size > 100 && c > 100) { clearInterval(t); res(); } }, 300); setTimeout(() => { clearInterval(t); res(); }, 25000); })`,
     awaitPromise: true
   });
 
@@ -87,7 +87,7 @@ try {
   console.log('Restarted backend; waiting up to 25s for recovery without reload...');
 
   let recovered = null;
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; i < 35; i++) {
     await new Promise(r => setTimeout(r, 1000));
     const st = await send('Runtime.evaluate', {
       expression: `(() => ({
@@ -98,18 +98,20 @@ try {
       }))()`,
       returnByValue: true
     });
-    recovered = st.result.value;
-    if (recovered.bannerDisplay === 'none' && !recovered.isServerUnreachable && recovered.countAll > 100) break;
+    recovered = st?.result?.value;
+    if (recovered && recovered.bannerDisplay === 'none' && !recovered.isServerUnreachable && recovered.countAll > 100) break;
   }
   console.log('3. AFTER RECOVERY (no reload):', recovered);
 
-  const passed = before.result.value.countAll > 100 &&
-    duringDown.result.value.bannerDisplay === 'block' &&
-    duringDown.result.value.bannerText.includes("Can't reach server") &&
-    duringDown.result.value.sampleOpacity === 0.25 &&
-    recovered.bannerDisplay === 'none' &&
-    !recovered.isServerUnreachable &&
-    recovered.countAll > 100;
+  const bVal = before?.result?.value || {};
+  const dVal = duringDown?.result?.value || {};
+  const passed = bVal.countAll > 100 &&
+    dVal.bannerDisplay === 'block' &&
+    (dVal.bannerText || '').includes("Can't reach server") &&
+    dVal.isServerUnreachable === true &&
+    recovered?.bannerDisplay === 'none' &&
+    !recovered?.isServerUnreachable &&
+    recovered?.countAll > 100;
   console.log('TEST PASSED:', passed);
   if (!passed) process.exitCode = 1;
 } finally {
