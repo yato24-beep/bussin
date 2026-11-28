@@ -528,6 +528,7 @@ export class BusInterpolator {
           track.glideFrom = null;
           track.glideTo = null;
           track.isWaitingUpdate = true;
+          track.isRespawnFrame = true;
           track.segT = 1.0;
           continue;
         }

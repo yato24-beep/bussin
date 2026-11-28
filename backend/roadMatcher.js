@@ -3,11 +3,11 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROADS_FILE = path.join(__dirname, 'data', 'bengaluru_roads.json');
+const BIN_FILE = path.join(__dirname, 'data', 'bengaluru_roads.bin');
 
 const METERS_PER_LAT = 110574;
 const METERS_PER_LNG = 111320 * Math.cos(12.97 * (Math.PI / 180));
-const GRID_STEP = 0.002; // ~220m spatial grid cells
+const GRID_STEP = 0.002;
 
 function distM(lat1, lng1, lat2, lng2) {
   const dy = (lat2 - lat1) * METERS_PER_LAT;
@@ -66,13 +66,17 @@ class RoadMatcher {
     this.edgeCount = 0;
     this.vertexLat = null;
     this.vertexLng = null;
+    this.adjHead = null;
+    this.adjEdges = null;
     this.edgeU = null;
     this.edgeV = null;
     this.edgeLenM = null;
     this.edgeRank = null;
-    this.edgeCoords = null; // Array<Float32Array>
-    this.adj = null; // Array<number[]>
-    this.grid = new Map(); // packed cellKey -> number[]
+    this.edgeCoordOffset = null;
+    this.allCoords = null;
+    this.gridHead = null;
+    this.gridEdges = null;
+    this.gridIndex = new Map(); // cellKey -> gridCellIdx
 
     // Match cache keyed by `${busId}:${prevTs}:${currTs}`
     this.matchCache = new Map();
@@ -83,7 +87,9 @@ class RoadMatcher {
     this.graphMemoryMB = 0;
     this.cacheHits = 0;
     this.cacheMisses = 0;
+    this.stoppedSkips = 0;
     this.matchTimestamps = [];
+    this.matchCpuUsWindow = [];
     this.failureReasons = {
       gap_gt_60s: 0,
       off_network: 0,
@@ -96,82 +102,63 @@ class RoadMatcher {
 
   init() {
     if (this.loaded) return true;
-    if (!fs.existsSync(ROADS_FILE)) {
-      console.warn('[RoadMatcher] bengaluru_roads.json not found, road matching disabled.');
+    if (!fs.existsSync(BIN_FILE)) {
+      console.warn('[RoadMatcher] bengaluru_roads.bin not found, road matching disabled.');
       return false;
     }
     const t0 = Date.now();
-    const memBefore = process.memoryUsage().heapUsed;
-    const raw = JSON.parse(fs.readFileSync(ROADS_FILE, 'utf8'));
-    const verts = raw.vertices || [];
-    const edges = raw.edges || [];
+    const buf = fs.readFileSync(BIN_FILE);
+    const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    const align8 = (n) => (n + 7) & ~7;
 
-    this.vertexCount = verts.length;
-    this.edgeCount = edges.length;
-    this.vertexLat = new Float32Array(this.vertexCount);
-    this.vertexLng = new Float32Array(this.vertexCount);
-    this.adj = new Array(this.vertexCount);
-    for (let i = 0; i < this.vertexCount; i++) {
-      this.vertexLat[i] = verts[i][0];
-      this.vertexLng[i] = verts[i][1];
-      this.adj[i] = [];
-    }
+    const header = new Int32Array(ab, 0, 8);
+    if (header[0] !== 0x42475244) throw new Error('Invalid bengaluru_roads.bin magic');
+    const V = header[2];
+    const E = header[3];
+    const totalCoords = header[4];
+    const G = header[5];
+    const totalGridEntries = header[6];
 
-    this.edgeU = new Int32Array(this.edgeCount);
-    this.edgeV = new Int32Array(this.edgeCount);
-    this.edgeLenM = new Uint16Array(this.edgeCount);
-    this.edgeRank = new Uint8Array(this.edgeCount);
-    this.edgeCoords = new Array(this.edgeCount);
+    let off = 32;
+    const take = (TypedArr, count) => {
+      const view = new TypedArr(ab, off, count);
+      off += align8(count * TypedArr.BYTES_PER_ELEMENT);
+      return view;
+    };
 
-    for (let e = 0; e < this.edgeCount; e++) {
-      const [u, v, lenM, rank, coords] = edges[e];
-      this.edgeU[e] = u;
-      this.edgeV[e] = v;
-      this.edgeLenM[e] = Math.min(65535, Math.max(1, lenM));
-      this.edgeRank[e] = rank;
-      this.adj[u].push(e);
+    this.vertexCount = V;
+    this.edgeCount = E;
+    this.vertexLat = take(Float32Array, V);
+    this.vertexLng = take(Float32Array, V);
+    this.adjHead = take(Int32Array, V + 1);
+    this.adjEdges = take(Int32Array, E);
+    this.edgeU = take(Int32Array, E);
+    this.edgeV = take(Int32Array, E);
+    this.edgeLenM = take(Uint16Array, E);
+    this.edgeRank = take(Uint8Array, E);
+    this.edgeCoordOffset = take(Int32Array, E + 1);
+    this.allCoords = take(Float32Array, totalCoords * 2);
+    const gridKeys = take(Float64Array, G);
+    this.gridHead = take(Int32Array, G + 1);
+    this.gridEdges = take(Int32Array, totalGridEntries);
 
-      const flat = new Float32Array(coords.length * 2);
-      let minLat = 90, maxLat = -90, minLng = 180, maxLng = -180;
-      for (let k = 0; k < coords.length; k++) {
-        const la = coords[k][0];
-        const ln = coords[k][1];
-        flat[k * 2] = la;
-        flat[k * 2 + 1] = ln;
-        if (la < minLat) minLat = la;
-        if (la > maxLat) maxLat = la;
-        if (ln < minLng) minLng = ln;
-        if (ln > maxLng) maxLng = ln;
-      }
-      this.edgeCoords[e] = flat;
-
-      const x0 = Math.floor(minLng / GRID_STEP);
-      const x1 = Math.floor(maxLng / GRID_STEP);
-      const y0 = Math.floor(minLat / GRID_STEP);
-      const y1 = Math.floor(maxLat / GRID_STEP);
-      for (let gx = x0; gx <= x1; gx++) {
-        for (let gy = y0; gy <= y1; gy++) {
-          const key = (gx + 50000) * 100000 + (gy + 50000);
-          let list = this.grid.get(key);
-          if (!list) {
-            list = [];
-            this.grid.set(key, list);
-          }
-          list.push(e);
-        }
-      }
+    for (let i = 0; i < G; i++) {
+      this.gridIndex.set(gridKeys[i], i);
     }
 
     this.loadMs = Date.now() - t0;
-    this.graphMemoryMB = Number(((process.memoryUsage().heapUsed - memBefore) / 1048576).toFixed(1));
+    this.graphMemoryMB = Number((buf.byteLength / 1048576).toFixed(1));
     this.loaded = true;
-    console.log(`[RoadMatcher] Loaded OSM Bengaluru road graph: ${this.vertexCount} vertices, ${this.edgeCount} directed edges in ${this.loadMs}ms (~${this.graphMemoryMB}MB heap)`);
+    console.log(`[RoadMatcher] Loaded binary CSR road graph: ${V} vertices, ${E} edges in ${this.loadMs}ms (${this.graphMemoryMB}MB buffer)`);
     return true;
   }
 
   projectOntoEdge(e, lat, lng) {
-    const flat = this.edgeCoords[e];
-    const nPts = flat.length >> 1;
+    const startPt = this.edgeCoordOffset[e];
+    const endPt = this.edgeCoordOffset[e + 1];
+    const nPts = endPt - startPt;
+    const coords = this.allCoords;
+
     let bestDistSq = Infinity;
     let bestLat = lat;
     let bestLng = lng;
@@ -180,10 +167,12 @@ class RoadMatcher {
     let accM = 0;
 
     for (let i = 0; i < nPts - 1; i++) {
-      const aLat = flat[i * 2];
-      const aLng = flat[i * 2 + 1];
-      const bLat = flat[(i + 1) * 2];
-      const bLng = flat[(i + 1) * 2 + 1];
+      const idxA = (startPt + i) * 2;
+      const idxB = idxA + 2;
+      const aLat = coords[idxA];
+      const aLng = coords[idxA + 1];
+      const bLat = coords[idxB];
+      const bLng = coords[idxB + 1];
       const dy = (bLat - aLat) * METERS_PER_LAT;
       const dx = (bLng - aLng) * METERS_PER_LNG;
       const segLenSq = dx * dx + dy * dy;
@@ -208,11 +197,8 @@ class RoadMatcher {
       accM += segLen;
     }
 
-    const pALat = flat[bestSeg * 2];
-    const pALng = flat[bestSeg * 2 + 1];
-    const pBLat = flat[(bestSeg + 1) * 2];
-    const pBLng = flat[(bestSeg + 1) * 2 + 1];
-    const heading = computeHeading(pALat, pALng, pBLat, pBLng);
+    const pIdx = (startPt + bestSeg) * 2;
+    const heading = computeHeading(coords[pIdx], coords[pIdx + 1], coords[pIdx + 2], coords[pIdx + 3]);
 
     return {
       edgeIdx: e,
@@ -229,7 +215,7 @@ class RoadMatcher {
     };
   }
 
-  findNearestCandidates(lat, lng, radiusM = 65, limit = 6, routePriorCheck = null) {
+  findNearestCandidates(lat, lng, radiusM = 85, limit = 6, routePriorCheck = null) {
     if (!this.loaded) return [];
     const gx = Math.floor(lng / GRID_STEP);
     const gy = Math.floor(lat / GRID_STEP);
@@ -239,15 +225,16 @@ class RoadMatcher {
     for (let dx = -1; dx <= 1; dx++) {
       for (let dy = -1; dy <= 1; dy++) {
         const key = (gx + dx + 50000) * 100000 + (gy + dy + 50000);
-        const list = this.grid.get(key);
-        if (!list) continue;
-        for (let i = 0; i < list.length; i++) {
-          const e = list[i];
+        const gIdx = this.gridIndex.get(key);
+        if (gIdx === undefined) continue;
+        const gStart = this.gridHead[gIdx];
+        const gEnd = this.gridHead[gIdx + 1];
+        for (let i = gStart; i < gEnd; i++) {
+          const e = this.gridEdges[i];
           if (seen.has(e)) continue;
           seen.add(e);
           const proj = this.projectOntoEdge(e, lat, lng);
           if (proj.perpDistM <= radiusM) {
-            // Bias toward route polyline (within ~40m = prefer it) and arterial roads
             let cost = proj.perpDistM + proj.rank * 2.5;
             if (routePriorCheck && routePriorCheck(proj.snapLat, proj.snapLng) <= 40) {
               cost -= 35;
@@ -268,7 +255,7 @@ class RoadMatcher {
     const tLng = this.vertexLng[targetU];
     const pq = new MinHeap();
     const gScore = new Map();
-    const parent = new Map(); // vertex -> { prevV, edgeIdx }
+    const parent = new Map();
     gScore.set(startV, 0);
     pq.push({ v: startV, g: 0, f: distM(this.vertexLat[startV], this.vertexLng[startV], tLat, tLng) });
 
@@ -290,9 +277,10 @@ class RoadMatcher {
       if (cur.g > (gScore.get(cur.v) ?? Infinity)) continue;
       expanded++;
 
-      const outEdges = this.adj[cur.v];
-      for (let i = 0; i < outEdges.length; i++) {
-        const e = outEdges[i];
+      const eStart = this.adjHead[cur.v];
+      const eEnd = this.adjHead[cur.v + 1];
+      for (let i = eStart; i < eEnd; i++) {
+        const e = this.adjEdges[i];
         const w = this.edgeLenM[e] * (penalizedEdges && penalizedEdges.has(e) ? 2.2 : 1.0);
         const ng = cur.g + w;
         if (ng > maxCostM) continue;
@@ -311,17 +299,21 @@ class RoadMatcher {
   }
 
   extractPartialEdgeCoords(e, fromOffsetM, toOffsetM) {
-    const flat = this.edgeCoords[e];
-    const nPts = flat.length >> 1;
+    const startPt = this.edgeCoordOffset[e];
+    const endPt = this.edgeCoordOffset[e + 1];
+    const nPts = endPt - startPt;
+    const all = this.allCoords;
     const coords = [];
     let accM = 0;
     let started = false;
 
     for (let i = 0; i < nPts - 1; i++) {
-      const aLat = flat[i * 2];
-      const aLng = flat[i * 2 + 1];
-      const bLat = flat[(i + 1) * 2];
-      const bLng = flat[(i + 1) * 2 + 1];
+      const idxA = (startPt + i) * 2;
+      const idxB = idxA + 2;
+      const aLat = all[idxA];
+      const aLng = all[idxA + 1];
+      const bLat = all[idxB];
+      const bLng = all[idxB + 1];
       const segLen = distM(aLat, aLng, bLat, bLng);
       const segEnd = accM + segLen;
 
@@ -351,10 +343,11 @@ class RoadMatcher {
     }
     coords.push(...this.extractPartialEdgeCoords(startCand.edgeIdx, startCand.offsetM, startCand.edgeLenM));
     for (const e of midEdges) {
-      const flat = this.edgeCoords[e];
-      const nPts = flat.length >> 1;
-      for (let k = 1; k < nPts; k++) {
-        coords.push([Number(flat[k * 2].toFixed(6)), Number(flat[k * 2 + 1].toFixed(6))]);
+      const startPt = this.edgeCoordOffset[e];
+      const endPt = this.edgeCoordOffset[e + 1];
+      const all = this.allCoords;
+      for (let k = startPt + 1; k < endPt; k++) {
+        coords.push([Number(all[k * 2].toFixed(6)), Number(all[k * 2 + 1].toFixed(6))]);
       }
     }
     const endPart = this.extractPartialEdgeCoords(endCand.edgeIdx, 0, endCand.offsetM);
@@ -382,29 +375,43 @@ class RoadMatcher {
     }
     this.cacheMisses++;
 
-    const endCands = this.findNearestCandidates(currFix.lat, currFix.lng, 65, 5, routePriorCheck);
+    const cpuT0 = process.hrtime.bigint();
+    const recordCpu = () => {
+      const us = Number(process.hrtime.bigint() - cpuT0) / 1000;
+      this.matchCpuUsWindow.push(us);
+      if (this.matchCpuUsWindow.length > 500) this.matchCpuUsWindow.shift();
+    };
+
+    const endCands = this.findNearestCandidates(currFix.lat, currFix.lng, 85, 5, routePriorCheck);
     if (endCands.length === 0) {
       this.totalFailed++;
       this.failureReasons.off_network++;
-      const res = { matched: false, lowConfidence: true, reason: 'off_network', snapLat: currFix.lat, snapLng: currFix.lng, roadDistM: 999, heading: null };
+      const res = { matched: false, lowConfidence: true, reason: 'off_network', snapLat: currFix.lat, snapLng: currFix.lng, roadDistM: 999, rawRoadDistM: 999, heading: null };
       this._putCache(cacheKey, res);
+      recordCpu();
       return res;
     }
 
     const bestEnd = endCands[0];
-    if (!prevFix) {
+    const rawRoadDistM = Math.round(bestEnd.perpDistM);
+
+    // Skip A* if stationary (moved < 5m)
+    if (!prevFix || distM(prevFix.lat, prevFix.lng, currFix.lat, currFix.lng) < 5) {
+      if (prevFix) this.stoppedSkips++;
       const res = {
         matched: true,
         lowConfidence: false,
         snapLat: bestEnd.snapLat,
         snapLng: bestEnd.snapLng,
-        roadDistM: Math.round(bestEnd.perpDistM),
+        roadDistM: rawRoadDistM,
+        rawRoadDistM,
         heading: bestEnd.heading,
         pathCoords: [[bestEnd.snapLat, bestEnd.snapLng]],
         pathLenM: 0
       };
       this.totalMatched++;
       this._putCache(cacheKey, res);
+      recordCpu();
       return res;
     }
 
@@ -418,14 +425,16 @@ class RoadMatcher {
         reason: 'gap_gt_60s',
         snapLat: bestEnd.snapLat,
         snapLng: bestEnd.snapLng,
-        roadDistM: Math.round(bestEnd.perpDistM),
+        roadDistM: rawRoadDistM,
+        rawRoadDistM,
         heading: bestEnd.heading
       };
       this._putCache(cacheKey, res);
+      recordCpu();
       return res;
     }
 
-    const startCands = this.findNearestCandidates(prevFix.lat, prevFix.lng, 65, 4, routePriorCheck);
+    const startCands = this.findNearestCandidates(prevFix.lat, prevFix.lng, 85, 4, routePriorCheck);
     if (startCands.length === 0) {
       this.totalFailed++;
       this.failureReasons.off_network++;
@@ -435,10 +444,12 @@ class RoadMatcher {
         reason: 'off_network',
         snapLat: bestEnd.snapLat,
         snapLng: bestEnd.snapLng,
-        roadDistM: Math.round(bestEnd.perpDistM),
+        roadDistM: rawRoadDistM,
+        rawRoadDistM,
         heading: bestEnd.heading
       };
       this._putCache(cacheKey, res);
+      recordCpu();
       return res;
     }
 
@@ -476,14 +487,15 @@ class RoadMatcher {
         reason: 'no_path',
         snapLat: bestEnd.snapLat,
         snapLng: bestEnd.snapLng,
-        roadDistM: Math.round(bestEnd.perpDistM),
+        roadDistM: rawRoadDistM,
+        rawRoadDistM,
         heading: bestEnd.heading
       };
       this._putCache(cacheKey, res);
+      recordCpu();
       return res;
     }
 
-    // Ambiguity check: if path > 150m, see if a distinct alternative path is within 5% length
     if (bestResult.midEdges.length >= 2 && bestResult.pathLenM > 150) {
       const penalized = new Set(bestResult.midEdges);
       const alt = this.runAStar(bestResult.sc.v, bestResult.ec.u, bestResult.pathLenM * 1.1, penalized);
@@ -498,10 +510,12 @@ class RoadMatcher {
             reason: 'ambiguous_path',
             snapLat: bestEnd.snapLat,
             snapLng: bestEnd.snapLng,
-            roadDistM: Math.round(bestEnd.perpDistM),
+            roadDistM: rawRoadDistM,
+            rawRoadDistM,
             heading: bestEnd.heading
           };
           this._putCache(cacheKey, res);
+          recordCpu();
           return res;
         }
       }
@@ -515,11 +529,13 @@ class RoadMatcher {
       snapLat: bestResult.ec.snapLat,
       snapLng: bestResult.ec.snapLng,
       roadDistM: Math.round(bestResult.ec.perpDistM),
+      rawRoadDistM,
       heading: bestResult.ec.heading,
       pathCoords,
       pathLenM: Math.round(bestResult.pathLenM)
     };
     this._putCache(cacheKey, res);
+    recordCpu();
     return res;
   }
 
@@ -550,6 +566,9 @@ class RoadMatcher {
       this.matchTimestamps.shift();
     }
     const total = this.totalMatched + this.totalFailed;
+    const avgCpuUs = this.matchCpuUsWindow.length
+      ? Math.round(this.matchCpuUsWindow.reduce((a, b) => a + b, 0) / this.matchCpuUsWindow.length)
+      : 0;
     return {
       loaded: this.loaded,
       vertices: this.vertexCount,
@@ -557,6 +576,8 @@ class RoadMatcher {
       loadMs: this.loadMs,
       graphMemoryMB: this.graphMemoryMB,
       matchesPerSec: Number((this.matchTimestamps.length / 10).toFixed(1)),
+      avgCpuUsPerMatch: avgCpuUs,
+      stoppedSkips: this.stoppedSkips,
       matchedPct: total > 0 ? Number(((this.totalMatched / total) * 100).toFixed(1)) : 0,
       totalMatched: this.totalMatched,
       totalFailed: this.totalFailed,

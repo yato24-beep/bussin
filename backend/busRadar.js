@@ -33,11 +33,12 @@ class BusRadar {
     this.routeHourlyStats = new Map(); // routeId -> { [hour]: { h, p } }
 
     // Adaptive concurrency (4..8) & polite request budget (<= 16 req/s; 10% trickle when idle > 5m)
-    this.activeConcurrency = 6;
+    this.activeConcurrency = 8;
     this.maxConcurrency = 10;
-    this.minConcurrency = 2;
+    this.minConcurrency = 4;
     this.maxReqPerSec = Number(CONFIG.POLLER_MAX_REQ_PER_SEC || 10);
     this.effectiveReqPerSec = this.maxReqPerSec;
+    this.slotTimestamps = []; // reserved request slots for strict <=10 req/s pacing
     this.circuitState = 'CLOSED'; // CLOSED | OPEN | HALF_OPEN
     this.circuitBackoffIdx = 0;
     this.outageSinceTs = null;
@@ -453,10 +454,16 @@ class BusRadar {
     if (this.circuitState === 'OPEN') {
       return false;
     }
-    // Steady 8-10 req/s polling at all times (never throttled when idle)
     const cap = Math.min(this.maxReqPerSec, this.effectiveReqPerSec || this.maxReqPerSec);
-    const recent = this.pollTimestamps.filter(ts => now - ts <= 1000).length;
-    return recent < cap;
+    // Prune slots older than 1000ms and enforce strict <= cap req/s without burst overshoot
+    while (this.slotTimestamps.length > 0 && now - this.slotTimestamps[0] >= 1000) {
+      this.slotTimestamps.shift();
+    }
+    if (this.slotTimestamps.length >= cap) {
+      return false;
+    }
+    this.slotTimestamps.push(now);
+    return true;
   }
 
   recordCircuitOutcome(routeId, details, count) {
@@ -839,8 +846,8 @@ class BusRadar {
         }
 
         // Live fixes are the truth: prefer OSM road-matched position, else route-snapped, else raw GPS
-        const finalLat = (roadMatch && roadMatch.roadDistM <= 65 && roadMatch.snapLat) ? roadMatch.snapLat : projection.lat;
-        const finalLng = (roadMatch && roadMatch.roadDistM <= 65 && roadMatch.snapLng) ? roadMatch.snapLng : projection.lng;
+        const finalLat = (roadMatch && roadMatch.roadDistM <= 85 && roadMatch.snapLat) ? roadMatch.snapLat : projection.lat;
+        const finalLng = (roadMatch && roadMatch.roadDistM <= 85 && roadMatch.snapLng) ? roadMatch.snapLng : projection.lng;
         let matchedPath = null;
         if (roadMatch?.matched && Array.isArray(roadMatch.pathCoords) && roadMatch.pathCoords.length >= 2) {
           const pts = roadMatch.pathCoords;
@@ -1553,6 +1560,22 @@ class BusRadar {
       busesRendered: liveAll,
       activeConcurrency: this.activeConcurrency,
       cpuSecPerMin: this.cpuSecPerMin,
+      routesPolledLast3m: (() => {
+        const cut = Date.now() - 180000;
+        let cnt = 0;
+        for (const t of this.routeLastPolledAt.values()) {
+          if (t >= cut) cnt++;
+        }
+        return cnt;
+      })(),
+      busesFreshLt60s: (() => {
+        const cut = Date.now() - 60000;
+        let cnt = 0;
+        for (const b of this.buses.values()) {
+          if (b.isOnDuty !== false && (b.fixTs || b.lastSeen) >= cut) cnt++;
+        }
+        return cnt;
+      })(),
       polylineCacheSize: routePathService.dirPathCache.size,
       roadMatchStats: (() => {
         const rm = roadMatcher.getStats();
