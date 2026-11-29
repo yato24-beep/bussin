@@ -1,0 +1,399 @@
+import Fastify from 'fastify';
+import cors from '@fastify/cors';
+import compress from '@fastify/compress';
+import { monitorEventLoopDelay } from 'perf_hooks';
+import { CONFIG } from './config.js';
+import { geometryStore } from './geometryStore.js';
+import { busState, STATE_DELAYED, STATE_MOVING, STATE_PARKED, STATE_STOPPED } from './busState.js';
+import { BmtcAdapter } from './sources/bmtcAdapter.js';
+import { ChaloAdapter } from './sources/chaloAdapter.js';
+import { MinHeapScheduler } from './scheduler.js';
+import { getBusUpcomingStops, getStopArrivals } from './etaEngine.js';
+import { routeStore } from '../routeStore.js';
+import { journeyPlanner } from '../journeyPlanner.js';
+import { findDirectBuses } from '../directBusFinder.js';
+import { calculateFare, haversineDistance } from '../fareCalculator.js';
+import { gtfsLookup } from '../gtfsLookup.js';
+import { mapProxyService } from '../mapProxy.js';
+
+const elMonitor = monitorEventLoopDelay({ resolution: 10 });
+elMonitor.enable();
+
+const bmtcAdapter = new BmtcAdapter();
+const chaloAdapter = new ChaloAdapter();
+const scheduler = new MinHeapScheduler(bmtcAdapter, chaloAdapter);
+
+const app = Fastify({ logger: false });
+await app.register(cors, { origin: true });
+await app.register(compress, { threshold: 1024 });
+
+// SSE client registry with backpressure & cap
+interface SseClient {
+  id: number;
+  res: any;
+  bbox: [number, number, number, number] | null;
+  selectedRoute: string;
+  queue: string[];
+  writing: boolean;
+  bytesSentWindow: { ts: number; bytes: number }[];
+}
+
+const sseClients = new Map<number, SseClient>();
+let nextClientId = 1;
+
+function parseBbox(bboxStr?: string): [number, number, number, number] | null {
+  if (!bboxStr) return null;
+  const parts = String(bboxStr).split(',').map(Number);
+  if (parts.length === 4 && parts.every(n => Number.isFinite(n))) {
+    scheduler.recordViewerBbox(parts[0], parts[1], parts[2], parts[3]);
+    return [parts[0], parts[1], parts[2], parts[3]];
+  }
+  return null;
+}
+
+function flushSseClient(client: SseClient): void {
+  if (client.writing || client.queue.length === 0) return;
+  client.writing = true;
+  while (client.queue.length > 0) {
+    const chunk = client.queue.shift()!;
+    const ok = client.res.write(chunk);
+    const now = Date.now();
+    client.bytesSentWindow.push({ ts: now, bytes: Buffer.byteLength(chunk) });
+    const cut = now - 60000;
+    while (client.bytesSentWindow.length > 0 && client.bytesSentWindow[0].ts < cut) {
+      client.bytesSentWindow.shift();
+    }
+    if (!ok) {
+      client.res.once('drain', () => {
+        client.writing = false;
+        flushSseClient(client);
+      });
+      return;
+    }
+  }
+  client.writing = false;
+}
+
+// 1-second SSE delta broadcast
+setInterval(() => {
+  if (sseClients.size === 0) {
+    busState.clearDirtyFlags();
+    return;
+  }
+  for (const client of sseClients.values()) {
+    if (client.queue.length >= 64) {
+      // Drop oldest delta frame on slow client backpressure
+      client.queue.shift();
+    }
+    const delta = busState.getCompactPayload(client.bbox, 0, client.selectedRoute, true);
+    if (delta.buses.length === 0 && delta.dropped.length === 0) continue;
+    const msg = `event: delta\ndata: ${JSON.stringify(delta)}\n\n`;
+    client.queue.push(msg);
+    flushSseClient(client);
+  }
+  busState.clearDirtyFlags();
+}, 1000);
+
+// 1. SSE /api/stream?bbox=&selectedRoute=
+app.get('/api/stream', (req, reply) => {
+  const rssMB = process.memoryUsage().rss / (1024 * 1024);
+  const maxClients = rssMB > CONFIG.MAX_RSS_MB ? CONFIG.SSE_DEGRADED_CLIENTS : CONFIG.SSE_MAX_CLIENTS;
+  if (sseClients.size >= maxClients) {
+    return reply.code(503).send({ error: 'SSE client cap reached', maxClients });
+  }
+
+  const q = req.query as any;
+  const bbox = parseBbox(q.bbox);
+  const selectedRoute = q.selectedRoute ? String(q.selectedRoute) : '';
+
+  reply.raw.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    'Connection': 'keep-alive',
+    'X-Accel-Buffering': 'no'
+  });
+
+  const client: SseClient = {
+    id: nextClientId++,
+    res: reply.raw,
+    bbox,
+    selectedRoute,
+    queue: [],
+    writing: false,
+    bytesSentWindow: []
+  };
+  sseClients.set(client.id, client);
+
+  const snap = busState.getCompactPayload(bbox, 0, selectedRoute, false);
+  client.queue.push(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+  flushSseClient(client);
+
+  req.raw.on('close', () => {
+    sseClients.delete(client.id);
+  });
+});
+
+// 2. Polling fallback GET /api/buses?bbox=&since=&selectedRoute=
+app.get('/api/buses', (req, reply) => {
+  const q = req.query as any;
+  const bbox = parseBbox(q.bbox);
+  const sinceTs = q.since ? parseInt(String(q.since), 10) : 0;
+  const selectedRoute = q.selectedRoute ? String(q.selectedRoute) : '';
+  reply.header('Cache-Control', 'no-store');
+  return busState.getCompactPayload(bbox, sinceTs, selectedRoute, false);
+});
+
+// 3. Stop arrivals ETA
+app.get('/api/stop/:id/arrivals', (req) => {
+  const id = Number((req.params as any).id);
+  const arrivals = getStopArrivals(id);
+  return { serverTs: Date.now(), stopId: id, arrivals };
+});
+
+// 4. Bus details + upcoming stops ETA
+app.get('/api/bus/:id', async (req) => {
+  const id = Number((req.params as any).id);
+  const slot = busState.idToSlot.get(id);
+  let tripStops: any[] = [];
+  try {
+    tripStops = await bmtcAdapter.getVehicleTrip(id);
+  } catch {}
+  return {
+    serverTs: Date.now(),
+    busId: id,
+    routeNo: slot !== undefined ? busState.routeNos[slot] : '',
+    upcomingStops: getBusUpcomingStops(id),
+    tripStops
+  };
+});
+
+// 5. Routes & Geometry
+app.get('/api/routes', (req) => {
+  const q = String((req.query as any).q || '');
+  const limit = Math.min(50, parseInt(String((req.query as any).limit || '25'), 10));
+  const results = routeStore.searchRoutes(q, limit);
+  return { query: q, total: results.length, routes: results };
+});
+
+app.get('/api/route-geom/:id', (req) => {
+  const id = Number((req.params as any).id);
+  const g = geometryStore.getClientGeom(id);
+  const route = routeStore.getRoute(id);
+  const rs = routeStore.routeStops.get(id);
+  return {
+    routeId: id,
+    routeNo: route?.routeNo || '',
+    up: g.up,
+    down: g.down,
+    upStops: rs?.up || [],
+    downStops: rs?.down || []
+  };
+});
+
+app.get('/api/route/:id', async (req) => {
+  const id = Number((req.params as any).id);
+  await scheduler.pollRouteNow(id).catch(() => {});
+  const route = routeStore.getRoute(id);
+  const rs = routeStore.routeStops.get(id);
+  const g = geometryStore.getClientGeom(id);
+  const gtfsMeta = gtfsLookup.getRouteOriginDest(route?.routeNo || '');
+  return {
+    routeId: id,
+    routeNo: route?.routeNo || `Route ${id}`,
+    origin: rs?.up?.[0]?.name || gtfsMeta?.origin || '',
+    destination: rs?.up?.[rs?.up?.length - 1]?.name || gtfsMeta?.destination || '',
+    points: g.up || [],
+    downPoints: g.down || [],
+    upStops: rs?.up || [],
+    downStops: rs?.down || []
+  };
+});
+
+// 6. Stops, Fare, Directions
+app.get('/api/stops', (req) => {
+  const q = String((req.query as any).q || '');
+  const lat = parseFloat((req.query as any).lat);
+  const lng = parseFloat((req.query as any).lng);
+  if (!isNaN(lat) && !isNaN(lng)) {
+    const nearby: any[] = [];
+    for (const s of routeStore.stops.values()) {
+      const d = haversineDistance(lat, lng, s.lat, s.lng) * 1000;
+      if (d <= 1200) nearby.push({ ...s, distM: Math.round(d) });
+    }
+    nearby.sort((a, b) => a.distM - b.distM);
+    return { stops: nearby.slice(0, 15) };
+  }
+  const stops = routeStore.searchStops(q, 25);
+  return { query: q, total: stops.length, stops };
+});
+
+app.get('/api/fare', async (req) => {
+  const q = req.query as any;
+  const fromId = Number(q.from);
+  const toId = Number(q.to);
+  const fromStop = routeStore.stops.get(fromId);
+  const toStop = routeStore.stops.get(toId);
+  const distKm = fromStop && toStop ? haversineDistance(fromStop.lat, fromStop.lng, toStop.lat, toStop.lng) : 5;
+  const est = await calculateFare({ busType: q.isAc ? 'AC' : 'Ordinary', distanceKm: distKm, fromStationId: fromId, toStationId: toId, routeNo: q.routeNo || '' });
+  return { estimatedFareInr: est, distanceKm: Number(distKm.toFixed(2)) };
+});
+
+app.get('/api/directions', async (req, reply) => {
+  const q = req.query as any;
+  const fromId = Number(q.from);
+  const toId = Number(q.to);
+  if (!fromId || !toId) return reply.code(400).send({ error: 'Missing from or to stop id' });
+  const direct = findDirectBuses(fromId, toId);
+  const plan = await journeyPlanner.plan(fromId, toId);
+  return { fromId, toId, directRoutes: direct, options: plan?.options || [] };
+});
+
+// 7. MapLibre fallback proxy routes (no express dependency)
+app.get('/api/maps/style.json', async (req, reply) => {
+  const q = req.query as any;
+  const provider = String(q.provider || mapProxyService.defaultProvider || 'carto');
+  const theme = q.theme === 'dark' ? 'dark' : 'light';
+  const cacheKey = `style:${provider}:${theme}`;
+  let cached = mapProxyService.getCache(cacheKey);
+  if (!cached) {
+    try {
+      const upstreamUrl = provider === 'openfreemap'
+        ? (theme === 'dark' ? 'https://tiles.openfreemap.org/styles/dark' : 'https://tiles.openfreemap.org/styles/liberty')
+        : (theme === 'dark' ? 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json' : 'https://basemaps.cartocdn.com/gl/positron-gl-style/style.json');
+      const { body } = await mapProxyService.fetchUpstream(upstreamUrl, false);
+      const parsed = JSON.parse(body.toString('utf8'));
+      if (provider === 'openfreemap') await mapProxyService.resolveOfmTileTemplate(parsed);
+      const baseProxyUrl = `${req.protocol}://${req.headers.host}/api/maps/${provider}`;
+      const rewritten = mapProxyService.rewriteStyle(JSON.stringify(parsed), baseProxyUrl, provider, theme);
+      mapProxyService.setCache(cacheKey, Buffer.from(rewritten), 'application/json; charset=utf-8');
+      cached = mapProxyService.getCache(cacheKey);
+    } catch {
+      return reply.code(502).send({ error: 'Failed to fetch map style' });
+    }
+  }
+  reply.header('Content-Type', cached.contentType);
+  return reply.send(cached.body);
+});
+
+app.get('/api/maps/:provider/tiles/:z/:x/:y.mvt', async (req, reply) => {
+  const p = req.params as any;
+  const key = `tile:${p.provider}:${p.z}:${p.x}:${p.y}`;
+  let cached = mapProxyService.getCache(key);
+  if (!cached) {
+    try {
+      const url = p.provider === 'openfreemap'
+        ? `https://tiles.openfreemap.org/planet/${p.z}/${p.x}/${p.y}.pbf`
+        : `https://basemaps.cartocdn.com/vectortiles/carto.streets/v1/${p.z}/${p.x}/${p.y}.mvt`;
+      const { body, contentType } = await mapProxyService.fetchUpstream(url, true);
+      mapProxyService.setCache(key, body, contentType || 'application/x-protobuf');
+      cached = mapProxyService.getCache(key);
+    } catch {
+      return reply.code(502).send({ error: 'Tile fetch failed' });
+    }
+  }
+  reply.header('Content-Type', cached.contentType);
+  return reply.send(cached.body);
+});
+
+// 8. /health & /debug
+function buildDiagnostics() {
+  const mem = process.memoryUsage();
+  const now = Date.now();
+  const countsByState = { live: 0, delayed: 0, parked: 0, moving: 0, stopped: 0, detour: 0, total: busState.size };
+  const fixAgeHistogram = { le60: 0, le120: 0, le300: 0, le1800: 0, gt1800: 0 };
+
+  for (const slot of busState.idToSlot.values()) {
+    const age = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
+    if (age <= 60) fixAgeHistogram.le60++;
+    else if (age <= 120) fixAgeHistogram.le120++;
+    else if (age <= 300) fixAgeHistogram.le300++;
+    else if (age <= 1800) fixAgeHistogram.le1800++;
+    else fixAgeHistogram.gt1800++;
+
+    const st = busState.state[slot];
+    if (st === STATE_PARKED) countsByState.parked++;
+    else if (st === STATE_DELAYED) countsByState.delayed++;
+    else countsByState.live++;
+
+    if (st === STATE_STOPPED) countsByState.stopped++;
+    else if (st === STATE_MOVING) countsByState.moving++;
+    if (busState.isDetour[slot]) countsByState.detour++;
+  }
+
+  let totalSseBytes1m = 0;
+  for (const c of sseClients.values()) {
+    for (const item of c.bytesSentWindow) {
+      if (now - item.ts <= 60000) totalSseBytes1m += item.bytes;
+    }
+  }
+  const sseBytesPerClientPerMin = sseClients.size > 0 ? Math.round(totalSseBytes1m / sseClients.size) : 0;
+
+  return {
+    status: 'ok',
+    uptimeSec: Math.floor(process.uptime()),
+    timestamp: new Date().toISOString(),
+    eventLoopDelayMs: {
+      p50: Number((elMonitor.percentile(50) / 1e6).toFixed(2)),
+      p99: Number((elMonitor.percentile(99) / 1e6).toFixed(2))
+    },
+    memory: {
+      rssMB: (mem.rss / 1048576).toFixed(1),
+      heapUsedMB: (mem.heapUsed / 1048576).toFixed(1),
+      heapTotalMB: (mem.heapTotal / 1048576).toFixed(1),
+      externalMB: (mem.external / 1048576).toFixed(1),
+      arrayBuffersMB: (mem.arrayBuffers / 1048576).toFixed(1)
+    },
+    latencyMs: { p50: scheduler.getLatencyP50(), p95: scheduler.getLatencyP95() },
+    liveRoutePollIntervalSec: scheduler.getLivePollIntervalStats(),
+    fixAgeHistogram,
+    sseClients: sseClients.size,
+    sseBytesPerClientPerMin,
+    countsByState,
+    activeConcurrency: scheduler.activeConcurrency,
+    requestsPerSec: scheduler.getReqPerSec(),
+    currentRate: scheduler.getEffectiveCap(),
+    emptyShare1m: scheduler.getEmptyShare1m(),
+    circuitState: scheduler.circuitState,
+    newFixesPerSec: Number((busState.newFixTimestamps.length / 60).toFixed(2)),
+    pollCount: scheduler.totalPolls,
+    errorCount: scheduler.errorCount,
+    sourceHealth: busState.arbiter.getHealth(),
+    chaloConfigured: chaloAdapter.isConfigured()
+  };
+}
+
+app.get('/health', () => buildDiagnostics());
+app.get('/debug', () => buildDiagnostics());
+
+// Boot sequence
+async function boot() {
+  geometryStore.load();
+  await routeStore.init();
+  busState.loadSnapshot();
+  scheduler.start();
+
+  setInterval(() => busState.refreshStatesAndCleanup(), 10000);
+  setInterval(() => busState.saveSnapshot(), 60000);
+  setInterval(() => {
+    const rssMB = process.memoryUsage().rss / 1048576;
+    scheduler.shedViewerTier = rssMB > CONFIG.MAX_RSS_MB;
+    if (rssMB > CONFIG.MAX_RSS_MB) {
+      console.warn(`[Memory] RSS=${rssMB.toFixed(1)}MB > ${CONFIG.MAX_RSS_MB}MB: shedding viewer-tier polling & capping SSE`);
+    }
+  }, 15000);
+
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, async () => {
+      scheduler.stop();
+      busState.saveSnapshot();
+      await bmtcAdapter.close();
+      await app.close();
+      process.exit(0);
+    });
+  }
+
+  await app.listen({ port: CONFIG.PORT, host: '0.0.0.0' });
+  console.log(`[Fastify] bussin backend listening on http://0.0.0.0:${CONFIG.PORT} (max-old-space-size=300)`);
+}
+
+boot();

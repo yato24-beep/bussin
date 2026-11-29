@@ -6,6 +6,9 @@ dist
 backend/.env
 backend/.env.local
 backend/.env.*
+frontend/.env
+frontend/.env.*
+backend/dist/
 backend/data/recorded_replay.jsonl
 *.png
 .DS_Store
