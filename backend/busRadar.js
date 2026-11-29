@@ -139,6 +139,17 @@ class BusRadar {
     this.startPriorityLoop();
 
     bmtc.setSlotAcquirer(() => this.waitForSlot());
+    priorityLane.setPollerBridge({
+      waitForSlot: () => this.waitForSlot(),
+      inFlightRoutes: this.inFlightRoutes,
+      onPolled: (rid, ts) => {
+        this.routeLastPolledAt.set(rid, ts);
+        this.watchedRouteLastPolled.set(rid, ts);
+        this.lastSuccessfulPoll = ts;
+        this.totalPollCount++;
+        this.pollTimestamps.push(ts);
+      }
+    });
     const maxWorkers = this.maxConcurrency;
     for (let i = 0; i < maxWorkers; i++) {
       setTimeout(() => this.workerLoop(i), i * 250);
@@ -318,18 +329,21 @@ class BusRadar {
   }
 
   startPriorityLoop() {
-    setInterval(async () => {
-      const activeIds = priorityLane.getActiveRouteIds();
-      if (activeIds.length === 0) return;
-
-      for (const routeId of activeIds) {
-        try {
-          await priorityLane.getRouteDetails(routeId, (id, details) => {
-            this.extractBusesFromRouteDetails(id, details);
-          });
-        } catch {}
+    const tick = async () => {
+      try {
+        const activeIds = priorityLane.getActiveRouteIds().slice(0, 3); // bounded to 3 routes per 3s tick
+        for (const routeId of activeIds) {
+          try {
+            await priorityLane.getRouteDetails(routeId, (id, details) => {
+              this.extractBusesFromRouteDetails(id, details);
+            });
+          } catch {}
+        }
+      } finally {
+        setTimeout(tick, 3000);
       }
-    }, 3000);
+    };
+    setTimeout(tick, 3000);
   }
 
   recordViewerBbox(minLng, minLat, maxLng, maxLat) {
@@ -826,6 +840,7 @@ class BusRadar {
         }
         this.recordRouteHourlyPoll(routeId, count > 0, count);
         this.lastSuccessfulPoll = pollNow;
+        priorityLane.notifyMainPolled(routeId, details);
 
         if (count > 0) {
           this.liveRoutes.add(routeId);
