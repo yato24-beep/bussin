@@ -6,7 +6,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 
 import { api } from './api.js';
 import { RadarMap } from './radarMap.js';
-import { createMapWithFallback } from './maps/createMapWithFallback.js';
+import { createMapWithFallback, updateBasemapBadge } from './maps/createMapWithFallback.js';
 import { ICONS } from './icons.js';
 import { BRAND } from '../config.js';
 import { computeFleetCounts } from './fleetCounts.js';
@@ -265,7 +265,7 @@ class BussinApp {
         if (btn) btn.innerText = 'Follow bus';
       },
       onSwitchToBackup: async () => {
-        const backup = new RadarMap('map-container', mapOpts);
+        const backup = new RadarMap('map-container', { ...mapOpts, onBasemapChange: (name) => updateBasemapBadge(name) });
         await backup.init();
         this.map = backup;
         if (typeof window !== 'undefined') {

@@ -104,6 +104,27 @@ export class GoogleMapAdapter {
         this.overlay = new GoogleMapsOverlay({ layers: [] });
         this.overlay.setMap(this.gmap);
 
+        this._tileErrors = 0;
+        this._tilesLoaded = false;
+        this.gmap.addListener('tilesloaded', () => { this._tilesLoaded = true; });
+        this._tileTimeout = setTimeout(() => {
+          if (!this._tilesLoaded && !authFailed) {
+            console.warn('[GoogleMapAdapter] Google tiles did not load within 10s; falling back.');
+            this.onFallbackRequired('tile_timeout');
+          }
+        }, 10000);
+        this._imgErrorHandler = (ev) => {
+          const src = ev?.target?.src || '';
+          if (ev?.target?.tagName === 'IMG' && (src.includes('maps.googleapis.com') || src.includes('maps.gstatic.com'))) {
+            this._tileErrors++;
+            if (this._tileErrors >= 3) {
+              console.warn('[GoogleMapAdapter] Google tile load errors; falling back.');
+              this.onFallbackRequired('tile_load_error');
+            }
+          }
+        };
+        el.addEventListener('error', this._imgErrorHandler, true);
+
         this._idleListener = this.gmap.addListener('idle', () => this.onViewportChange());
         this.interpolator.start();
       })(),
@@ -395,6 +416,12 @@ export class GoogleMapAdapter {
 
   destroy() {
     this.interpolator.stop();
+    if (this._tileTimeout) { clearTimeout(this._tileTimeout); this._tileTimeout = null; }
+    if (this._imgErrorHandler) {
+      const el = document.getElementById(this.containerId);
+      if (el) el.removeEventListener('error', this._imgErrorHandler, true);
+      this._imgErrorHandler = null;
+    }
     if (this.overlay) { this.overlay.setMap(null); this.overlay = null; }
   }
 }

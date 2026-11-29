@@ -11,6 +11,7 @@ export class RadarMap {
     this.onBusClick = options.onBusClick || (() => {});
     this.onStopClick = options.onStopClick || (() => {});
     this.onFollowBreak = options.onFollowBreak || (() => {});
+    this.onBasemapChange = options.onBasemapChange || (() => {});
 
     this.map = null;
     this.activeBusMetadata = new Map();
@@ -125,6 +126,11 @@ export class RadarMap {
       this.isSettingUp = true;
       try {
         this.isStyleReady = true;
+        const styleObj = this.map.getStyle?.();
+        const styleSrcs = JSON.stringify(styleObj?.sources || {});
+        const isOfm = this.useOfmFallback || styleSrcs.includes('/api/map/ofm/') || styleSrcs.includes('openfreemap');
+        this.activeBasemap = isOfm ? 'OpenFreeMap' : 'CARTO';
+        this.onBasemapChange(this.activeBasemap);
         this.applyPaletteOverrides();
         registerMapIcons(this.map, this.theme);
         this.setupLayers();
@@ -159,10 +165,12 @@ export class RadarMap {
 
     this.map.on('error', (e) => {
       const msg = e?.error?.message || '';
-      if (!this.useOfmFallback && (msg.includes('502') || msg.includes('503') || msg.includes('style') || msg.includes('Failed to fetch'))) {
+      if (!this.useOfmFallback && (msg.includes('502') || msg.includes('503') || msg.includes('404') || msg.includes('style') || msg.includes('Failed to fetch'))) {
         this.cartoErrors++;
         if (this.cartoErrors >= 3) {
           this.useOfmFallback = true;
+          this.activeBasemap = 'OpenFreeMap';
+          this.onBasemapChange('OpenFreeMap');
           this.showMapFallbackNotice('Basemap: OpenFreeMap fallback (CARTO unavailable)');
           this.isStyleReady = false;
           this.map.setStyle(this.getStyleUrl(this.theme));
