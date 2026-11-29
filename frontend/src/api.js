@@ -3,10 +3,16 @@ import { API_BASE_URL } from '../config.js';
 class ApiService {
   constructor() {
     this.baseUrl = API_BASE_URL.replace(/\/$/, '');
-    this.lastETag = null;
-    this.lastCachedBuses = null;
     this.lastPollBytes = 0;
+    this.activeBusesController = null;
     this.routeGeomCache = new Map(); // routeId -> geom Promise
+  }
+
+  abortBusesRequest() {
+    if (this.activeBusesController) {
+      try { this.activeBusesController.abort(); } catch {}
+      this.activeBusesController = null;
+    }
   }
 
   async fetchRouteGeom(routeId) {
@@ -41,8 +47,10 @@ class ApiService {
     return promise;
   }
 
-  async fetchBuses(bbox = null, since = null, zoom = null) {
+  async fetchBuses(bbox = null, since = null, zoom = null, selectedRoute = null) {
+    this.abortBusesRequest();
     const controller = new AbortController();
+    this.activeBusesController = controller;
     const timeoutId = setTimeout(() => controller.abort(), 6000);
     try {
       const origin = (typeof window !== 'undefined' && window.location) ? window.location.origin : 'http://localhost:5173';
@@ -50,18 +58,10 @@ class ApiService {
       if (bbox) url.searchParams.set('bbox', bbox);
       if (since) url.searchParams.set('since', since);
       if (zoom !== null && zoom !== undefined) url.searchParams.set('zoom', String(Number(zoom).toFixed(2)));
+      if (selectedRoute) url.searchParams.set('selectedRoute', String(selectedRoute));
 
-      const headers = {};
-      if (this.lastETag) {
-        headers['If-None-Match'] = this.lastETag;
-      }
-
-      const res = await fetch(url.toString(), { headers, signal: controller.signal });
+      const res = await fetch(url.toString(), { signal: controller.signal });
       clearTimeout(timeoutId);
-
-      if (res.status === 304 && this.lastCachedBuses) {
-        return { notModified: true, ...this.lastCachedBuses };
-      }
 
       if (!res.ok) {
         const err = new Error(`HTTP ${res.status}`);
@@ -69,9 +69,6 @@ class ApiService {
         err.status = res.status;
         throw err;
       }
-
-      const etag = res.headers.get('ETag');
-      if (etag) this.lastETag = etag;
 
       const cl = res.headers.get('content-length');
       if (cl) {

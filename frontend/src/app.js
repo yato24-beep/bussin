@@ -457,6 +457,7 @@ class BussinApp {
         this.stopPolling();
       } else {
         this.map?.interpolator?.onTabVisible?.();
+        this.stopPolling();
         this.startPolling();
       }
     });
@@ -1335,10 +1336,13 @@ class BussinApp {
   }
 
   async fetchAndRenderBuses() {
+    if (this._isFetchingBuses) return;
+    this._isFetchingBuses = true;
     try {
       const bbox = this.map ? this.map.getBBoxString() : null;
       const zoom = this.map?.map ? this.map.map.getZoom() : null;
-      const data = await api.fetchBuses(bbox, null, zoom);
+      const selectedRoute = this.selectedRoute?.routeParentId || this.selectedBus?.routeParentId || null;
+      const data = await api.fetchBuses(bbox, null, zoom, selectedRoute);
 
       if (data && Array.isArray(data.buses)) {
         const wasUnreachable = this.pollFailureCount >= 2 || this.errorState === 'backend_unreachable';
@@ -1403,8 +1407,11 @@ class BussinApp {
         }
       }
 
+      this._isFetchingBuses = false;
       this.scheduleNextPoll(3000);
     } catch (err) {
+      this._isFetchingBuses = false;
+      if (err?.name === 'AbortError') return;
       this.errorState = err.type || 'backend_unreachable';
       this.pollFailureCount = (this.pollFailureCount || 0) + 1;
       if (this.pollFailureCount >= 2) {
@@ -1429,29 +1436,23 @@ class BussinApp {
 
   async prefetchInViewRoutes() {
     if (!this.map?.map || !this.map?.activeBusMetadata) return;
-    if (!this._routeDetailsCache) this._routeDetailsCache = new Map();
     if (!this._routePrefetchInFlight) this._routePrefetchInFlight = new Set();
     const b = this.map.map.getBounds();
-    const rps = new Set();
+    let targetRp = null;
     for (const m of this.map.activeBusMetadata.values()) {
       if (!m.routeParentId) continue;
-      if (this._routeDetailsCache.has(m.routeParentId) || this._routePrefetchInFlight.has(m.routeParentId)) continue;
+      if (this.map.interpolator?.routeGeoms?.has(m.routeParentId) || this._routePrefetchInFlight.has(m.routeParentId)) continue;
       if (m.lng >= b.getWest() && m.lng <= b.getEast() && m.lat >= b.getSouth() && m.lat <= b.getNorth()) {
-        rps.add(m.routeParentId);
-        if (rps.size >= 6) break;
+        targetRp = m.routeParentId;
+        break; // At most 1 route per poll
       }
     }
-    for (const rp of rps) {
-      this._routePrefetchInFlight.add(rp);
-      api.getRouteDetails(rp)
-        .then(rd => {
-          if (rd && (rd.upStops?.length || rd.downStops?.length)) {
-            if (this._routeDetailsCache.size >= 200) this._routeDetailsCache.delete(this._routeDetailsCache.keys().next().value);
-            this._routeDetailsCache.set(rp, rd);
-          }
-        })
-        .catch(() => {})
-        .finally(() => this._routePrefetchInFlight.delete(rp));
+    if (!targetRp) return;
+    this._routePrefetchInFlight.add(targetRp);
+    try {
+      await this.map.interpolator?.ensureRouteGeom(targetRp);
+    } catch {} finally {
+      this._routePrefetchInFlight.delete(targetRp);
     }
   }
 
@@ -1461,6 +1462,10 @@ class BussinApp {
   }
 
   startPolling() {
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
     this.fetchAndRenderBuses();
   }
 
@@ -1469,6 +1474,8 @@ class BussinApp {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+    api.abortBusesRequest();
+    this._isFetchingBuses = false;
   }
 
   showToast(msg) {
