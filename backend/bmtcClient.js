@@ -3,11 +3,19 @@ import { CONFIG } from './config.js';
 class BMTCClient {
   constructor() {
     this.baseUrl = CONFIG.BMTC_BASE_URL;
+    this.slotAcquirer = null;
+  }
+
+  setSlotAcquirer(fn) {
+    this.slotAcquirer = fn;
   }
 
   async post(endpoint, body = {}, timeoutMs = 12000, retries = 2) {
     let lastError = null;
     for (let attempt = 0; attempt <= retries; attempt++) {
+      if (attempt > 0 && typeof this.slotAcquirer === 'function') {
+        await this.slotAcquirer();
+      }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
 

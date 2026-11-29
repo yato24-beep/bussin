@@ -38,10 +38,12 @@ class BusRadar {
     this.cooldown60sRoutes = new Set();
     this.routeHourlyStats = new Map(); // routeId -> { [hour]: { h, p } }
 
-    // Adaptive concurrency (4..8) & polite request budget (<= 16 req/s; 10% trickle when idle > 5m)
-    this.activeConcurrency = 8;
-    this.maxConcurrency = 10;
-    this.minConcurrency = 4;
+    // Adaptive concurrency sized via Little's law, capped at CONFIG.POLLER_CONCURRENCY
+    const cfgConc = Math.max(2, Number(CONFIG.POLLER_CONCURRENCY || 8));
+    this.maxConcurrency = cfgConc;
+    this.minConcurrency = Math.min(4, cfgConc);
+    this.activeConcurrency = cfgConc;
+    this.pollAttemptHistory = []; // { ts, isTransientErr } sliding 60s window
     this.maxReqPerSec = Number(CONFIG.POLLER_MAX_REQ_PER_SEC || 8);
     this.lastCleanRate = Math.min(8, this.maxReqPerSec);
     this.currentRate = Math.min(8, this.maxReqPerSec);
@@ -136,11 +138,12 @@ class BusRadar {
     this.initAdaptiveQueues();
     this.startPriorityLoop();
 
+    bmtc.setSlotAcquirer(() => this.waitForSlot());
     const maxWorkers = this.maxConcurrency;
     for (let i = 0; i < maxWorkers; i++) {
       setTimeout(() => this.workerLoop(i), i * 250);
     }
-    setInterval(() => this.adjustConcurrency(), 20000);
+    setInterval(() => this.adjustConcurrency(), 10000);
     setInterval(() => this.evaluateAdaptiveRate(), 60000);
 
     // Cleanup stale buses (inactive for > 30 min) every 10 seconds
@@ -412,20 +415,52 @@ class BusRadar {
     return { p50, p95, reqPerSec };
   }
 
+  async waitForSlot() {
+    while (Date.now() < this.backoffUntil || !this.canMakeRequest()) {
+      await new Promise(r => setTimeout(r, 60));
+    }
+  }
+
+  recordPollAttempt(isTransientErr) {
+    const now = Date.now();
+    this.pollAttemptHistory.push({ ts: now, isTransientErr: !!isTransientErr });
+    const cut = now - 60000;
+    while (this.pollAttemptHistory.length > 0 && this.pollAttemptHistory[0].ts < cut) {
+      this.pollAttemptHistory.shift();
+    }
+  }
+
   adjustConcurrency() {
-    const { p95 } = this.getLatencyMetrics();
-    if (this.recentErrorCount > 0 || p95 > 8000) {
-      const next = Math.max(this.minConcurrency, Math.floor(this.activeConcurrency / 2));
+    const now = Date.now();
+    const cut = now - 60000;
+    while (this.pollAttemptHistory.length > 0 && this.pollAttemptHistory[0].ts < cut) {
+      this.pollAttemptHistory.shift();
+    }
+    const total = this.pollAttemptHistory.length;
+    const errs = this.pollAttemptHistory.filter(x => x.isTransientErr).length;
+    const errRate = total >= 10 ? errs / total : 0;
+    const { p50 } = this.getLatencyMetrics();
+    const littleTarget = p50 > 0
+      ? Math.max(this.minConcurrency, Math.min(this.maxConcurrency, Math.ceil(this.currentRate * (p50 / 1000) * 1.3)))
+      : this.activeConcurrency;
+
+    if (errRate >= 0.05) {
+      const next = Math.max(this.minConcurrency, this.activeConcurrency - 2);
       if (next !== this.activeConcurrency) {
-        console.warn(`[BusRadar] Backing off concurrency ${this.activeConcurrency} -> ${next} (p95=${p95}ms, recentErrors=${this.recentErrorCount})`);
+        console.warn(`[BusRadar] Backing off concurrency ${this.activeConcurrency} -> ${next} (errRate=${(errRate * 100).toFixed(1)}%, p50=${p50}ms)`);
         this.activeConcurrency = next;
       }
       this.recentErrorCount = 0;
       return;
     }
-    if (p95 > 0 && p95 < 5000 && this.activeConcurrency < this.maxConcurrency) {
-      this.activeConcurrency = Math.min(this.maxConcurrency, this.activeConcurrency + 2);
-      console.log(`[BusRadar] Ramping concurrency -> ${this.activeConcurrency} (p95=${p95}ms)`);
+
+    if (errRate < 0.02) {
+      if (this.activeConcurrency < littleTarget) {
+        this.activeConcurrency = Math.min(this.maxConcurrency, this.activeConcurrency + 1);
+        console.log(`[BusRadar] Ramping concurrency -> ${this.activeConcurrency} (littleTarget=${littleTarget}, p50=${p50}ms, errRate=${(errRate * 100).toFixed(1)}%)`);
+      } else if (this.activeConcurrency > littleTarget) {
+        this.activeConcurrency = Math.max(littleTarget, this.activeConcurrency - 1);
+      }
     }
     this.recentErrorCount = 0;
   }
@@ -776,6 +811,7 @@ class BusRadar {
           }
         }
         const count = await this.extractBusesFromRouteDetails(routeId, details);
+        this.recordPollAttempt(false);
         if (count === 0) this.emptyResponsesCount++;
         this.recordCircuitOutcome(routeId, details, count);
         const prevPolledAt = this.routeLastPolledAt.get(routeId);
@@ -827,11 +863,12 @@ class BusRadar {
         this.errorCount++;
         this.recentErrorCount++;
         const msg = String(err?.message || '');
+        const isTransient = msg.includes('429') || msg.includes('500') || msg.includes('502') || msg.includes('503') || msg.includes('504') || err?.name === 'AbortError' || msg.toLowerCase().includes('timeout');
+        this.recordPollAttempt(isTransient);
         if (msg.includes('429')) this.httpStatusCounts.s429++;
         if (msg.includes('403')) this.httpStatusCounts.s403++;
         if (msg.includes('500') || msg.includes('502') || msg.includes('503') || msg.includes('504')) this.httpStatusCounts.s5xx++;
-        if (msg.includes('429') || msg.includes('503') || msg.includes('502') || msg.includes('500')) {
-          this.activeConcurrency = Math.max(this.minConcurrency, Math.floor(this.activeConcurrency / 2));
+        if (msg.includes('429')) {
           this.backoffUntil = Date.now() + 2500;
         }
         await new Promise(r => setTimeout(r, 600));
