@@ -12,3 +12,14 @@
 | Hidden-tab non-fade jumps | `0` | `0` | `—` | **`0`** (`2624` tracks checked, `maxNonFadeJumpM: 0`) |
 | Google -> MapLibre fallback | `<= 8 s` | `—` | `—` | **`335 ms`** (`"using backup map"` shown, `518` tracks) |
 | SSE bytes / client / min | Measured | `0` (not yet SSE) | `154,200 B` snapshot | **`421,326 B/min`** (`2` clients) |
+
+
+## Google Maps UI & Feed Freshness Fix Round (2026-11-29)
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Bus Icons & Pills (`test_bus_icons_pixels.mjs`, zoom 14) | **PASS** (`inView: 78`, `drawn: 78`, `bus-badges: 78`, `bus-pills: 48`, pixels: `stdBlue=48602`, `acGreen=31034`, `expOrange=21876`, `fdrPurple=5967`, `whiteBadge=64517`) | `docs/screens/item1_z14.png` (vs before: `docs/screens/repro_z15.png`) |
+| Theme Toggle (`test_theme_toggle.mjs`, `dark -> light -> dark`) | **PASS** (`dark lum=56, drawn=80` -> `light lum=219, drawn=81` -> `dark lum=68, drawn=85`) | `docs/screens/theme_dark.png`, `docs/screens/theme_light.png`, `docs/screens/theme_dark2.png` |
+| MapLibre Fallback (`test_maps_fallback.mjs`) | **PASS** (`fallbackMs: 292`, `"using backup map"`) | — |
+| Hidden Tab (`test_hidden_tab.mjs`, 60 s) | **PASS** (`tracksChecked: 836`, `nonFadeJumpsGt15m: 0`, `maxNonFadeJumpM: 0`) | — |
+| `/debug` Freshness & Memory (`uptimeSec: 135`, `pollCount: 1091`, `errorCount: 0`) | **PASS** (`rssMB: 136.7`, `eventLoopDelayMs.p99: 23.94`, `liveRoutePollIntervalSec: p50=85s / p95=125s`, `fixAgeHistogram: le60=355, le120=544, le300=566, le1800=138, gt1800=19`, `staleOver5mBreakdown: total=138 (cached=58, liveBmtc=80)`) | — |
