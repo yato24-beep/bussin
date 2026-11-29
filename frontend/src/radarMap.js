@@ -782,7 +782,7 @@ export class RadarMap {
       return;
     }
 
-    const badgeScale = zoom < 13 ? (0.85 + ((zoom - 9.5) / 3.5) * 0.15) : Math.min(1.08, 1 + ((zoom - 13) / 3) * 0.08);
+    const badgeScale = zoom < 13 ? Math.max(0.45, 0.45 + ((zoom - 9.5) / 3.5) * 0.55) : Math.min(1.08, 1 + ((zoom - 13) / 3) * 0.08);
     const badgeDrawSize = 28 * badgeScale;
     const halfBadge = badgeDrawSize / 2;
     const b = this.map.getBounds();

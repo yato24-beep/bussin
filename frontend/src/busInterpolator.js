@@ -648,7 +648,9 @@ export class BusInterpolator {
         track.lowConfidence = lowConfidence;
         track.isParkedAge = isParkedAge;
         track.lastMovingSpeedMs = trueArcSpeedMs;
-        const baseSpd = speedMs > 0.5 ? speedMs : trueArcSpeedMs;
+        track.realSpeedMs = trueArcSpeedMs;
+        track.isEstimatedSpeed = false;
+        const baseSpd = trueArcSpeedMs > 0.5 ? trueArcSpeedMs : (speedMs > 0.5 ? speedMs : 0);
         track.drSpeedMs = Math.min(MAX_SPEED_MS, baseSpd, track.maxAllowedSpeedMs || MAX_SPEED_MS);
         track.vTarget = track.drSpeedMs;
 

@@ -723,8 +723,13 @@ class BussinApp {
 
       // Speed strictly from two latest REAL fixes (or upstream speed), NEVER from interpolator; unavailable if age > 90s
       let realSpeedKmH = null;
+      let isEstimatedSpeed = false;
       const buf = track?.fixBuffer || [];
-      if (buf.length >= 2) {
+      if (track?.isStopped) {
+        realSpeedKmH = 0;
+      } else if (Number.isFinite(track?.realSpeedMs) && buf.length >= 2) {
+        realSpeedKmH = Math.round(track.realSpeedMs * 3.6);
+      } else if (buf.length >= 2) {
         const f0 = buf[buf.length - 2];
         const f1 = buf[buf.length - 1];
         const dtFix = (f1.ts - f0.ts) / 1000;
@@ -735,9 +740,12 @@ class BussinApp {
       if (realSpeedKmH === null && Number.isFinite(b.speed) && b.speed > 0 && buf.length >= 1) {
         realSpeedKmH = Math.round(b.speed);
       }
-      if ((realSpeedKmH === null || realSpeedKmH === 0) && track && !track.isStopped) {
+      if (realSpeedKmH === null && track && !track.isStopped) {
         const activeV = track.v > 0.3 ? track.v : (track.drSpeedMs > 0.3 ? track.drSpeedMs : (track.lastMovingSpeedMs > 0.3 ? track.lastMovingSpeedMs : 0));
-        if (activeV > 0.3) realSpeedKmH = Math.round(activeV * 3.6);
+        if (activeV > 0.3) {
+          realSpeedKmH = Math.round(activeV * 3.6);
+          isEstimatedSpeed = true;
+        }
       }
       const speedUnavailable = fixAgeSec > (this.lastBackendCounts?.delayedMaxAgeSec || 900) || realSpeedKmH === null;
       const speedKmh = speedUnavailable ? 0 : realSpeedKmH;
@@ -788,7 +796,7 @@ class BussinApp {
         : `${baseEtaDisplay}${schedNote}`;
       return {
         b, origin, stops, otherDir, otherStops, otherDest, dirDest, dirBuses,
-        speedKmh, speedUnavailable, speedState, compass, fixAgeSec, renderLagSec, isDelayed, isStaleGps, isStopped, isWaiting,
+        speedKmh, isEstimatedSpeed, speedUnavailable, speedState, compass, fixAgeSec, renderLagSec, isDelayed, isStaleGps, isStopped, isWaiting,
         stopStateLabel, clientEta, isTripDone, nextStopName, etaDisplay, departures
       };
     };
@@ -847,7 +855,7 @@ class BussinApp {
           } else {
             const subTxt = st.fixAgeSec > 300
               ? ` · Last seen ${Math.max(1, Math.round(st.fixAgeSec / 60))} min ago`
-              : (st.isWaiting ? ` waiting (${st.fixAgeSec}s old)` : ` ${st.speedState}`);
+              : (st.isWaiting ? ` waiting (${st.fixAgeSec}s old)` : (st.isEstimatedSpeed ? ' est.' : ` ${st.speedState}`));
             setText('bus-card-speed-main', `${st.speedKmh} km/h`);
             setText('bus-card-speed-sub', subTxt);
             const mainEl = document.getElementById('bus-card-speed-main');
