@@ -599,15 +599,16 @@ export class RadarMap {
       }
     };
 
-    // Hit-test bus badges/pills rendered on #bus-canvas-overlay (tap-to-pick if multiple overlap)
+    // Hit-test bus badges/pills rendered on #bus-canvas-overlay (resolve to highest-priority + list others)
     this.map.on('click', (e) => {
       if (!this.overlayHitBoxes.length) return;
       const { x, y } = e.point;
+      const pad = 12;
       const hitIds = [];
       const seen = new Set();
       for (let i = this.overlayHitBoxes.length - 1; i >= 0; i--) {
         const hb = this.overlayHitBoxes[i];
-        if (x >= hb.x && x <= hb.x + hb.w && y >= hb.y && y <= hb.y + hb.h) {
+        if (x >= hb.x - pad && x <= hb.x + hb.w + pad && y >= hb.y - pad && y <= hb.y + hb.h + pad) {
           if (!seen.has(hb.id)) {
             seen.add(hb.id);
             hitIds.push(hb.id);
@@ -615,15 +616,17 @@ export class RadarMap {
         }
       }
       if (hitIds.length === 0) return;
-      if (hitIds.length > 1) {
-        this.onBusClick({ isCluster: true, clusterLabel: `${hitIds.length} buses at this spot`, memberIds: hitIds });
-        return;
-      }
-      const meta = this.activeBusMetadata.get(hitIds[0]);
-      if (meta) {
-        this.selectBus(hitIds[0]);
-        this.onBusClick(meta);
-      }
+      const metas = hitIds.map(id => this.activeBusMetadata.get(id)).filter(Boolean);
+      if (metas.length === 0) return;
+      metas.sort((a, b) => {
+        const sa = a.id === this.selectedBusId ? 2 : (a.speedMs > 0.5 ? 1 : 0);
+        const sb = b.id === this.selectedBusId ? 2 : (b.speedMs > 0.5 ? 1 : 0);
+        if (sb !== sa) return sb - sa;
+        return (b.fixTs || 0) - (a.fixTs || 0);
+      });
+      const primary = { ...metas[0], overlappingBuses: metas.slice(1) };
+      this.selectBus(primary.id);
+      this.onBusClick(primary);
     });
 
     // Pan-proof rendering: re-project overlay canvas in lockstep with MapLibre camera move/render

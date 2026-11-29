@@ -18,3 +18,11 @@
 9. **Root Cause**: Reproduction at zooms 11–17 showed (a) `zoom < 13.5` rendered only `ScatterplotLayer` dots, (b) `bus-arrows` used `mask: true` on an SVG triangle (rendering solid blue triangles without the white circular badge), and (c) `TextLayer` + `CollisionFilterExtension` failed luma.gl WebGL uniform block reflection (`collisionUniforms.sort` layout mismatch), dropping all route pills.
 10. **Fix**: Pre-render 2x DPR white circular heading/stopped badges and rounded route pills onto `<canvas>` sprites in `busIcons.js` (LRU capped at `2,000` pills), and render both via `IconLayer` (`sizeUnits: 'pixels'`) from `zoom >= 11` (`ScatterplotLayer` dots below `zoom 11`).
 
+
+
+## Bus/Pill/Stop Click & Card Root Cause (2026-11-29)
+- **Root cause**:
+  1. `GoogleMapAdapter` lacked `setFollowingBus()`, `recenter()`, `setLanguage()`, and `selectRoute()` methods expected by `app.js`, so `showBusTelemetry()` threw `TypeError: this.map.setFollowingBus is not a function` before `openDrawer('bus')` could execute.
+  2. `GoogleMapsOverlay` had no `pickingRadius` (defaulting to 0 px on touch) or `getCursor` pointer styling, and did not resolve overlapping buses at a clicked coordinate.
+  3. `handleStopClick(stop)` in `app.js` only opened the `'routes'` tab instead of fetching `/api/stop/:id/arrivals` and rendering a Stop Card.
+- **Additional Google Maps Raster-Mode Root Cause**: Without a `mapId`, `GoogleMapsOverlay` mounts its `<canvas>` beneath Google Maps' `gm-style` event `DIV`, so DOM pointer events on the deck canvas do not trigger `IconLayer.onClick`. Handling `gmap.addListener('click', ...)` and `gmap.addListener('mousemove', ...)` with `overlay.pickMultipleObjects({ x, y, radius: 14 })` resolves both desktop clicks and mobile taps reliably.

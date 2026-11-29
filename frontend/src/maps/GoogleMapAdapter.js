@@ -101,7 +101,11 @@ export class GoogleMapAdapter {
         };
         if (mapId) mapOpts.mapId = mapId;
         this.gmap = new Map(el, mapOpts);
-        this.overlay = new GoogleMapsOverlay({ layers: [] });
+        this.overlay = new GoogleMapsOverlay({
+          layers: [],
+          pickingRadius: 14,
+          getCursor: ({ isHovering }) => (isHovering ? 'pointer' : 'grab')
+        });
         this.overlay.setMap(this.gmap);
 
         this._tileErrors = 0;
@@ -126,6 +130,7 @@ export class GoogleMapAdapter {
         el.addEventListener('error', this._imgErrorHandler, true);
 
         this._idleListener = this.gmap.addListener('idle', () => this.onViewportChange());
+        this._bindGmapPicking(el);
         this.interpolator.start();
       })(),
       new Promise((_, reject) => setTimeout(() => reject(new Error('GOOGLE_MAPS_TIMEOUT_8S')), 8000))
@@ -181,11 +186,53 @@ export class GoogleMapAdapter {
         stroked: true,
         lineWidthMinPixels: 2,
         getRadius: 40,
-        radiusMinPixels: 4,
+        radiusMinPixels: 6,
         pickable: true,
-        onClick: info => { if (info.object) this.onStopClick(info.object); }
+        onClick: info => {
+          if (info.object) {
+            const s = info.object;
+            this.onStopClick({ stopid: s.stopid || s.id, name: s.name || s.stopname || 'Stop', lat: s.lat, lng: s.lng });
+          }
+        }
       }));
     }
+
+    const handleBusPick = (info) => {
+      if (!info?.object) return;
+      const pickedIds = [];
+      const seen = new Set();
+      try {
+        if (this.overlay && Number.isFinite(info.x) && Number.isFinite(info.y)) {
+          const hits = this.overlay.pickMultipleObjects({
+            x: info.x,
+            y: info.y,
+            radius: 14,
+            layerIds: ['bus-dots', 'bus-badges', 'bus-pills']
+          }) || [];
+          for (const h of hits) {
+            const bid = h?.object?.properties?.id;
+            if (bid != null && !seen.has(bid)) {
+              seen.add(bid);
+              pickedIds.push(bid);
+            }
+          }
+        }
+      } catch {}
+      const fallbackId = info.object?.properties?.id;
+      if (fallbackId != null && !seen.has(fallbackId)) pickedIds.push(fallbackId);
+
+      const metas = pickedIds.map(id => this.activeBusMetadata.get(id)).filter(Boolean);
+      if (metas.length === 0) return;
+      metas.sort((a, b) => {
+        const sa = a.id === this.selectedBusId ? 2 : (a.speedMs > 0.5 ? 1 : 0);
+        const sb = b.id === this.selectedBusId ? 2 : (b.speedMs > 0.5 ? 1 : 0);
+        if (sb !== sa) return sb - sa;
+        return (b.fixTs || 0) - (a.fixTs || 0);
+      });
+      const primary = { ...metas[0], overlappingBuses: metas.slice(1) };
+      this.selectBus(primary.id);
+      this.onBusClick(primary);
+    };
 
     if (zoom < 11) {
       layers.push(new ScatterplotLayer({
@@ -198,14 +245,10 @@ export class GoogleMapAdapter {
           return [rgb[0], rgb[1], rgb[2], alpha];
         },
         getRadius: 35,
-        radiusMinPixels: 4,
-        radiusMaxPixels: 7,
+        radiusMinPixels: 5,
+        radiusMaxPixels: 8,
         pickable: true,
-        onClick: info => {
-          const id = info.object?.properties?.id;
-          const meta = id ? this.activeBusMetadata.get(id) : null;
-          if (meta) this.onBusClick(meta);
-        }
+        onClick: handleBusPick
       }));
     } else {
       const getSuffix = (p) => {
@@ -289,11 +332,7 @@ export class GoogleMapAdapter {
         getAngle: d => d.properties.isStopped ? 0 : -(d.properties.heading || 0),
         updateTriggers: { iconAtlas: this.atlas.version },
         pickable: true,
-        onClick: info => {
-          const id = info.object?.properties?.id;
-          const meta = id ? this.activeBusMetadata.get(id) : null;
-          if (meta) this.onBusClick(meta);
-        }
+        onClick: handleBusPick
       }));
 
       layers.push(new IconLayer({
@@ -308,11 +347,7 @@ export class GoogleMapAdapter {
         getPixelOffset: [18, 0],
         updateTriggers: { iconAtlas: this.atlas.version },
         pickable: true,
-        onClick: info => {
-          const id = info.object?.properties?.id;
-          const meta = id ? this.activeBusMetadata.get(id) : null;
-          if (meta) this.onBusClick(meta);
-        }
+        onClick: handleBusPick
       }));
     }
 
@@ -326,6 +361,89 @@ export class GoogleMapAdapter {
 
   zoomIn() { if (this.gmap) this.gmap.setZoom((this.gmap.getZoom() || 12) + 1); }
   zoomOut() { if (this.gmap) this.gmap.setZoom((this.gmap.getZoom() || 12) - 1); }
+  recenter() { if (this.gmap) { this.gmap.setCenter({ lat: 12.9716, lng: 77.5946 }); this.gmap.setZoom(12.5); } }
+  setLanguage() {}
+  setFollowingBus(flag) { this.isFollowingBus = Boolean(flag); }
+  selectRoute(routeNo, routeParentId = null, busIds = []) {
+    this.setSelectedRoute(routeNo, routeParentId);
+    if (Array.isArray(busIds) && this.interpolator?.setSelectedRouteBusIds) {
+      this.interpolator.setSelectedRouteBusIds(busIds);
+    }
+  }
+  _bindGmapPicking(el) {
+    if (!this.gmap) return;
+    const getXY = (ev) => {
+      if (ev?.pixel && Number.isFinite(ev.pixel.x) && Number.isFinite(ev.pixel.y)) {
+        return { x: ev.pixel.x, y: ev.pixel.y };
+      }
+      const de = ev?.domEvent;
+      if (de && el) {
+        const r = el.getBoundingClientRect();
+        const cx = de.clientX ?? de.changedTouches?.[0]?.clientX;
+        const cy = de.clientY ?? de.changedTouches?.[0]?.clientY;
+        if (Number.isFinite(cx) && Number.isFinite(cy)) return { x: cx - r.left, y: cy - r.top };
+      }
+      return null;
+    };
+
+    this.gmap.addListener('click', (ev) => {
+      if (!this.overlay) return;
+      const pt = getXY(ev);
+      if (!pt) return;
+      const hits = this.overlay.pickMultipleObjects({
+        x: pt.x,
+        y: pt.y,
+        radius: 14,
+        layerIds: ['bus-dots', 'bus-badges', 'bus-pills', 'selected-route-stops']
+      }) || [];
+      const busIds = [];
+      const seen = new Set();
+      let stopHit = null;
+      for (const h of hits) {
+        if (h?.layer?.id === 'selected-route-stops') {
+          if (!stopHit && h.object) stopHit = h.object;
+          continue;
+        }
+        const bid = h?.object?.properties?.id;
+        if (bid != null && !seen.has(bid)) {
+          seen.add(bid);
+          busIds.push(bid);
+        }
+      }
+      if (busIds.length > 0) {
+        const metas = busIds.map(id => this.activeBusMetadata.get(id)).filter(Boolean);
+        if (metas.length > 0) {
+          metas.sort((a, b) => {
+            const sa = a.id === this.selectedBusId ? 2 : (a.speedMs > 0.5 ? 1 : 0);
+            const sb = b.id === this.selectedBusId ? 2 : (b.speedMs > 0.5 ? 1 : 0);
+            if (sb !== sa) return sb - sa;
+            return (b.fixTs || 0) - (a.fixTs || 0);
+          });
+          const primary = { ...metas[0], overlappingBuses: metas.slice(1) };
+          this.selectBus(primary.id);
+          this.onBusClick(primary);
+          return;
+        }
+      }
+      if (stopHit) {
+        this.onStopClick({ stopid: stopHit.stopid || stopHit.id, name: stopHit.name || stopHit.stopname || 'Stop', lat: stopHit.lat, lng: stopHit.lng });
+      }
+    });
+
+    this.gmap.addListener('mousemove', (ev) => {
+      if (!this.overlay) return;
+      const pt = getXY(ev);
+      if (!pt) return;
+      const hit = this.overlay.pickObject({
+        x: pt.x,
+        y: pt.y,
+        radius: 12,
+        layerIds: ['bus-dots', 'bus-badges', 'bus-pills', 'selected-route-stops']
+      });
+      this.gmap.setOptions({ draggableCursor: hit ? 'pointer' : null });
+    });
+  }
+
   setTheme(theme) {
     if (this.theme === theme) return;
     this.theme = theme;
@@ -360,8 +478,13 @@ export class GoogleMapAdapter {
 
     this.gmap = new this._MapClass(el, mapOpts);
     this._idleListener = this.gmap.addListener('idle', () => this.onViewportChange());
-    this.overlay = new GoogleMapsOverlay({ layers: [] });
+    this.overlay = new GoogleMapsOverlay({
+      layers: [],
+      pickingRadius: 14,
+      getCursor: ({ isHovering }) => (isHovering ? 'pointer' : 'grab')
+    });
     this.overlay.setMap(this.gmap);
+    this._bindGmapPicking(el);
 
     clearSpriteCaches();
     this.atlas.clear();

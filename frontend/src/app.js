@@ -470,6 +470,8 @@ class BussinApp {
     if (!body) return;
     if (this.currentTab === 'cluster' && this.selectedCluster) {
       this.renderClusterCard(body);
+    } else if (this.currentTab === 'stop' && this.selectedStop) {
+      this.renderStopCard(body);
     } else if (this.currentTab === 'bus' && this.selectedBus) {
       this.renderBusCard(body);
     } else if (this.currentTab === 'directions') {
@@ -622,6 +624,24 @@ class BussinApp {
       });
     });
 
+    container.querySelectorAll('.overlap-bus-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const oid = Number(btn.dataset.busId);
+        const meta = this.map?.activeBusMetadata?.get(oid);
+        if (meta) {
+          this.map.selectBus(oid);
+          this.showBusTelemetry(meta);
+        }
+      });
+    });
+
+    if (this.currentTab === 'bus' && this.selectedBus) {
+      const busCardEl = document.getElementById('bus-card-root');
+      if (busCardEl && !busCardEl.dataset.overlapBound) {
+        busCardEl.dataset.overlapBound = '1';
+      }
+    }
+
     container.querySelectorAll('.recent-item').forEach(el => {
       el.addEventListener('click', () => {
         if (el.dataset.type === 'route') this.selectRouteById(el.dataset.id);
@@ -703,7 +723,7 @@ class BussinApp {
       }
 
       const nearStop = stops.find(s => haversineM(busPos.lat, busPos.lng, s.lat, s.lng) <= 60);
-      const stopStateLabel = nearStop ? `At stop ${nearStop.name}` : (stoppedSec >= 10 ? `At signal · ${stoppedDurStr}` : `Stopped · ${stoppedDurStr}`);
+      const stopStateLabel = nearStop ? `Stopped, 0 km/h · At ${nearStop.name}` : 'Stopped, 0 km/h';
       const isTripDone = stops.length > 1 && clientEta.nextStopIdx === stops.length - 1 && clientEta.remainingDistM < 60;
       const nextStopName = isTripDone
         ? 'At terminus (trip completed)'
@@ -787,6 +807,17 @@ class BussinApp {
         }
       }
 
+      container.querySelectorAll('.overlap-bus-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const oid = Number(btn.dataset.busId);
+          const meta = this.map?.activeBusMetadata?.get(oid);
+          if (meta) {
+            this.map.selectBus(oid);
+            this.showBusTelemetry(meta);
+          }
+        });
+      });
+
       const tl = document.getElementById('bus-stop-timeline');
       if (tl && st.stops.length > 0) {
         for (let idx = 0; idx < st.stops.length; idx++) {
@@ -850,8 +881,18 @@ class BussinApp {
       }
       this._busCardSkeletonKey = skeletonKey;
 
+      const overlapList = Array.isArray(st.b.overlappingBuses) && st.b.overlappingBuses.length > 0
+        ? `<div id="bus-card-overlapping" style="margin-bottom:10px; padding:8px 10px; border-radius:10px; background:var(--surface-elevated); border:1px solid var(--border-subtle);">
+             <div class="meta-label-caps" style="margin-bottom:6px;">Also at this spot (${st.b.overlappingBuses.length})</div>
+             <div style="display:flex; flex-wrap:wrap; gap:6px;">
+               ${st.b.overlappingBuses.slice(0, 6).map(ob => `<button class="filter-chip overlap-bus-btn" data-bus-id="${ob.id}" style="font-size:11px; padding:3px 8px;">${ob.route || 'BMTC'}</button>`).join('')}
+             </div>
+           </div>`
+        : '';
+
       container.innerHTML = `
         <div id="bus-card-root">
+          ${overlapList}
           <div style="margin-bottom:12px;">
             <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
               <span class="route-badge ${tc}">${st.b.route || 'BMTC'}</span>
@@ -929,6 +970,17 @@ class BussinApp {
           ` : ''}
         </div>
       `;
+
+      container.querySelectorAll('.overlap-bus-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const oid = Number(btn.dataset.busId);
+          const meta = this.map?.activeBusMetadata?.get(oid);
+          if (meta) {
+            this.map.selectBus(oid);
+            this.showBusTelemetry(meta);
+          }
+        });
+      });
 
       const tl = document.getElementById('bus-stop-timeline');
       if (tl) {
@@ -1316,9 +1368,48 @@ class BussinApp {
     this.openDrawer('bus');
   }
 
-  handleStopClick(stop) {
+  async handleStopClick(stop) {
     if (!stop) return;
-    this.openDrawer('routes');
+    this.selectedStop = stop;
+    this.openDrawer('stop');
+  }
+
+  async renderStopCard(container) {
+    const stop = this.selectedStop;
+    if (!stop) return;
+    const stopId = stop.stopid || stop.id;
+    container.innerHTML = `
+      <div id="stop-card-root">
+        <div style="margin-bottom:12px;">
+          <div class="meta-label-caps">Bus Stop</div>
+          <div id="stop-card-name" style="font-weight:700; font-size:16px; color:var(--text-primary);">${stop.name || 'Stop'}</div>
+        </div>
+        <div id="stop-arrivals-list" style="font-size:12px; color:var(--text-secondary);">Loading live arrivals...</div>
+      </div>
+    `;
+    try {
+      const res = await fetch(`/api/stop/${encodeURIComponent(stopId)}/arrivals`);
+      const data = await res.json();
+      const listEl = document.getElementById('stop-arrivals-list');
+      if (!listEl || this.selectedStop?.stopid !== stop.stopid) return;
+      const arrivals = Array.isArray(data?.arrivals) ? data.arrivals : [];
+      if (arrivals.length === 0) {
+        listEl.innerHTML = '<div style="padding:12px 0; color:var(--text-muted);">No live buses currently approaching this stop.</div>';
+        return;
+      }
+      listEl.innerHTML = arrivals.slice(0, 12).map(a => `
+        <div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border-subtle);">
+          <div>
+            <span class="route-badge" style="margin-right:6px;">${a.routeNo || a.route || 'BMTC'}</span>
+            <span style="color:var(--text-primary); font-weight:600;">${a.destination || ''}</span>
+          </div>
+          <div class="tabular-nums" style="font-weight:700; color:var(--cat-standard);">${a.etaMin != null ? `${a.etaMin} min` : (a.eta || 'Live')}</div>
+        </div>
+      `).join('');
+    } catch {
+      const listEl = document.getElementById('stop-arrivals-list');
+      if (listEl) listEl.innerText = 'Unable to load arrivals right now.';
+    }
   }
 
   async fetchAndRenderBuses() {
