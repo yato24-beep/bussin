@@ -6,6 +6,7 @@ import 'maplibre-gl/dist/maplibre-gl.css';
 
 import { api } from './api.js';
 import { RadarMap } from './radarMap.js';
+import { createMapWithFallback } from './maps/createMapWithFallback.js';
 import { ICONS } from './icons.js';
 import { BRAND } from '../config.js';
 import { computeFleetCounts } from './fleetCounts.js';
@@ -70,7 +71,7 @@ class BussinApp {
     } catch {}
 
     this.renderShell();
-    this.initMap();
+    await this.initMap();
     this.bindEvents();
     this.renderDrawerContent();
     this.startPolling();
@@ -261,18 +262,33 @@ class BussinApp {
     `;
   }
 
-  initMap() {
-    this.map = new RadarMap('map-container', {
+  async initMap() {
+    const mapOpts = {
+      theme: this.theme,
       onBusClick: (bus) => this.showBusTelemetry(bus),
       onStopClick: (stop) => this.handleStopClick(stop),
       onFollowBreak: () => {
         this.isFollowingBus = false;
         const btn = document.getElementById('btn-bus-follow');
         if (btn) btn.innerText = 'Follow bus';
+      },
+      onSwitchToBackup: async () => {
+        const backup = new RadarMap('map-container', mapOpts);
+        await backup.init();
+        this.map = backup;
+        if (typeof window !== 'undefined') {
+          window.radarMap = backup;
+          window.mapProvider = 'maplibre';
+        }
+        this.fetchAndRenderBuses();
       }
-    });
-    this.map.init();
-    if (typeof window !== 'undefined') window.radarMap = this.map;
+    };
+    const { map, provider } = await createMapWithFallback('map-container', mapOpts);
+    this.map = map;
+    if (typeof window !== 'undefined') {
+      window.radarMap = this.map;
+      window.mapProvider = provider;
+    }
   }
 
   openDrawer(tab = 'routes') {
@@ -1466,7 +1482,40 @@ class BussinApp {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
-    this.fetchAndRenderBuses();
+    this.startStreamOrPoll();
+  }
+
+  startStreamOrPoll() {
+    const bbox = this.map ? this.map.getBBoxString() : null;
+    const selectedRoute = this.selectedRoute?.routeParentId || this.selectedBus?.routeParentId || null;
+    let sseErrors = 0;
+    const handlePayload = (data) => {
+      if (!data || !Array.isArray(data.buses)) return;
+      this.errorState = null;
+      this.pollFailureCount = 0;
+      if (this.map?.interpolator) this.map.interpolator.isServerUnreachable = false;
+      if (!data.isPartial) this.currentBuses = data.buses;
+      this.lastBackendCounts = data.counts || this.lastBackendCounts;
+      this.lastUpdateTime = Date.now();
+      this.radarStatus = data.status || 'live';
+      const isCached = this.radarStatus === 'cached' || this.radarStatus === 'upstream_offline';
+      this.map?.updateBuses(data.buses, this.activeFilter, data.dropped || [], data.serverTs || data.ts, isCached, Boolean(data.isPartial));
+      this.syncUnifiedCounts(false);
+    };
+    const es = api.connectStream(bbox, selectedRoute, {
+      onSnapshot: handlePayload,
+      onDelta: handlePayload,
+      onError: () => {
+        sseErrors++;
+        if (sseErrors >= 2) {
+          api.closeStream();
+          this.fetchAndRenderBuses();
+        }
+      }
+    });
+    if (!es) {
+      this.fetchAndRenderBuses();
+    }
   }
 
   stopPolling() {
@@ -1474,6 +1523,7 @@ class BussinApp {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+    api.closeStream();
     api.abortBusesRequest();
     this._isFetchingBuses = false;
   }

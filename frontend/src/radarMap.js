@@ -1053,7 +1053,8 @@ export class RadarMap {
     this.interpolator.setFilter(filter);
     this.interpolator.updateTelemetry(busesArray, dropped, serverTs, isCached, isPartial);
 
-    this.activeBusMetadata.clear();
+    if (!isPartial) this.activeBusMetadata.clear();
+    if (Array.isArray(dropped)) for (const id of dropped) this.activeBusMetadata.delete(id);
     if (Array.isArray(busesArray)) {
       for (const b of busesArray) {
         this.activeBusMetadata.set(b[0], {

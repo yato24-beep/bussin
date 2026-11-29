@@ -145,6 +145,44 @@ class ApiService {
     return res.json();
   }
 
+  async getStopArrivals(stopId) {
+    try {
+      const res = await fetch(`${this.baseUrl}/api/stop/${stopId}/arrivals`);
+      if (!res.ok) return { arrivals: [] };
+      return res.json();
+    } catch {
+      return { arrivals: [] };
+    }
+  }
+
+  connectStream(bbox = null, selectedRoute = null, { onSnapshot, onDelta, onError } = {}) {
+    this.closeStream();
+    if (typeof EventSource === 'undefined') return null;
+    const origin = (typeof window !== 'undefined' && window.location) ? window.location.origin : 'http://localhost:5173';
+    const url = this.baseUrl ? new URL(`${this.baseUrl}/api/stream`) : new URL('/api/stream', origin);
+    if (bbox) url.searchParams.set('bbox', bbox);
+    if (selectedRoute) url.searchParams.set('selectedRoute', String(selectedRoute));
+    const es = new EventSource(url.toString());
+    this.activeEventSource = es;
+    es.addEventListener('snapshot', (ev) => {
+      try { if (onSnapshot) onSnapshot(JSON.parse(ev.data)); } catch {}
+    });
+    es.addEventListener('delta', (ev) => {
+      try { if (onDelta) onDelta(JSON.parse(ev.data)); } catch {}
+    });
+    es.onerror = (err) => {
+      if (onError) onError(err);
+    };
+    return es;
+  }
+
+  closeStream() {
+    if (this.activeEventSource) {
+      try { this.activeEventSource.close(); } catch {}
+      this.activeEventSource = null;
+    }
+  }
+
   async getDirections(fromStopId, toStopId, depTime = null) {
     const url = new URL(`${this.baseUrl}/api/directions`);
     url.searchParams.set('from', fromStopId);
