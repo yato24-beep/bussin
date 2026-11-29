@@ -300,6 +300,30 @@ class BussinApp {
       window.radarMap = this.map;
       window.mapProvider = provider;
     }
+    this.reportViewportToBackend();
+    this.map?.map?.on('moveend', () => {
+      this.reportViewportToBackend();
+      this.prefetchInViewRoutes();
+    });
+    if (!this._viewportTimer) {
+      this._viewportTimer = setInterval(() => {
+        if (typeof document === 'undefined' || !document.hidden) {
+          this.reportViewportToBackend();
+        }
+      }, 15000);
+    }
+  }
+
+  reportViewportToBackend() {
+    if (!this.map?.map) return;
+    clearTimeout(this._viewportDebounce);
+    this._viewportDebounce = setTimeout(() => {
+      if (!this.map?.map) return;
+      const b = this.map.map.getBounds();
+      if (!b) return;
+      const bbox = `${b.getWest().toFixed(4)},${b.getSouth().toFixed(4)},${b.getEast().toFixed(4)},${b.getNorth().toFixed(4)}`;
+      fetch(`/api/viewport?bbox=${encodeURIComponent(bbox)}`, { method: 'POST' }).catch(() => {});
+    }, 250);
   }
 
   openDrawer(tab = 'routes') {

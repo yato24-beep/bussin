@@ -168,9 +168,13 @@ export class RadarMap {
 
     this.map.on('error', (e) => {
       const msg = e?.error?.message || '';
-      if (!this.useOfmFallback && (!this.isStyleReady || msg.includes('502') || msg.includes('503') || msg.includes('404') || msg.includes('style') || msg.includes('Failed to fetch') || msg.includes('ERR_FAILED'))) {
+      const name = e?.error?.name || '';
+      const status = e?.error?.status || 0;
+      if (name === 'AbortError' || msg.toLowerCase().includes('abort')) return;
+      const isHttpErr = status >= 400 || msg.includes('502') || msg.includes('503') || msg.includes('404') || msg.includes('ERR_FAILED');
+      if (!this.useOfmFallback && (!this.isStyleReady || isHttpErr)) {
         this.cartoErrors++;
-        if (!this.isStyleReady || this.cartoErrors >= 2) {
+        if (!this.isStyleReady || this.cartoErrors >= 3) {
           this.useOfmFallback = true;
           this.activeBasemap = 'OpenFreeMap';
           this.onBasemapChange('OpenFreeMap');

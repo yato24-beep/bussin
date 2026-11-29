@@ -240,6 +240,57 @@ export class GeometryStore {
       lookahead
     };
   }
+
+  findRoutesInBbox(minLng: number, minLat: number, maxLng: number, maxLat: number, limit = 120): number[] {
+    if (maxLat - minLat > 0.30 || maxLng - minLng > 0.35) return [];
+    const iy0 = Math.floor(minLat * 100);
+    const iy1 = Math.floor(maxLat * 100);
+    const ix0 = Math.floor(minLng * 100);
+    const ix1 = Math.floor(maxLng * 100);
+    const cells: number[] = [];
+    for (let iy = iy0; iy <= iy1; iy++) {
+      for (let ix = ix0; ix <= ix1; ix++) {
+        cells.push((iy << 16) ^ ix);
+      }
+    }
+    if (cells.length === 0 || cells.length > 400) return [];
+    const matched: number[] = [];
+    for (const [parentId, dirs] of this.parentDirs.entries()) {
+      const up = dirs.upKey ? this.corridors.get(dirs.upKey) : undefined;
+      const dn = dirs.downKey ? this.corridors.get(dirs.downKey) : undefined;
+      let hit = false;
+      for (let i = 0; i < cells.length; i++) {
+        const c = cells[i];
+        if ((up && up.grid.has(c)) || (dn && dn.grid.has(c))) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit && dirs.upStops) {
+        for (let i = 0; i < dirs.upStops.length; i++) {
+          const s = dirs.upStops[i];
+          if (s.lat >= minLat && s.lat <= maxLat && s.lng >= minLng && s.lng <= maxLng) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (!hit && dirs.downStops) {
+        for (let i = 0; i < dirs.downStops.length; i++) {
+          const s = dirs.downStops[i];
+          if (s.lat >= minLat && s.lat <= maxLat && s.lng >= minLng && s.lng <= maxLng) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (hit) {
+        matched.push(parentId);
+        if (matched.length >= limit) break;
+      }
+    }
+    return matched;
+  }
 }
 
 export const geometryStore = new GeometryStore();

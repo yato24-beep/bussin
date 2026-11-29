@@ -809,16 +809,42 @@ export class BusInterpolator {
         let nextLng = prevLng;
         let targetV = 0;
 
-        // F4: Latest-fix dead reckoning for up to 120s along matched road/corridor
+        // Lazy snap to loaded road corridor if initial fix wasn't pre-snapped
+        if (!track.isSnapped && corridor && corridor.points?.length >= 2 && corridor.cumDist) {
+          let bestIdx = 0;
+          let bestD2 = Infinity;
+          const pts = corridor.points;
+          for (let k = 0; k < pts.length; k++) {
+            const dLat = pts[k][0] - track.rawLat;
+            const dLng = pts[k][1] - track.rawLng;
+            const d2 = dLat * dLat + dLng * dLng;
+            if (d2 < bestD2) { bestD2 = d2; bestIdx = k; }
+          }
+          if (bestD2 < 0.00001) { // within ~300m
+            track.rawS = corridor.cumDist[bestIdx] || 0;
+            track.s = track.rawS;
+            track.segIdx = bestIdx;
+            track.isSnapped = true;
+          }
+        }
+
+        // F4: Bounded road-snapped dead reckoning (<= 120s, decaying smoothly to a stop over 90-120s)
         const elapsedSec = track.fixTs ? Math.max(0, (srvNow - track.fixTs) / 1000) : (track.ageSec || 0);
-        const activeElapsed = Math.min(120, elapsedSec);
-        const drSpd = (track.drSpeedMs && track.drSpeedMs > 0.2)
+        const clampedElapsed = Math.min(120, elapsedSec);
+        const effectiveElapsed = clampedElapsed <= 90
+          ? clampedElapsed
+          : 90 + (clampedElapsed - 90) * (1 - (clampedElapsed - 90) / 60);
+        const decay = clampedElapsed <= 90 ? 1 : Math.max(0, 1 - (clampedElapsed - 90) / 30);
+        const baseDrSpd = (track.drSpeedMs && track.drSpeedMs > 0.2)
           ? track.drSpeedMs
-          : (!track.isStopped && corridor && track.isSnapped ? 4.2 : 0);
-        if (!track.isParkedAge && !track.isStopped && drSpd > 0.2 && elapsedSec <= 120) {
+          : (track.lastMovingSpeedMs && track.lastMovingSpeedMs > 0.2)
+            ? track.lastMovingSpeedMs
+            : (!track.isStopped ? ((corridor && track.isSnapped) ? 5.0 : 3.5) : 0);
+        const drSpd = baseDrSpd * decay;
+        if (!track.isParkedAge && !track.isStopped && baseDrSpd > 0.2 && elapsedSec <= 120) {
           const origDr = track.drSpeedMs;
-          track.drSpeedMs = drSpd;
-          const drPos = this.computeDeadReckonPos(track, corridor, activeElapsed, track.isSnapped ? track.s : null);
+          track.drSpeedMs = baseDrSpd;
+          const drPos = this.computeDeadReckonPos(track, corridor, effectiveElapsed, track.isSnapped ? track.s : null);
           track.drSpeedMs = origDr;
           track.s = drPos.s;
           track.segIdx = drPos.segIdx;
@@ -832,6 +858,7 @@ export class BusInterpolator {
           targetV = 0;
           track.isWaitingUpdate = elapsedSec > 120;
         }
+        const activeElapsed = effectiveElapsed;
 
         // Critically-damped <=1.5s correction offset when a new fix arrives
         if (track.corrOffsetLat || track.corrOffsetLng) {

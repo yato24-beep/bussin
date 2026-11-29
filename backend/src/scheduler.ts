@@ -169,19 +169,25 @@ export class MinHeapScheduler {
     const key = `${minLng.toFixed(2)},${minLat.toFixed(2)},${maxLng.toFixed(2)},${maxLat.toFixed(2)}`;
     this.viewerBboxes.set(key, { minLng, minLat, maxLng, maxLat, expiresAt: now + 45000 });
     this.viewerRoutes.clear();
+    const pad = 0.025; // ~2.7km margin so approaching buses are boosted before entering view
     for (const [k, b] of this.viewerBboxes.entries()) {
       if (b.expiresAt < now) { this.viewerBboxes.delete(k); continue; }
-      const slots = busState.queryBboxSlots(b.minLng, b.minLat, b.maxLng, b.maxLat);
+      const slots = busState.queryBboxSlots(b.minLng - pad, b.minLat - pad, b.maxLng + pad, b.maxLat + pad);
       for (const s of slots) {
         const rid = busState.routeParentId[s];
         if (rid) this.viewerRoutes.add(rid);
+      }
+      const corridorRoutes = geometryStore.findRoutesInBbox(b.minLng - pad, b.minLat - pad, b.maxLng + pad, b.maxLat + pad, 100);
+      for (const rid of corridorRoutes) {
+        this.viewerRoutes.add(rid);
       }
     }
     if (!this.shedViewerTier) {
       for (const rid of this.viewerRoutes) {
         const idx = this.indexByRoute.get(rid);
-        if (idx !== undefined && this.heap[idx].dueAt > now + 20000) {
-          this.upsert(rid, now + 1000, 'viewer');
+        if (idx === undefined || this.heap[idx].tier !== 'viewer' || this.heap[idx].dueAt > now + 2000) {
+          // Priority-boost viewer routes ahead of overdue background routes so they poll within 1-3s
+          this.upsert(rid, now - 600000, 'viewer');
         }
       }
     }
@@ -193,24 +199,25 @@ export class MinHeapScheduler {
     const rNo = (this.routeMeta.get(routeId)?.routeNo || '').toUpperCase();
     const isPriorityOutskirts = /\b(EXP|VV-EXP|NICE|KIA|TMK|CPT|KNP|DBP|HSK|ANK|DLP)\b|^O\s|^500|^G-/i.test(rNo);
 
-    if (!this.shedViewerTier && this.viewerRoutes.has(routeId) && hadBuses) {
-      return { ms: 20000, tier: 'viewer' };
+    if (!this.shedViewerTier && this.viewerRoutes.has(routeId)) {
+      const viewerMs = this.viewerRoutes.size > 60 ? 15000 : 10000;
+      return { ms: viewerMs, tier: 'viewer' };
     }
     if (hadBuses) {
-      const obsIv = this.routeFixIntervalSec.get(routeId) || 40;
-      const maxIv = isPriorityOutskirts ? 50 : 55;
-      const clamped = Math.max(25, Math.min(maxIv, Math.round(obsIv * 0.9)));
+      const obsIv = this.routeFixIntervalSec.get(routeId) || 35;
+      const maxIv = isPriorityOutskirts ? 40 : 45;
+      const clamped = Math.max(20, Math.min(maxIv, Math.round(obsIv * 0.85)));
       return { ms: clamped * 1000, tier: 'live' };
     }
-    // Never drop to 5-20 min tier while any bus on this route has a fix < 30 min old
-    if (busState.hasFreshBusForRoute(routeId, 1800)) {
-      return { ms: isPriorityOutskirts ? 50000 : 60000, tier: 'live' };
+    // Keep polling brisk while any bus on this route has a fix < 15 min old
+    if (busState.hasFreshBusForRoute(routeId, 900)) {
+      return { ms: isPriorityOutskirts ? 45000 : 60000, tier: 'live' };
     }
-    // Any route that returned a bus in the last 24h stays in live tier during service hours (05:00-23:30 IST)
+    // Routes that had a bus in the last 24h but currently have 0 buses poll at 2-3 min so live routes stay fast
     const hitLast24h = (this.routeLastHit.get(routeId) || 0) >= now - 86400000;
     const inServiceHours = hour >= 5 && hour <= 23;
     if (hitLast24h && inServiceHours) {
-      return { ms: isPriorityOutskirts ? 55000 : 90000, tier: 'live' };
+      return { ms: isPriorityOutskirts ? 120000 : 180000, tier: 'scheduled' };
     }
     const hs = this.routeHourlyStats.get(routeId)?.[hour];
     const deps = rNo ? (this.gtfsDepartures[rNo] || this.gtfsDepartures[rNo.split(' ')[0]] || []) : [];

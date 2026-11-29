@@ -312,6 +312,19 @@ async function ensureRouteGeometry(id: number) {
   return geometryStore.getClientGeom(id);
 }
 
+app.post('/api/viewport', (req) => {
+  const q = (req.query as any)?.bbox;
+  const b = (req.body as any)?.bbox;
+  const parsed = parseBbox(String(q || b || ''));
+  return { ok: Boolean(parsed) };
+});
+
+app.get('/api/viewport', (req) => {
+  const q = (req.query as any)?.bbox;
+  const parsed = parseBbox(String(q || ''));
+  return { ok: Boolean(parsed) };
+});
+
 app.get('/api/route-geoms', async (req) => {
   const rawIds = String((req.query as any).ids || '');
   const ids = rawIds.split(',').map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n > 0).slice(0, 40);
