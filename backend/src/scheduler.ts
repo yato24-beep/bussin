@@ -150,6 +150,20 @@ export class MinHeapScheduler {
 
   private popReady(now: number): HeapItem | null {
     if (this.heap.length === 0) return null;
+    // Always prioritize ready viewer-tier routes ahead of background overdue routes
+    if (!this.shedViewerTier && this.viewerRoutes.size > 0) {
+      let bestViewer: HeapItem | null = null;
+      for (const rid of this.viewerRoutes) {
+        if (this.inFlight.has(rid)) continue;
+        const idx = this.indexByRoute.get(rid);
+        if (idx === undefined) continue;
+        const it = this.heap[idx];
+        if (it.dueAt <= now && (!bestViewer || it.dueAt < bestViewer.dueAt)) {
+          bestViewer = it;
+        }
+      }
+      if (bestViewer) return bestViewer;
+    }
     // Skip in-flight top items by peeking up to 16
     for (let k = 0; k < Math.min(16, this.heap.length); k++) {
       const item = this.heap[k];

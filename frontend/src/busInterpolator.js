@@ -434,22 +434,15 @@ export class BusInterpolator {
         continue;
       }
 
-      // Identity stability: require 3 consecutive packets before switching route
+      // Update route identity immediately when a newer fix reports a route change
       let justSwitchedRoute = false;
-      if (track.routeParentId !== routeParentId) {
-        const nextCount = track.pendingRouteId === routeParentId ? track.pendingRouteCount + 1 : 1;
-        track.pendingRouteId = routeParentId;
-        track.pendingRouteCount = nextCount;
-        if (nextCount >= 3) {
-          track.routeParentId = routeParentId;
-          track.route = route;
-          track.pendingRouteId = null;
-          track.pendingRouteCount = 0;
-          justSwitchedRoute = true;
-        }
-      } else {
+      if (track.routeParentId !== routeParentId && packetFixTs >= track.fixTs) {
+        track.routeParentId = routeParentId;
+        track.route = route;
         track.pendingRouteId = null;
         track.pendingRouteCount = 0;
+        justSwitchedRoute = true;
+      } else if (packetFixTs >= track.fixTs) {
         track.route = route;
       }
 
