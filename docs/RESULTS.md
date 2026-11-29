@@ -48,3 +48,16 @@
 | Live Count (`<= 5 min`) & `/debug/coverage` | **`2,241` live (`<= 5 min`)** vs `~2,800` reference (`2,474` drawn `<= 30 min`: `standard=1664, ac=241, express=480, feeder=89`; `parkedGt30m=24`; `dropReasons: { notNewer: 0, invalidCoords: 0, noiseJump: 64, dedupedByPlate: 0, staleOver30m: 24 }`; `rssMB=308.6`, `eventLoopDelayMs.p99=24.67`, `liveRoutePollIntervalSec: p50=76s / p95=172s`) | — |
 | Dense-Area Declutter (`test_bus_icons_pixels.mjs`) | **PASS** (`z10`: `2386` badges / `35` pills; `z12`: `2145` badges / `129` pills; `z15`: `167` badges / `167` pills) | `docs/screens/item5_z10.png`, `docs/screens/item5_z12.png`, `docs/screens/item5_z15.png` |
 | Theme Toggle (`test_theme_toggle.mjs`) | **PASS** (`dark lum=77, drawn=445` -> `light lum=199, drawn=461` -> `dark lum=87, drawn=465`) | `docs/screens/theme_dark.png`, `docs/screens/theme_light.png`, `docs/screens/theme_dark2.png` |
+
+
+## Final Coverage, Saturated Icons, Pill Decluttering, Dark Reload & Card Details (2026-11-29)
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Region Coverage (`/debug/region?bbox=77.20,12.55,77.95,13.00&class=express`) | `totalInBbox: 276` (`le60=54, le300=201, le1800=21, gt1800=3`), `65` routes; `perClassStaleOver5m`: `standard shareGt5m=0.069 (avgReceiptAgeSec=403s vs avgPollAgeSec=146s)`, `ac 0.107 (263s vs 153s)`, `express 0.118 (464s vs 191s)`, `feeder 0.054 (466s vs 127s)` | BMTC's own `lastrefreshon` is already `4.4–7.8 min` old at receipt for stale fixes; `CHALO_*` missing limits polling to BMTC `<= 8 req/s` (`liveRoutePollIntervalSec: p50=41s / p95=93s`) |
+| Global Coverage (`/debug/coverage`) | `seenLast5m: 2250`, `seenLast30m: 2449`, `parkedGt30m: 28`, `standard=1705, ac=272, express=416, feeder=56`, `dropReasons: { notNewer: 0, invalidCoords: 0, noiseJump: 0, dedupedByPlate: 0, staleOver30m: 28 }` | `rssMB: 441.3`, `eventLoopDelayMs.p99: 24.77` |
+| Basemap Fallback & Badge (`test_maps_fallback.mjs`) | **PASS** (`Google` `tracks=2582, drawn=1693`; blocked fallback `1256 ms` -> `CARTO` `distinctBuckets=389, nonBaseRatio=0.885`; `"Try Google again"` -> `Google`) | `docs/screens/basemap_google.png`, `docs/screens/basemap_fallback.png` |
+| Bus & Stop Card Details (`test_click_cards.mjs`) | **PASS** (Google desktop: `401-K`, `Mahalakshmi Layout Entrance`, `<1–2 min`, `15 km/h`, `42` stops, route line; Google mobile: `KBS-3A`, `33` stops; MapLibre desktop: `250-A`, `30` stops; MapLibre mobile: `155`, `12` stops; Stop Card `/api/stop/:id/arrivals`) | `docs/screens/card_google_desktop.png`, `docs/screens/card_google_mobile.png`, `docs/screens/card_maplibre_desktop.png`, `docs/screens/card_maplibre_mobile.png` |
+| Saturated Icons & Exact Pill Collision (`test_bus_icons_pixels.mjs`) | **PASS** (`z10`: `2260` badges / `57` pills; `z12`: `2090` badges / `185` pills, `stdBlue=485005, acGreen=97037, expOrange=110679, fdrPurple=3634`; `z15`: `255` badges / `88` pills) | `docs/screens/item5_z10.png`, `docs/screens/item5_z12.png`, `docs/screens/item5_z15.png` |
+| Theme Toggle & Dark Reload (`test_theme_toggle.mjs`) | **PASS** (`dark lum=78, drawn=632` -> `light lum=207, drawn=632` -> `dark lum=79, drawn=569` -> dark reload `drawn=572`) | `docs/screens/theme_dark.png`, `docs/screens/theme_light.png`, `docs/screens/theme_dark2.png` |
+| Classifier Unit Tests (`test_classifier.mjs`) | **PASS** (`13/13` cases) | — |
