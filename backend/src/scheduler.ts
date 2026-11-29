@@ -204,14 +204,14 @@ export class MinHeapScheduler {
       return { ms: viewerMs, tier: 'viewer' };
     }
     if (hadBuses) {
-      const obsIv = this.routeFixIntervalSec.get(routeId) || 30;
-      const maxIv = isPriorityOutskirts ? 32 : 38;
-      const clamped = Math.max(18, Math.min(maxIv, Math.round(obsIv * 0.85)));
+      const obsIv = this.routeFixIntervalSec.get(routeId) || 32;
+      const maxIv = isPriorityOutskirts ? 36 : 42;
+      const clamped = Math.max(20, Math.min(maxIv, Math.round(obsIv * 0.85)));
       return { ms: clamped * 1000, tier: 'live' };
     }
-    // Keep polling brisk while any bus on this route has a fix < 5 min old
-    if (busState.hasFreshBusForRoute(routeId, 300)) {
-      return { ms: isPriorityOutskirts ? 35000 : 45000, tier: 'live' };
+    // Keep polling brisk while any bus on this route has a fix < 15 min old
+    if (busState.hasFreshBusForRoute(routeId, 900)) {
+      return { ms: isPriorityOutskirts ? 42000 : 50000, tier: 'live' };
     }
     // Routes that had a bus in the last 24h but currently have 0 buses poll at 2-3 min so live routes stay fast
     const hitLast24h = (this.routeLastHit.get(routeId) || 0) >= now - 86400000;
@@ -415,8 +415,8 @@ export class MinHeapScheduler {
         await new Promise(r => setTimeout(r, 200));
         continue;
       }
-      // Discovery <= ~12.5%: keep ~87.5% of 8 req/s budget for active viewer & live routes
-      if ((item.tier === 'scheduled' || item.tier === 'dead') && (this.totalPolls % 8 !== 0) && (now - item.dueAt < 600000)) {
+      // Discovery <= 10%: keep 90% of 8 req/s budget for active viewer & live routes
+      if ((item.tier === 'scheduled' || item.tier === 'dead') && (this.totalPolls % 10 !== 0) && (now - item.dueAt < 600000)) {
         this.upsert(item.routeId, now + (item.tier === 'dead' ? 900000 : 120000), item.tier);
         continue;
       }

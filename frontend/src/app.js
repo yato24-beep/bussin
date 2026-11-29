@@ -739,7 +739,7 @@ class BussinApp {
         const activeV = track.v > 0.3 ? track.v : (track.drSpeedMs > 0.3 ? track.drSpeedMs : (track.lastMovingSpeedMs > 0.3 ? track.lastMovingSpeedMs : 0));
         if (activeV > 0.3) realSpeedKmH = Math.round(activeV * 3.6);
       }
-      const speedUnavailable = fixAgeSec > (this.lastBackendCounts?.liveMaxAgeSec || 300) || realSpeedKmH === null;
+      const speedUnavailable = fixAgeSec > (this.lastBackendCounts?.delayedMaxAgeSec || 900) || realSpeedKmH === null;
       const speedKmh = speedUnavailable ? 0 : realSpeedKmH;
       const vMs = speedUnavailable ? 0 : (speedKmh / 3.6);
       const speedState = speedKmh >= 15 ? 'in transit' : (speedKmh >= 3 ? 'slow' : 'stopped');
