@@ -719,7 +719,7 @@ export class RadarMap {
   renderLastOverlay(trailGeoJson = null, now = performance.now()) {
     if (!this.isStyleReady || !this.map || !this.lastRawGeoJson) return;
     const zoom = this.map.getZoom();
-    if (zoom < 9.5) {
+    if (zoom < 8.5) {
       if (now - this.lastDeclutterTime >= 250 || !this.cachedDeclutteredGeoJson) {
         this.lastDeclutterTime = now;
         this.cachedDeclutteredGeoJson = this.declutterGeoJson(this.lastRawGeoJson);
@@ -763,7 +763,7 @@ export class RadarMap {
     const zoom = this.map.getZoom();
     const hitBoxes = [];
 
-    if (zoom < 9.5) {
+    if (zoom < 8.5) {
       for (const f of features) {
         const live = this.liveFeatureById.get(f.properties.id) || f;
         const [lng, lat] = live.geometry.coordinates;
@@ -845,9 +845,9 @@ export class RadarMap {
           }
         }
       }
+      const box = [x1 + 2, y1 + 1, x2 - 2, y2 - 1];
       if (!collides) {
         pillPlacedIds.add(p.id);
-        const box = [x1, y1, x2, y2];
         for (let gx = gx1; gx <= gx2; gx++) {
           for (let gy = gy1; gy <= gy2; gy++) {
             const key = (gx << 16) ^ gy;
@@ -928,7 +928,7 @@ export class RadarMap {
     inViewFeatures.sort((a, b) => (b.properties.sortKey || 0) - (a.properties.sortKey || 0));
 
     // Below z10.5, dots layer is active instead of pills
-    if (zoom < 9.5) {
+    if (zoom < 8.5) {
       this.declutterStats = {
         inView: inViewCount,
         drawn: inViewCount,
