@@ -23,3 +23,16 @@
 | MapLibre Fallback (`test_maps_fallback.mjs`) | **PASS** (`fallbackMs: 292`, `"using backup map"`) | — |
 | Hidden Tab (`test_hidden_tab.mjs`, 60 s) | **PASS** (`tracksChecked: 836`, `nonFadeJumpsGt15m: 0`, `maxNonFadeJumpM: 0`) | — |
 | `/debug` Freshness & Memory (`uptimeSec: 135`, `pollCount: 1091`, `errorCount: 0`) | **PASS** (`rssMB: 136.7`, `eventLoopDelayMs.p99: 23.94`, `liveRoutePollIntervalSec: p50=85s / p95=125s`, `fixAgeHistogram: le60=355, le120=544, le300=566, le1800=138, gt1800=19`, `staleOver5mBreakdown: total=138 (cached=58, liveBmtc=80)`) | — |
+
+
+## Basemap Fallback, Click/Cards, Instant Load, Coverage & Zoom 9.5 Pills (2026-11-29)
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Basemap Fallback (`test_maps_fallback.mjs`) | **PASS** (`Google` primary: `tracks=2792, drawn=1804`; `gm_authFailure` runtime fallback -> `OpenFreeMap`; blocked-Google fallback `906 ms` -> `OpenFreeMap`, `drawn=658`, `distinctBuckets=624`, `nonBaseRatio=0.987`) | `docs/screens/basemap_google.png`, `docs/screens/basemap_fallback.png` |
+| Bus/Pill/Stop Clicks & Cards (`test_click_cards.mjs`) | **PASS** (Google desktop & mobile tap, MapLibre desktop & mobile tap, theme toggle persistence, Stop Card `/api/stop/:id/arrivals`) | `docs/screens/card_google_desktop.png`, `docs/screens/card_google_mobile.png`, `docs/screens/card_maplibre_desktop.png`, `docs/screens/card_maplibre_mobile.png` |
+| Instant Load (`test_load_time.mjs` on `:4173`) | **PASS** (Cold: `1532 ms` wall / `294 ms` perfLoadMs, `drawn=1025, tracks=2857`; Repeat: `979 ms` wall / `107 ms` perfLoadMs, `drawn=1027, tracks=2862`) | — |
+| Pills at Zooms 10, 12, 15 (`test_bus_icons_pixels.mjs`) | **PASS** (`z10`: `2869` badges / `53` pills; `z12`: `2636` badges / `189` pills; `z15`: `309` badges / `99` pills; all 4 category pill colours verified) | `docs/screens/item5_z10.png`, `docs/screens/item5_z12.png`, `docs/screens/item5_z15.png` |
+| Theme Toggle (`test_theme_toggle.mjs`) | **PASS** (`dark lum=69, drawn=693` -> `light lum=213, drawn=695` -> `dark lum=83, drawn=696`) | `docs/screens/theme_dark.png`, `docs/screens/theme_light.png`, `docs/screens/theme_dark2.png` |
+| Classifier Unit Tests (`test_classifier.mjs`) | **PASS** (`13/13` cases) | — |
+| Coverage & Diagnostics (`/debug/coverage` & `/debug`) | `seenLast5m: 2633`, `seenLast30m: 2897`, `parkedGt30m: 21`, `cachedSnapshotOnly: 1293`, `bmtcOnly: 2897`, `chaloOnly: 0`, `dropReasons: { notNewer: 0, invalidCoords: 0, noiseJump: 15, dedupedByPlate: 0, staleOver30m: 21 }`, `classificationCounts: { standard: 2036, ac: 258, express: 507, feeder: 96, all: 2897 }`, `rssMB: 185.0`, `eventLoopDelayMs.p99: 24.56`, `liveRoutePollIntervalSec: p50=158s / p95=199s` | — |
