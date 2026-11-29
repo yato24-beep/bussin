@@ -16,12 +16,35 @@ export default defineConfig({
       }
     }
   },
+  preview: {
+    host: '0.0.0.0',
+    port: 4173,
+    proxy: {
+      '/api': {
+        target: 'http://localhost:3001',
+        changeOrigin: true
+      },
+      '/health': {
+        target: 'http://localhost:3001',
+        changeOrigin: true
+      }
+    }
+  },
   optimizeDeps: {
     exclude: ['maplibre-gl']
   },
   build: {
     outDir: 'dist',
     assetsDir: 'assets',
-    sourcemap: false
+    sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          deckgl: ['@deck.gl/core', '@deck.gl/layers', '@deck.gl/google-maps', '@deck.gl/extensions'],
+          googlemaps: ['@googlemaps/js-api-loader'],
+          maplibre: ['maplibre-gl']
+        }
+      }
+    }
   }
 });

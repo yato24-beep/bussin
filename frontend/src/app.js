@@ -74,6 +74,28 @@ class BussinApp {
     await this.initMap();
     this.bindEvents();
     this.renderDrawerContent();
+
+    // Consume early snapshot pre-fetch started in index.html for instant frame-1 rendering
+    if (typeof window !== 'undefined' && window.__PREFETCH_BUSES__) {
+      try {
+        const prefetched = await window.__PREFETCH_BUSES__;
+        window.__PREFETCH_BUSES__ = null;
+        if (prefetched && Array.isArray(prefetched.buses)) {
+          this.currentBuses = prefetched.buses;
+          this.lastBackendCounts = prefetched.counts || null;
+          this.lastUpdateTime = Date.now();
+          this.radarStatus = prefetched.status || (prefetched.isCached ? 'cached' : 'live');
+          this.cachedAgeSec = prefetched.cachedAgeSec || 0;
+          this.map.updateBuses(prefetched.buses, this.activeFilter, prefetched.dropped || [], prefetched.serverTs || Date.now(), this.radarStatus === 'cached', false);
+          this.syncUnifiedCounts(true);
+          try {
+            performance.mark('bussin_first_buses_drawn');
+            window.__perfLoadMs = Math.round(performance.now());
+          } catch {}
+        }
+      } catch {}
+    }
+
     this.startPolling();
     this.startStatusClock();
   }

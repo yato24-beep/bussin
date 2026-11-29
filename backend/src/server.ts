@@ -1,6 +1,7 @@
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import compress from '@fastify/compress';
+import zlib from 'zlib';
 import { monitorEventLoopDelay } from 'perf_hooks';
 import { CONFIG } from './config.js';
 import { geometryStore } from './geometryStore.js';
@@ -74,8 +75,25 @@ function flushSseClient(client: SseClient): void {
   client.writing = false;
 }
 
-// 1-second SSE delta broadcast
+// Pre-serialized full snapshot cache refreshed every 1s for instant cold-load delivery
+let preSerializedFullJson = '';
+let preSerializedFullGzip: Buffer | null = null;
+let preSerializedFullBr: Buffer | null = null;
+
+function refreshPreSerializedSnapshot() {
+  const full = busState.getCompactPayload(null, 0, '', false);
+  const json = JSON.stringify(full);
+  preSerializedFullJson = json;
+  const buf = Buffer.from(json);
+  preSerializedFullGzip = zlib.gzipSync(buf, { level: 1 });
+  preSerializedFullBr = zlib.brotliCompressSync(buf, {
+    params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 }
+  });
+}
+
+// 1-second SSE delta broadcast + pre-serialized full snapshot refresh
 setInterval(() => {
+  refreshPreSerializedSnapshot();
   if (sseClients.size === 0) {
     busState.clearDirtyFlags();
     return;
@@ -110,7 +128,8 @@ app.get('/api/stream', (req, reply) => {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
     'Connection': 'keep-alive',
-    'X-Accel-Buffering': 'no'
+    'X-Accel-Buffering': 'no',
+    'Access-Control-Allow-Origin': '*'
   });
 
   const client: SseClient = {
@@ -124,8 +143,10 @@ app.get('/api/stream', (req, reply) => {
   };
   sseClients.set(client.id, client);
 
-  const snap = busState.getCompactPayload(bbox, 0, selectedRoute, false);
-  client.queue.push(`event: snapshot\ndata: ${JSON.stringify(snap)}\n\n`);
+  const snapData = (!bbox && !selectedRoute && preSerializedFullJson)
+    ? preSerializedFullJson
+    : JSON.stringify(busState.getCompactPayload(bbox, 0, selectedRoute, false));
+  client.queue.push(`event: snapshot\ndata: ${snapData}\n\n`);
   flushSseClient(client);
 
   req.raw.on('close', () => {
@@ -140,6 +161,21 @@ app.get('/api/buses', (req, reply) => {
   const sinceTs = q.since ? parseInt(String(q.since), 10) : 0;
   const selectedRoute = q.selectedRoute ? String(q.selectedRoute) : '';
   reply.header('Cache-Control', 'no-store');
+
+  if (!bbox && !sinceTs && !selectedRoute && preSerializedFullJson) {
+    const ae = String(req.headers['accept-encoding'] || '');
+    reply.header('Content-Type', 'application/json; charset=utf-8');
+    if (ae.includes('br') && preSerializedFullBr) {
+      reply.header('Content-Encoding', 'br');
+      return reply.send(preSerializedFullBr);
+    }
+    if (ae.includes('gzip') && preSerializedFullGzip) {
+      reply.header('Content-Encoding', 'gzip');
+      return reply.send(preSerializedFullGzip);
+    }
+    return reply.send(preSerializedFullJson);
+  }
+
   return busState.getCompactPayload(bbox, sinceTs, selectedRoute, false);
 });
 
@@ -461,6 +497,7 @@ async function boot() {
   geometryStore.load();
   await routeStore.init();
   busState.loadSnapshot();
+  refreshPreSerializedSnapshot();
   if (!chaloAdapter.isConfigured()) {
     console.warn('[Feed] CHALO_ACCESS_TOKEN or CHALO_USER_ID missing — running on BMTC-only polling (<=8 req/s cap).');
   } else {

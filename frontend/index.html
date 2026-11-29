@@ -25,8 +25,23 @@
     <!-- MapLibre GL CSS (bundled via Vite/local or fallback) -->
     <link rel="stylesheet" href="/src/styles/main.css" />
 
+    <!-- Preconnect hints for Google Maps & API -->
+    <link rel="preconnect" href="https://maps.googleapis.com" crossorigin />
+    <link rel="preconnect" href="https://maps.gstatic.com" crossorigin />
+    <link rel="dns-prefetch" href="https://maps.googleapis.com" />
+
     <!-- Optional Runtime Config Override -->
     <script src="/runtime-config.js"></script>
+    <!-- Early Snapshot Pre-fetch (runs in parallel with app bundle & Google Maps script) -->
+    <script>
+      (function() {
+        try {
+          performance.mark('bussin_prefetch_start');
+          var base = (window.BMTC_API_URL || (location.port === '5173' ? '' : 'http://' + location.hostname + ':3001')).replace(/\/$/, '');
+          window.__PREFETCH_BUSES__ = fetch(base + '/api/buses').then(function(r) { return r.ok ? r.json() : null; }).catch(function() { return null; });
+        } catch (e) { window.__PREFETCH_BUSES__ = Promise.resolve(null); }
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

@@ -769,12 +769,8 @@ export class BusInterpolator {
         continue;
       }
 
-      // Dimmed (~0.45 opacity) for 5-30 min fixes, full opacity for live <= 5 min
-      if (track.respawnFadeAt && (now - track.respawnFadeAt) >= 200) {
-        track.respawnFadeAt = null;
-      }
-      const respawnFade = track.respawnFadeAt ? Math.min(1.0, (now - track.respawnFadeAt) / 200) : 1.0;
-      track.opacity = this.isServerUnreachable ? 0.25 : ((totalAge > liveMax ? 0.45 : 1.0) * respawnFade);
+      // Dimmed (~0.45 opacity) for 5-30 min fixes, full opacity for live <= 5 min (no entrance fade)
+      track.opacity = this.isServerUnreachable ? 0.25 : (totalAge > liveMax ? 0.45 : 1.0);
 
       if (now < this._tabResumeFadeUntil) {
         track.isRespawnFrame = true;
@@ -878,7 +874,7 @@ export class BusInterpolator {
 
         // Recompute opacity so waiting buses look dimmed/distinct from live moving buses
         if (track.isWaitingUpdate) {
-          track.opacity = (totalAge > 150 ? 0.42 : 0.55) * respawnFade;
+          track.opacity = totalAge > 150 ? 0.45 : 0.6;
         }
 
         // Heading from smoothed >=3s displayed movement; stopped buses keep last moving heading

@@ -162,3 +162,7 @@ In any deployment, you can simply edit `public/config.js` (or `dist/config.js`):
 window.BMTC_API_URL = "https://your-backend-url.onrender.com";
 ```
 The client immediately uses this URL without needing to rebuild Vite!
+
+## Deployment Notes (Instant Load)
+- A free Render instance spins down after inactivity and cold-starts slowly; a paid always-on instance is required for instant cold-start loads (`< 1 s`).
+- On server restart, `fleet_snapshot.json` is restored into `BusStateStore` with `isCached = 1` until fresh fixes arrive.
