@@ -646,8 +646,6 @@ export class BusInterpolator {
         track.isWaitingUpdate = false;
 
         const expectedInterval = Math.max(4, Math.min(45, dtFixSec));
-        const geom = this.routeGeoms.get(track.routeParentId);
-        const corridor = geom ? (direction === 'DOWN' ? geom.down : geom.up) : null;
 
         // Path rule per segment: polyline iff both fixes snap to same corridor and segment has no gap > 150m
         const canUsePolyline = !justSwitchedRoute && isSnapped && prevSnapped && prevDirection === direction &&
