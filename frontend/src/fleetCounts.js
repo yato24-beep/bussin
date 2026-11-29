@@ -1,8 +1,7 @@
 /**
  * Single shared counting function over the live bus tracks list.
- * - Live = valid Karnataka coords, deduplicated by plate/id, fix age <= 120s.
- * - Muted = 120s < fix age <= 300s (drawn muted, NOT counted in total or chips).
- * - Hidden = fix age > 300s or invalid coords.
+ * Age thresholds (liveMaxAgeSec, delayedMaxAgeSec, parkedAfterSec) are provided
+ * by the backend /api/buses `counts` payload as the single source of truth.
  */
 export function computeFleetCounts(tracksIterable, activeFilter = 'all', bounds = null, now = performance.now(), activeSubFilter = 'all') {
   const counts = { all: 0, standard: 0, ac: 0, express: 0, feeder: 0 };

@@ -418,20 +418,24 @@ class BussinApp {
 
     const showDelayedBtn = document.getElementById('btn-show-delayed');
     if (showDelayedBtn) {
+      showDelayedBtn.classList.toggle('active', Boolean(this.map?.interpolator?.showDelayed ?? true));
       showDelayedBtn.addEventListener('click', () => {
         if (this.map?.interpolator) {
           this.map.interpolator.showDelayed = !this.map.interpolator.showDelayed;
           showDelayedBtn.classList.toggle('active', this.map.interpolator.showDelayed);
+          this.syncUnifiedCounts(false);
         }
       });
     }
 
     const showParkedBtn = document.getElementById('btn-show-parked');
     if (showParkedBtn) {
+      showParkedBtn.classList.toggle('active', Boolean(this.map?.interpolator?.showParked ?? false));
       showParkedBtn.addEventListener('click', () => {
         if (this.map?.interpolator) {
           this.map.interpolator.showParked = !this.map.interpolator.showParked;
           showParkedBtn.classList.toggle('active', this.map.interpolator.showParked);
+          this.syncUnifiedCounts(false);
         }
       });
     }
@@ -553,9 +557,10 @@ class BussinApp {
       const counts = new Map();
       const seenLivePlates = new Set();
       let liveTotalInRoutes = 0;
+      const liveMaxAge = this.lastBackendCounts?.liveMaxAgeSec || this.lastBackendCounts?.liveThresholdSec || 300;
       for (const b of this.currentBuses) {
         const ageSec = b[10] || 0;
-        if (ageSec > 150) continue; // Same backend live definition (<=150s)
+        if (ageSec > liveMaxAge) continue;
         const pk = String(b[1] || b[0]).toUpperCase().trim();
         if (seenLivePlates.has(pk)) continue;
         seenLivePlates.add(pk);
@@ -683,7 +688,8 @@ class BussinApp {
       const vMs = speedUnavailable ? 0 : (speedKmh / 3.6);
       const speedState = speedKmh >= 15 ? 'in transit' : (speedKmh >= 3 ? 'slow' : 'stopped');
       const compass = headingToCompass(track?.heading ?? b.heading ?? 0);
-      const isDelayed = fixAgeSec > (this.lastBackendCounts?.liveThresholdSec || 150);
+      const liveMaxAge = this.lastBackendCounts?.liveMaxAgeSec || this.lastBackendCounts?.liveThresholdSec || 300;
+      const isDelayed = fixAgeSec > liveMaxAge;
       const isStaleGps = fixAgeSec > 90;
       const isStopped = !isStaleGps && (track?.isStopped || false);
       const isWaiting = !isStaleGps && !isStopped && Boolean(track?.isWaitingUpdate);
@@ -758,7 +764,10 @@ class BussinApp {
       setText('bus-card-next-eta', st.etaDisplay);
       setText('bus-card-heading', `${Math.round(this.map?.interpolator?.busTracks?.get(st.b.id)?.heading ?? st.b.heading ?? 0)}° ${st.compass}`);
       setText('btn-bus-follow', this.isFollowingBus ? 'Stop following' : 'Follow bus');
-      setText('bus-card-updated-age', `position as of ${st.renderLagSec}s ago`);
+      const updatedAgeText = st.isDelayed
+        ? `updated ${Math.max(1, Math.round(st.fixAgeSec / 60))} min ago`
+        : `position as of ${st.renderLagSec}s ago`;
+      setText('bus-card-updated-age', updatedAgeText);
 
       const speedEl = document.getElementById('bus-card-live-speed');
       if (speedEl) {
@@ -1499,8 +1508,17 @@ class BussinApp {
 
     const liveN = counts.live ?? counts.live5m ?? counts.all;
     const delayedN = counts.delayed ?? 0;
-    this.totalBusCount = liveN;
-    document.getElementById('count-all').innerText = String(liveN);
+    const parkedN = counts.parked ?? 0;
+    const showDelayed = this.map?.interpolator?.showDelayed ?? true;
+    const showParked = this.map?.interpolator?.showParked ?? false;
+    const headlineCount = liveN + (showDelayed ? delayedN : 0) + (showParked ? parkedN : 0);
+    if (this.map?.interpolator && counts.liveMaxAgeSec) {
+      this.map.interpolator.liveMaxAgeSec = counts.liveMaxAgeSec;
+      this.map.interpolator.delayedMaxAgeSec = counts.delayedMaxAgeSec || 1800;
+      this.map.interpolator.parkedAfterSec = counts.parkedAfterSec || 1800;
+    }
+    this.totalBusCount = headlineCount;
+    document.getElementById('count-all').innerText = String(headlineCount);
     document.getElementById('count-standard').innerText = String(counts.standard);
     document.getElementById('count-ac').innerText = String(counts.ac);
     document.getElementById('count-express').innerText = String(counts.express);
