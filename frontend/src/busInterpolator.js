@@ -105,6 +105,7 @@ export class BusInterpolator {
     this.subFilter = 'all';
     this.showDelayed = true;
     this.showParked = false;
+    this.serverTimeOffsetMs = 0;
     this.liveMaxAgeSec = 300;
     this.delayedMaxAgeSec = 1800;
     this.parkedAfterSec = 1800;
@@ -266,9 +267,16 @@ export class BusInterpolator {
     return null;
   }
 
+  getServerNowMs() {
+    return Date.now() + (this.serverTimeOffsetMs || 0);
+  }
+
   updateTelemetry(busesArray, droppedIds = [], serverTs = null, isCached = false, isPartial = false) {
     const now = performance.now();
-    const srvNow = serverTs || Date.now();
+    if (serverTs && Number.isFinite(serverTs)) {
+      this.serverTimeOffsetMs = serverTs - Date.now();
+    }
+    const srvNow = serverTs || this.getServerNowMs();
     this.isCachedMode = !!isCached;
 
     if (Array.isArray(droppedIds)) {
@@ -293,7 +301,6 @@ export class BusInterpolator {
       const typeCode = b[7];
       const nextStop = b[8] || '';
       const eta = b[9] || '';
-      const ageSec = b[10] || 0;
       const isOffRoute = b[11] === 1;
       const isExpress = b[13] === 1;
       const routeParentId = b[14] || 0;
@@ -301,6 +308,7 @@ export class BusInterpolator {
       const packetS = b[16] || 0;
       const speedMs = b[17] || (speedKmH * 1000) / 3600;
       const packetFixTs = b[18] || srvNow;
+      const ageSec = b[18] ? Math.max(0, (srvNow - packetFixTs) / 1000) : (b[10] || 0);
       const isSnapped = b[19] === 1;
       const typeClass = b[20] || (isExpress ? 'express' : (typeCode === 1 ? 'ac' : 'standard'));
       const subFamily = b[21] || (typeClass === 'express' ? 'exp' : (typeClass === 'ac' ? 'ac' : (typeClass === 'feeder' ? 'mf' : 'std')));
@@ -710,8 +718,9 @@ export class BusInterpolator {
         continue;
       }
 
-      const timeSinceFix = (now - track.lastFixReceivedTime) / 1000;
-      const totalAge = track.ageSec + timeSinceFix;
+      const srvNow = this.getServerNowMs();
+      const totalAge = track.fixTs ? Math.max(0, (srvNow - track.fixTs) / 1000) : (track.ageSec || 0);
+      track.ageSec = Math.round(totalAge);
 
       const isSelected = track.id === this.selectedBusId;
       const isRouteMatch = (this.selectedRouteNo && track.route === this.selectedRouteNo) ||

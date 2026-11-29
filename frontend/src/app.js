@@ -666,7 +666,9 @@ class BussinApp {
       const busPos = track
         ? { lat: track.lat, lng: track.lng, s: track.s, matchedPath: b.matchedPath }
         : { lat: b.lat, lng: b.lng, s: b.s, matchedPath: b.matchedPath };
-      const fixAgeSec = Math.max(0, Math.round((b.ageSec || 0) + (track ? (performance.now() - track.lastFixReceivedTime) / 1000 : 0)));
+      const srvNow = Date.now() + (this.map?.interpolator?.serverTimeOffsetMs || 0);
+      const fixTsMs = b.fixTs || (track ? track.fixTs : 0);
+      const fixAgeSec = fixTsMs ? Math.max(0, Math.round((srvNow - fixTsMs) / 1000)) : Math.max(0, Math.round(b.ageSec || 0));
       const renderLagSec = track && Number.isFinite(track.renderLagSec) ? Math.max(0, Math.round(track.renderLagSec)) : fixAgeSec;
 
       // Speed strictly from two latest REAL fixes (or upstream speed), NEVER from interpolator; unavailable if age > 90s
@@ -1635,7 +1637,9 @@ class BussinApp {
     const ageEl = document.getElementById('bus-card-updated-age');
     if (ageEl && this.selectedBus) {
       const tr = this.map?.interpolator?.busTracks?.get(this.selectedBus.id);
-      const fixSec = Math.max(0, Math.round((this.selectedBus.ageSec || 0) + (tr ? (performance.now() - tr.lastFixReceivedTime) / 1000 : 0)));
+      const srvNow = Date.now() + (this.map?.interpolator?.serverTimeOffsetMs || 0);
+      const fixTsMs = this.selectedBus.fixTs || (tr ? tr.fixTs : 0);
+      const fixSec = fixTsMs ? Math.max(0, Math.round((srvNow - fixTsMs) / 1000)) : Math.max(0, Math.round(this.selectedBus.ageSec || 0));
       const lagSec = tr && Number.isFinite(tr.renderLagSec) ? Math.max(0, Math.round(tr.renderLagSec)) : fixSec;
       const nextAgeStr = `position as of ${lagSec}s ago`;
       if (ageEl.firstChild && ageEl.firstChild.nodeType === 3 && ageEl.childNodes.length === 1) {
