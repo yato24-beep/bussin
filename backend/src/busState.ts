@@ -243,14 +243,16 @@ export class BusStateStore {
 
     // 6. Filtered observed speed (never display predicted speed as measured)
     const reportedMs = rec.speedKmh !== undefined && rec.speedKmh > 0 ? (rec.speedKmh * 1000) / 3600 : 0;
+    const wasStopped = prevSlot !== undefined && this.stationaryCount[slot] >= 2;
     let obsMs = this.obsSpeedMs[slot];
     if (isNewFix && prevSlot !== undefined && fixTs > prevFixTs) {
       const dtSec = Math.max(1, (fixTs - prevFixTs) / 1000);
       const distM = (proj.isSnapped && prevS !== null && proj.s > prevS && !detour)
         ? (proj.s - prevS)
         : haversineMeters(prevLat, prevLng, rec.lat, rec.lng);
-      const instMs = Math.min(25, distM / dtSec);
-      obsMs = obsMs > 0 ? (obsMs * 0.65 + instMs * 0.35) : instMs;
+      const effDtSec = (wasStopped && distM >= 15) ? Math.min(dtSec, 25) : dtSec;
+      const instMs = Math.min(25, distM / effDtSec);
+      obsMs = (wasStopped && distM >= 15) ? Math.max(4.5, instMs) : (obsMs > 0 ? (obsMs * 0.65 + instMs * 0.35) : instMs);
       if (instMs > 0.5 && dtSec <= 120) {
         const istHour = new Date(fixTs + 5.5 * 3600 * 1000).getUTCHours();
         this.recordRouteHourSpeed(rec.routeId, istHour, instMs);

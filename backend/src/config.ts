@@ -34,11 +34,11 @@ export const CONFIG = {
   POLLER_MAX_REQ_PER_SEC: parseInt(process.env.POLLER_MAX_REQ_PER_SEC || '8', 10),
   OVERNIGHT_MAX_REQ_PER_SEC: parseInt(process.env.OVERNIGHT_MAX_REQ_PER_SEC || '4', 10),
 
-  // Single source of truth for bus freshness states (10 min active fleet window)
+  // Single source of truth for bus freshness states (30 min window includes stopped/terminus buses)
   LIVE_MAX_AGE_SEC: 300,
-  DELAYED_MAX_AGE_SEC: 600,
-  PARKED_AFTER_SEC: 600,
-  STORE_RETENTION_SEC: 900,
+  DELAYED_MAX_AGE_SEC: 1800,
+  PARKED_AFTER_SEC: 1800,
+  STORE_RETENTION_SEC: 2400,
 
   // Render memory & SSE limits
   MAX_RSS_MB: parseInt(process.env.MAX_RSS_MB || '380', 10),
