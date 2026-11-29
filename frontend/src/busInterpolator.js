@@ -387,6 +387,7 @@ export class BusInterpolator {
           vTarget: Math.min(MAX_SPEED_MS, speedMs),
           fixTs: packetFixTs,
           lastFixReceivedTime: now,
+          predStartAt: ageSec <= 300 ? (now - Math.min(45000, ageSec * 150)) : (now - 125000),
           firstSeenAt: now,
           segIdx: 0,
           opacity: 1.0,
@@ -533,6 +534,7 @@ export class BusInterpolator {
         track.rawS = packetS;
         track.fixTs = packetFixTs;
         track.lastFixReceivedTime = now;
+        track.predStartAt = now;
 
         // Track real fix interval without artificial clamp
         if (dtFixSec >= 2 && dtFixSec <= 180) {
@@ -909,9 +911,10 @@ export class BusInterpolator {
           }
         }
 
-        // F4: Bounded road-snapped dead reckoning (<= 120s, decaying smoothly to a stop over 90-120s)
+        // F4: Bounded road-snapped dead reckoning (<= 120s from fix receipt, decaying smoothly to a stop over 90-120s)
         const elapsedSec = track.fixTs ? Math.max(0, (srvNow - track.fixTs) / 1000) : (track.ageSec || 0);
-        const clampedElapsed = Math.min(120, elapsedSec);
+        const predElapsedSec = track.predStartAt ? Math.max(0, (now - track.predStartAt) / 1000) : elapsedSec;
+        const clampedElapsed = Math.min(120, predElapsedSec);
         const effectiveElapsed = clampedElapsed <= 90
           ? clampedElapsed
           : 90 + (clampedElapsed - 90) * (1 - (clampedElapsed - 90) / 60);
@@ -922,7 +925,7 @@ export class BusInterpolator {
               : (track.lastMovingSpeedMs && track.lastMovingSpeedMs > 0.2 ? track.lastMovingSpeedMs : 4.2))
           : 0;
         const drSpd = baseDrSpd * decay;
-        if (!track.isParkedAge && !track.isStopped && corridor && track.isSnapped && baseDrSpd > 0.2 && elapsedSec <= 120) {
+        if (!track.isParkedAge && !track.isStopped && totalAge <= liveMax && corridor && track.isSnapped && baseDrSpd > 0.2 && predElapsedSec <= 120) {
           const origDr = track.drSpeedMs;
           track.drSpeedMs = baseDrSpd;
           const drPos = this.computeDeadReckonPos(track, corridor, effectiveElapsed, track.s);
