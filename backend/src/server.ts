@@ -492,6 +492,65 @@ function buildDiagnostics() {
 app.get('/health', () => buildDiagnostics());
 app.get('/debug', () => buildDiagnostics());
 
+app.get('/debug/coverage', () => {
+  const now = Date.now();
+  let seenLast5m = 0;
+  let seenLast30m = 0;
+  let parkedGt30m = 0;
+  let cachedSnapshotOnly = 0;
+  let bmtcOnly = 0;
+  let chaloOnly = 0;
+  const classCounts = { standard: 0, ac: 0, express: 0, feeder: 0, all: 0 };
+  const deduped = busState.getDeduplicatedSlots();
+  const dedupedSet = new Set(deduped);
+
+  for (const slot of busState.idToSlot.values()) {
+    if (busState.isCached[slot] === 1) {
+      cachedSnapshotOnly++;
+      continue;
+    }
+    const ageSec = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
+    if (ageSec <= 300) seenLast5m++;
+    if (ageSec <= 1800) {
+      seenLast30m++;
+      if (busState.sourceId[slot] === 2) chaloOnly++;
+      else bmtcOnly++;
+      if (dedupedSet.has(slot)) {
+        const tc = busState.typeClass[slot];
+        if (tc === 1) classCounts.ac++;
+        else if (tc === 2) classCounts.express++;
+        else if (tc === 3) classCounts.feeder++;
+        else classCounts.standard++;
+        classCounts.all++;
+      }
+    } else {
+      parkedGt30m++;
+    }
+  }
+
+  return {
+    timestamp: new Date().toISOString(),
+    fleetRegistryEstimate: 6976,
+    seenLast5m,
+    seenLast30m,
+    parkedGt30m,
+    cachedSnapshotOnly,
+    routes: scheduler.getCoverageStats(),
+    perSource: {
+      bmtcOnly,
+      chaloOnly,
+      overlap: 0
+    },
+    dropReasons: {
+      ...busState.decisionCounts,
+      dedupedByPlate: busState.lastDedupedByPlateCount,
+      staleOver30m: parkedGt30m
+    },
+    classificationCounts: classCounts,
+    chaloConfigured: chaloAdapter.isConfigured()
+  };
+});
+
 // Boot sequence
 async function boot() {
   geometryStore.load();
@@ -499,7 +558,7 @@ async function boot() {
   busState.loadSnapshot();
   refreshPreSerializedSnapshot();
   if (!chaloAdapter.isConfigured()) {
-    console.warn('[Feed] CHALO_ACCESS_TOKEN or CHALO_USER_ID missing — running on BMTC-only polling (<=8 req/s cap).');
+    console.warn('[Feed] WARNING: CHALO_ACCESS_TOKEN or CHALO_USER_ID missing in backend/.env — coverage is limited to BMTC per-route polling (<=8 req/s cap).');
   } else {
     console.log('[Feed] Chalo primary feed configured.');
   }

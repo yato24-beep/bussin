@@ -68,10 +68,11 @@ export function classifyBusType(serviceType = '', routeNo = '', vehicleNumber = 
     };
   }
 
-  // 3. Feeder: non-AC routes with any token starting with 'MF'
-  const isFeederToken = tokens.some(tok =>
-    CLASSIFICATION_CONFIG.FEEDER_TOKEN_PREFIXES.some(p => tok.startsWith(p))
-  );
+  // 3. Feeder: non-AC Metro Feeder / Mini routes (strict prefix MF- / MF / tokens[0] === 'MF' or upstream Feeder/Mini)
+  const isFeederToken = /^MF([-\s\d]|$)/.test(rawUpper) ||
+    (tokens.length > 0 && tokens[0] === 'MF') ||
+    st.includes('FEEDER') ||
+    st.includes('MINI');
   if (isFeederToken) {
     return {
       typeCode: 'feeder',

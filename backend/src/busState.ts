@@ -321,18 +321,31 @@ export class BusStateStore {
     }
   }
 
+  public lastDedupedByPlateCount = 0;
+
   /**
-   * Plate dedupe keeping newest fixTs; returns deduplicated slot list.
+   * Plate dedupe keeping newest fixTs; never collapses two physical buses sharing a placeholder plate.
    */
   getDeduplicatedSlots(): number[] {
     const bestByPlate = new Map<string, number>();
+    let deduped = 0;
     for (const slot of this.idToSlot.values()) {
-      const pk = this.plates[slot] || String(this.ids[slot]);
+      const rawPlate = (this.plates[slot] || '').trim().toUpperCase();
+      const isRealPlate = rawPlate.length >= 6 &&
+        !/^BMTC[-_]?0*$/i.test(rawPlate) &&
+        !/^(NA|N\/A|NULL|NONE|UNKNOWN|0+)$/i.test(rawPlate);
+      const pk = isRealPlate ? rawPlate : `id:${this.ids[slot]}`;
       const prev = bestByPlate.get(pk);
-      if (prev === undefined || this.fixTs[slot] > this.fixTs[prev]) {
+      if (prev === undefined) {
         bestByPlate.set(pk, slot);
+      } else {
+        deduped++;
+        if (this.fixTs[slot] > this.fixTs[prev]) {
+          bestByPlate.set(pk, slot);
+        }
       }
     }
+    this.lastDedupedByPlateCount = deduped;
     return Array.from(bestByPlate.values());
   }
 

@@ -280,6 +280,25 @@ export class MinHeapScheduler {
     };
   }
 
+  getCoverageStats(): { routesTotal: number; routesNeverPolled: number; routesPolledSlowerThanTier: number } {
+    const now = Date.now();
+    let neverPolled = 0;
+    let slowerThanTier = 0;
+    for (const item of this.heap) {
+      const last = this.routeLastPolled.get(item.routeId) || 0;
+      if (!last) {
+        neverPolled++;
+      } else if (now > item.dueAt + 30000) {
+        slowerThanTier++;
+      }
+    }
+    return {
+      routesTotal: this.heap.length,
+      routesNeverPolled: neverPolled,
+      routesPolledSlowerThanTier: slowerThanTier
+    };
+  }
+
   getReqPerSec(): number {
     const cut = Date.now() - 10000;
     while (this.pollTimestamps.length > 0 && this.pollTimestamps[0] < cut) this.pollTimestamps.shift();
