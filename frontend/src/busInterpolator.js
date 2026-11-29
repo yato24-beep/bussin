@@ -678,7 +678,7 @@ export class BusInterpolator {
             sameDirSnapped ? track.s : null
           );
           const corrDistM = haversineMeters(track.lat, track.lng, drPos.lat, drPos.lng);
-          if (corrDistM > 150 || (lowConfidence && corrDistM > 100)) {
+          if (corrDistM > 1500) {
             track.respawnFadeAt = now;
             track.isRespawnFrame = true;
             track.lat = drPos.lat;
@@ -686,22 +686,26 @@ export class BusInterpolator {
             track.s = drPos.s;
             track.corrOffsetLat = 0;
             track.corrOffsetLng = 0;
+            track.fixGlide = null;
+          } else if (corrDistM > 150 || (lowConfidence && corrDistM > 100) || (dispFromDisplayed > 2 && drElapsed >= 120)) {
+            const endLat = (dispFromDisplayed > 2 && drElapsed >= 120) ? newLat : drPos.lat;
+            const endLng = (dispFromDisplayed > 2 && drElapsed >= 120) ? newLng : drPos.lng;
+            const glideDist = haversineMeters(track.lat, track.lng, endLat, endLng);
+            track.fixGlide = {
+              startLat: track.lat,
+              startLng: track.lng,
+              endLat,
+              endLng,
+              startAt: now,
+              durMs: Math.min(6000, Math.max(1500, Math.round((glideDist / Math.max(4, realSpeedMs || 8)) * 1000)))
+            };
+            track.s = drPos.s;
+            track.corrOffsetLat = 0;
+            track.corrOffsetLng = 0;
           } else {
             track.corrOffsetLat = track.lat - drPos.lat;
             track.corrOffsetLng = track.lng - drPos.lng;
             track.corrStartAt = now;
-          }
-          // If GPS moved meaningfully and fix is >120s old at receipt (upstream clock lag), glide smoothly to new fix
-          if (dispFromDisplayed > 2 && drElapsed >= 120) {
-            track.fixGlide = {
-              startLat: track.lat,
-              startLng: track.lng,
-              endLat: newLat,
-              endLng: newLng,
-              startAt: now,
-              durMs: Math.min(8000, Math.max(2500, Math.round((dispFromDisplayed / Math.max(3, realSpeedMs || 5)) * 1000)))
-            };
-          } else {
             track.fixGlide = null;
           }
         }
@@ -921,7 +925,19 @@ export class BusInterpolator {
               : (track.lastMovingSpeedMs && track.lastMovingSpeedMs > 0.2 ? track.lastMovingSpeedMs : fallbackSpd))
           : 0;
         const drSpd = baseDrSpd * decay;
-        if (!track.isParkedAge && !track.isStopped && totalAge <= liveMax && corridor && track.isSnapped && baseDrSpd > 0.2 && predElapsedSec <= 120) {
+        if (track.fixGlide) {
+          const fg = track.fixGlide;
+          const u = Math.max(0, Math.min(1, (now - fg.startAt) / Math.max(200, fg.durMs)));
+          const eased = 1 - Math.pow(1 - u, 2);
+          nextLat = fg.startLat + eased * (fg.endLat - fg.startLat);
+          nextLng = fg.startLng + eased * (fg.endLng - fg.startLng);
+          targetV = u < 1 ? Math.max(2, Math.min(MAX_SPEED_MS, haversineMeters(fg.startLat, fg.startLng, fg.endLat, fg.endLng) / (fg.durMs / 1000))) : 0;
+          track.isWaitingUpdate = false;
+          if (u >= 1) {
+            track.fixGlide = null;
+            track.predStartAt = now;
+          }
+        } else if (!track.isParkedAge && !track.isStopped && totalAge <= liveMax && corridor && track.isSnapped && baseDrSpd > 0.2 && predElapsedSec <= 120) {
           const origDr = track.drSpeedMs;
           track.drSpeedMs = baseDrSpd;
           const drPos = this.computeDeadReckonPos(track, corridor, effectiveElapsed, track.s);
@@ -940,15 +956,6 @@ export class BusInterpolator {
             targetV = 0;
           }
           track.isWaitingUpdate = false;
-        } else if (track.fixGlide) {
-          const fg = track.fixGlide;
-          const u = Math.max(0, Math.min(1, (now - fg.startAt) / Math.max(200, fg.durMs)));
-          const eased = 1 - Math.pow(1 - u, 2);
-          nextLat = fg.startLat + eased * (fg.endLat - fg.startLat);
-          nextLng = fg.startLng + eased * (fg.endLng - fg.startLng);
-          targetV = u < 1 ? Math.max(1, haversineMeters(fg.startLat, fg.startLng, fg.endLat, fg.endLng) / (fg.durMs / 1000)) : 0;
-          track.isWaitingUpdate = u >= 1;
-          if (u >= 1) track.fixGlide = null;
         } else {
           nextLat = prevLat;
           nextLng = prevLng;
