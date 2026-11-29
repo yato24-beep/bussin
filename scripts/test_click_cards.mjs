@@ -52,6 +52,15 @@ async function testMode(browser, { blockGoogle, mobile, screenshotPath }) {
 
   // Pick a visible bus near the center of the viewport (not under top header / left rail)
   const target = await page.evaluate((w, h) => {
+    if (window.mapProvider === 'maplibre' && Array.isArray(window.radarMap?.overlayHitBoxes)) {
+      for (const hb of window.radarMap.overlayHitBoxes) {
+        const sx = Math.round(hb.x + hb.w / 2);
+        const sy = Math.round(hb.y + hb.h / 2);
+        if (sx > 120 && sx < w - 60 && sy > 180 && sy < h - 90) {
+          return { id: hb.id, route: hb.label || '', sx, sy };
+        }
+      }
+    }
     const b = window.radarMap.map.getBounds();
     const z = window.radarMap.map.getZoom();
     const cLng = (b.getWest() + b.getEast()) / 2;
