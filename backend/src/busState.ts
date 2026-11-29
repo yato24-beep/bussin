@@ -440,6 +440,7 @@ export class BusStateStore {
         else counts.standard++;
       }
 
+      if (st === STATE_PARKED && !onlyDirty) continue;
       if (onlyDirty && !this.dirty[slot]) continue;
       if (sinceTs > 0 && this.lastSeen[slot] <= sinceTs) continue;
 

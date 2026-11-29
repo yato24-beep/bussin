@@ -753,8 +753,8 @@ export class BusInterpolator {
       }
     }
 
-    // F2: prune ghosts not in full snapshot and tracks older than PARKED_AFTER_SEC + 120s margin
-    const maxRetainSec = (this.parkedAfterSec || 1800) + 120;
+    // F2: prune ghosts not in full snapshot and tracks older than PARKED_AFTER_SEC (5 min)
+    const maxRetainSec = (this.parkedAfterSec || 300) + 10;
     for (const [tid, tr] of this.busTracks.entries()) {
       if (!isPartial && !seenIds.has(tid)) {
         this.busTracks.delete(tid);
