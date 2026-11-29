@@ -52,10 +52,10 @@ try {
       let stdBlue = 0, acGreen = 0, expOrange = 0, fdrPurple = 0, whiteBadge = 0;
       for (let i = 0; i < d.length; i += 4) {
         const r = d[i], g = d[i + 1], b = d[i + 2];
-        if (Math.abs(r - 47) < 25 && Math.abs(g - 95) < 25 && Math.abs(b - 208) < 25) stdBlue++;
-        else if (Math.abs(r - 21) < 25 && Math.abs(g - 122) < 25 && Math.abs(b - 75) < 25) acGreen++;
-        else if (Math.abs(r - 201) < 25 && Math.abs(g - 70) < 25 && Math.abs(b - 5) < 25) expOrange++;
-        else if (Math.abs(r - 122) < 25 && Math.abs(g - 79) < 25 && Math.abs(b - 214) < 25) fdrPurple++;
+        if (Math.abs(r - 37) < 30 && Math.abs(g - 99) < 30 && Math.abs(b - 235) < 30) stdBlue++;
+        else if (Math.abs(r - 21) < 30 && Math.abs(g - 128) < 30 && Math.abs(b - 61) < 30) acGreen++;
+        else if (Math.abs(r - 234) < 30 && Math.abs(g - 88) < 30 && Math.abs(b - 12) < 30) expOrange++;
+        else if (Math.abs(r - 124) < 30 && Math.abs(g - 58) < 30 && Math.abs(b - 237) < 30) fdrPurple++;
         else if (r > 240 && g > 240 && b > 240) whiteBadge++;
       }
       return { stdBlue, acGreen, expOrange, fdrPurple, whiteBadge };

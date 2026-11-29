@@ -273,7 +273,7 @@ export class GoogleMapAdapter {
     } else {
       const getSuffix = (p) => {
         if (p.isSelected) return '_selected';
-        if ((p.opacity ?? 1) < 0.7) return '_dimmed';
+        if (p.isStale5m) return '_stale';
         if (p.isStopped) return '_stopped';
         return '';
       };
@@ -288,62 +288,59 @@ export class GoogleMapAdapter {
         const suf = getSuffix(p);
         const sc = p.serviceClass || p.typeClass || 'standard';
         p._badgeKey = this.atlas.ensureBadge(sc, this.theme, suf);
-        p._pillKey = this.atlas.ensurePill(deriveShortRoute(p.route || ''), sc, this.theme, suf);
+        const baseLabel = deriveShortRoute(p.route || '');
+        const pillLabel = p.isStale5m && p.ageMin >= 5 ? `${baseLabel} · ${p.ageMin}m` : baseLabel;
+        p._pillKey = this.atlas.ensurePill(pillLabel, sc, this.theme, suf);
         const [lng, lat] = feat.geometry.coordinates;
         const px = ((lng + 180) / 360) * scale;
         const sinLat = Math.sin(lat * Math.PI / 180);
         const py = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * scale;
         const m = this.atlas.mapping[p._pillKey];
         const pillW = m ? (m.width / (m.height || 44)) * 22 : 44;
-        const isStale = (p.opacity ?? 1) < 0.8;
+        const isStale = Boolean(p.isStale5m);
         const priority = p.isSelected ? 3 : (!isStale && !p.isStopped ? 2 : (!isStale ? 1 : 0));
         pillCandidates.push({ feat, px, py, pillW, priority });
       }
 
-      // Fast JS screen-space decluttering for pills (selected > moving > stopped > stale); show all pills at zoom >= 14
+      // Exact screen-space pill-vs-pill collision filter (selected > moving > stopped > stale)
+      // Every bus without a genuine overlapping pill rectangle shows its pill at all zooms >= 9.5
       pillCandidates.sort((a, b) => b.priority - a.priority);
-      let pillsInView = [];
-      if (zoom >= 14) {
-        pillsInView = pillCandidates.map(c => c.feat);
-      } else {
-        const padX = zoom < 13 ? 14 : 6;
-        const padY = zoom < 13 ? 8 : 3;
-        const grid = new Map();
-        const CELL = 32;
-        for (let i = 0; i < pillCandidates.length; i++) {
-          const c = pillCandidates[i];
-          const x1 = c.px + 16 - padX / 2;
-          const x2 = c.px + 16 + c.pillW + 4 + padX / 2;
-          const y1 = c.py - 12 - padY / 2;
-          const y2 = c.py + 12 + padY / 2;
-          const gx1 = Math.floor(x1 / CELL), gx2 = Math.floor(x2 / CELL);
-          const gy1 = Math.floor(y1 / CELL), gy2 = Math.floor(y2 / CELL);
-          let collides = false;
-          if (!c.feat.properties.isSelected) {
-            for (let gx = gx1; gx <= gx2 && !collides; gx++) {
-              for (let gy = gy1; gy <= gy2 && !collides; gy++) {
-                const bucket = grid.get((gx << 16) ^ gy);
-                if (!bucket) continue;
-                for (let k = 0; k < bucket.length; k++) {
-                  const b = bucket[k];
-                  if (x1 < b[2] && x2 > b[0] && y1 < b[3] && y2 > b[1]) {
-                    collides = true;
-                    break;
-                  }
+      const pillsInView = [];
+      const grid = new Map();
+      const CELL = 32;
+      for (let i = 0; i < pillCandidates.length; i++) {
+        const c = pillCandidates[i];
+        const x1 = c.px + 16;
+        const x2 = x1 + c.pillW;
+        const y1 = c.py - 11;
+        const y2 = c.py + 11;
+        const gx1 = Math.floor(x1 / CELL), gx2 = Math.floor(x2 / CELL);
+        const gy1 = Math.floor(y1 / CELL), gy2 = Math.floor(y2 / CELL);
+        let collides = false;
+        if (!c.feat.properties.isSelected) {
+          for (let gx = gx1; gx <= gx2 && !collides; gx++) {
+            for (let gy = gy1; gy <= gy2 && !collides; gy++) {
+              const bucket = grid.get((gx << 16) ^ gy);
+              if (!bucket) continue;
+              for (let k = 0; k < bucket.length; k++) {
+                const b = bucket[k];
+                if (x1 < b[2] && x2 > b[0] && y1 < b[3] && y2 > b[1]) {
+                  collides = true;
+                  break;
                 }
               }
             }
           }
-          if (collides) continue;
-          pillsInView.push(c.feat);
-          const box = [x1, y1, x2, y2];
-          for (let gx = gx1; gx <= gx2; gx++) {
-            for (let gy = gy1; gy <= gy2; gy++) {
-              const key = (gx << 16) ^ gy;
-              let bucket = grid.get(key);
-              if (!bucket) { bucket = []; grid.set(key, bucket); }
-              bucket.push(box);
-            }
+        }
+        if (collides) continue;
+        pillsInView.push(c.feat);
+        const box = [x1, y1, x2, y2];
+        for (let gx = gx1; gx <= gx2; gx++) {
+          for (let gy = gy1; gy <= gy2; gy++) {
+            const key = (gx << 16) ^ gy;
+            let bucket = grid.get(key);
+            if (!bucket) { bucket = []; grid.set(key, bucket); }
+            bucket.push(box);
           }
         }
       }

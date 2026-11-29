@@ -8,10 +8,10 @@ import { GLYPH_PATHS } from './icons.js';
  */
 
 export const CATEGORY_COLORS = {
-  standard: { fill: '#2F5FD0', outline: '#18367A' }, // Blue (contrast w/ white 5.86:1)
-  ac:       { fill: '#157A4B', outline: '#0B4A2D' }, // Green (contrast w/ white 5.26:1)
-  express:  { fill: '#C94605', outline: '#7D2800' }, // Orange (contrast w/ white 5.02:1)
-  feeder:   { fill: '#7A4FD6', outline: '#492794' }  // Purple (contrast w/ white 5.18:1)
+  standard: { fill: '#2563EB', outline: '#1E40AF' }, // Saturated Blue
+  ac:       { fill: '#15803D', outline: '#14532D' }, // Saturated Green
+  express:  { fill: '#EA580C', outline: '#9A3412' }, // Saturated Orange
+  feeder:   { fill: '#7C3AED', outline: '#5B21B6' }  // Saturated Purple
 };
 
 export const SERVICE_NAMES = {
@@ -53,8 +53,9 @@ function drawHeadingBadge(serviceClass = 'standard', theme = 'light', isSelected
   ctx.clearRect(0, 0, size, size);
 
   const cfg = CATEGORY_COLORS[serviceClass] || CATEGORY_COLORS.standard;
-  if (isDimmed) ctx.globalAlpha = 0.65;
-  else if (isUnverified) ctx.globalAlpha = 0.85;
+  const isStale = isDimmed;
+  if (isStale) ctx.globalAlpha = 0.9;
+  else if (isUnverified) ctx.globalAlpha = 0.9;
 
   const cx = size / 2;
   const cy = size / 2;
@@ -128,7 +129,7 @@ export function getBadgeCanvas(serviceClass = 'standard', theme = 'light', suffi
       serviceClass,
       theme,
       suffix === '_selected',
-      suffix === '_dimmed',
+      suffix === '_dimmed' || suffix === '_stale',
       suffix === '_unverified',
       suffix === '_stopped'
     );
@@ -201,8 +202,9 @@ export function getPillCanvas(label, serviceClass = 'standard', theme = 'light',
   ctx.clearRect(0, 0, w2x, h2x);
 
   const cfg = CATEGORY_COLORS[serviceClass] || CATEGORY_COLORS.standard;
-  if (isDimmed) ctx.globalAlpha = 0.65;
-  else if (isUnverified) ctx.globalAlpha = 0.85;
+  const isStale = isDimmed;
+  if (isStale) ctx.globalAlpha = 0.9;
+  else if (isUnverified) ctx.globalAlpha = 0.9;
 
   const pad = 2;
   const bw = w2x - pad * 2;
@@ -223,8 +225,8 @@ export function getPillCanvas(label, serviceClass = 'standard', theme = 'light',
 
   ctx.beginPath();
   ctx.roundRect(pad, pad, bw, bh, r);
-  ctx.strokeStyle = isSelected ? '#FFFFFF' : (theme === 'dark' ? 'rgba(255,255,255,0.55)' : '#FFFFFF');
-  ctx.lineWidth = isSelected ? 3.5 : 2.2;
+  ctx.strokeStyle = isSelected ? '#FFFFFF' : (isStale ? '#94A3B8' : (theme === 'dark' ? 'rgba(255,255,255,0.65)' : '#FFFFFF'));
+  ctx.lineWidth = isSelected ? 3.5 : (isStale ? 2.5 : 2.0);
   ctx.stroke();
 
   if (hasGlyph && typeof Path2D !== 'undefined') {

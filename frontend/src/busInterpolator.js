@@ -758,8 +758,9 @@ export class BusInterpolator {
         continue;
       }
 
-      // Dimmed (0.65 opacity) for 5-30 min fixes, full opacity for live <= 5 min (never below 0.6)
-      track.opacity = this.isServerUnreachable ? 0.6 : (totalAge > liveMax ? 0.65 : 1.0);
+      // Stale (5-30 min) keeps >= 0.85 opacity; live & waiting-for-update identical at 1.0
+      track.isStale5m = totalAge > liveMax;
+      track.opacity = track.isStale5m ? 0.88 : 1.0;
 
       if (now < this._tabResumeFadeUntil) {
         track.isRespawnFrame = true;
@@ -861,9 +862,9 @@ export class BusInterpolator {
         }
         track.isRespawnFrame = false;
 
-        // Recompute opacity so waiting buses look dimmed/distinct from live moving buses
+        // Waiting-for-update buses must look identical to live ones
         if (track.isWaitingUpdate) {
-          track.opacity = totalAge > liveMax ? 0.65 : 0.85;
+          track.opacity = track.isStale5m ? 0.88 : 1.0;
         }
 
         // Heading from smoothed >=3s displayed movement; stopped buses keep last moving heading
@@ -913,6 +914,8 @@ export class BusInterpolator {
           isSelected: isSelected ? 1 : 0,
           isRouteMatch: isRouteMatch ? 1 : 0,
           isDimmed: 0,
+          isStale5m: track.isStale5m ? 1 : 0,
+          ageMin: track.ageSec ? Math.round(track.ageSec / 60) : 0,
           opacity: track.opacity,
           isWaitingUpdate: track.isWaitingUpdate ? 1 : 0,
           heading: track.heading,

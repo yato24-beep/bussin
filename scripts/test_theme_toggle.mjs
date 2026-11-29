@@ -93,7 +93,20 @@ try {
   assert(lightLum.lum > darkLum.lum + 40, `Expected light basemap luminance (${lightLum.lum}) > dark (${darkLum.lum}) + 40`);
   assert(dark2Lum.lum < lightLum.lum - 40, `Expected toggled-back dark luminance (${dark2Lum.lum}) < light (${lightLum.lum}) - 40`);
 
-  console.log(JSON.stringify({ darkStats, darkLum, lightStats, lightLum, dark2Stats, dark2Lum, pass: true }, null, 2));
+  // Reload in dark mode and verify buses & click-to-card still work
+  await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 });
+  await page.waitForFunction(() => Boolean(window.mapProvider) && (window.radarMap?.declutterStats?.drawn || 0) > 10, { timeout: 25000 });
+  await sleep(2500);
+  const darkReloadStats = await page.evaluate(() => ({
+    provider: window.mapProvider,
+    theme: document.documentElement.getAttribute('data-theme'),
+    drawn: window.radarMap.declutterStats?.drawn || 0,
+    layers: window.radarMap.overlay?.props?.layers?.length || 0
+  }));
+  assert.strictEqual(darkReloadStats.theme, 'dark');
+  assert(darkReloadStats.drawn > 0 && (darkReloadStats.provider !== 'google' || darkReloadStats.layers >= 2), `Expected buses after dark reload: ${JSON.stringify(darkReloadStats)}`);
+
+  console.log(JSON.stringify({ darkStats, darkLum, lightStats, lightLum, dark2Stats, dark2Lum, darkReloadStats, pass: true }, null, 2));
 } finally {
   await browser.close();
 }
