@@ -215,8 +215,8 @@ export class MinHeapScheduler {
 
     if (!this.shedViewerTier && this.viewerRoutes.has(routeId)) {
       if (hadBuses || busState.hasFreshBusForRoute(routeId, 300)) {
-        // Cap viewer-tier demand at ~4 req/s so every route in view updates reliably without starving the rest of the city
-        const viewerMs = Math.max(10000, Math.min(35000, this.viewerRoutes.size * 250));
+        // Poll viewport routes as fast as 5s (scaled to <= ~4-5 req/s so no route starves)
+        const viewerMs = Math.max(5000, Math.min(25000, this.viewerRoutes.size * 200));
         return { ms: viewerMs, tier: 'viewer' };
       }
       // Empty route in viewport: check every 90s instead of wasting viewer slots
