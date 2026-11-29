@@ -103,6 +103,9 @@ export class BusInterpolator {
     this.selectedRouteBusIds = new Set();
     this.filter = 'all';
     this.subFilter = 'all';
+    this.showDelayed = false;
+    this.showParked = false;
+    this._tabResumeFadeUntil = 0;
     this.respawnCount = 0;
     this.segGt500Polyline = 0;
     this.segGt500Curve = 0;
@@ -225,6 +228,16 @@ export class BusInterpolator {
     this.animId = requestAnimationFrame(loop);
   }
 
+  onTabVisible() {
+    const now = performance.now();
+    this.lastFrameTime = now;
+    this._tabResumeFadeUntil = now + 1500;
+    for (const track of this.busTracks.values()) {
+      track.isRespawnFrame = true;
+      track.respawnFadeAt = now;
+    }
+  }
+
   stop() {
     this.isRunning = false;
     if (this.animId) {
@@ -335,6 +348,9 @@ export class BusInterpolator {
           isStopped: false,
           stoppedSince: null,
           isWaitingUpdate: false,
+          lastMovingSpeedMs: speedMs > 1.39 ? Math.min(MAX_SPEED_MS, speedMs) : 0,
+          maxAllowedSpeedMs: speedMs > 1.39 ? Math.min(MAX_SPEED_MS, speedMs * 1.15) : MAX_SPEED_MS,
+          extrapStartAt: now,
           intervalSec: 16,
           interpFixMonoT: now - ageSec * 1000,
           renderLagSec: ageSec,
@@ -478,6 +494,10 @@ export class BusInterpolator {
           track.respawnFadeAt = now;
           track.isRespawnFrame = true;
           track.segT = 1.0;
+          track.v = 0;
+          track.vTarget = 0;
+          track.lastMovingSpeedMs = 0;
+          track.maxAllowedSpeedMs = 0;
           continue;
         }
 
@@ -508,6 +528,10 @@ export class BusInterpolator {
           track.respawnFadeAt = now;
           track.isRespawnFrame = true;
           track.segT = 1.0;
+          track.v = 0;
+          track.vTarget = 0;
+          track.lastMovingSpeedMs = 0;
+          track.maxAllowedSpeedMs = 0;
           continue;
         }
 
@@ -515,18 +539,26 @@ export class BusInterpolator {
         const lowConfidence = b[24] === 1;
         const matchedPath = Array.isArray(b[25]) && b[25].length >= 2 ? b[25] : null;
         const isParkedAge = b[27] === 1;
-        const maxAllowedMs = Math.max(0.5, realSpeedMs * 1.15);
+
+        let trueArcM = realDistM;
+        if (matchedPath) {
+          let arc = 0;
+          for (let k = 1; k < matchedPath.length; k++) {
+            arc += haversineMeters(matchedPath[k - 1][0], matchedPath[k - 1][1], matchedPath[k][0], matchedPath[k][1]);
+          }
+          if (arc > 0.5) trueArcM = arc;
+        } else if (prevFix && isSnapped && prevFix.isSnapped && direction === prevFix.direction && packetS > prevFix.s && (packetS - prevFix.s) <= (realDistM * 1.35 + 30)) {
+          trueArcM = packetS - prevFix.s;
+        }
+        const trueArcSpeedMs = Math.min(MAX_SPEED_MS, trueArcM / (realGapMs / 1000));
+        const maxAllowedMs = Math.max(0.5, trueArcSpeedMs * 1.15);
         const minDurForRealSpeedMs = (dispDistM / maxAllowedMs) * 1000;
         track.maxAllowedSpeedMs = Math.min(MAX_SPEED_MS, maxAllowedMs);
+        if (track.v > track.maxAllowedSpeedMs) track.v = track.maxAllowedSpeedMs;
         track.isDetour = isDetour;
         track.lowConfidence = lowConfidence;
         track.isParkedAge = isParkedAge;
-        if (realSpeedMs > 1.39) track.lastMovingSpeedMs = Math.min(MAX_SPEED_MS, realSpeedMs);
-        if (realGapMs >= 5000 && realGapMs <= 90000) {
-          track.expectedCadenceMs = track.expectedCadenceMs
-            ? Math.round(track.expectedCadenceMs * 0.7 + realGapMs * 0.3)
-            : realGapMs;
-        }
+        track.lastMovingSpeedMs = trueArcSpeedMs;
 
         if (isParkedAge) {
           // Parked (>30 min old): never move
@@ -572,8 +604,7 @@ export class BusInterpolator {
           matchedPath
         };
         track.glideStartAt = now;
-        const targetCadenceMs = track.expectedCadenceMs || realGapMs;
-        track.glideDurMs = Math.round(Math.max(realGapMs, minDurForRealSpeedMs, Math.min(60000, targetCadenceMs)));
+        track.glideDurMs = Math.round(Math.max(realGapMs, minDurForRealSpeedMs));
         track.isWaitingUpdate = false;
 
         const expectedInterval = Math.max(4, Math.min(45, dtFixSec));
@@ -635,6 +666,11 @@ export class BusInterpolator {
       const timeSinceFix = (now - track.lastFixReceivedTime) / 1000;
       const totalAge = track.ageSec + timeSinceFix;
 
+      const isSelected = track.id === this.selectedBusId;
+      const isRouteMatch = (this.selectedRouteNo && track.route === this.selectedRouteNo) ||
+        (this.selectedRouteParentId && track.routeParentId === this.selectedRouteParentId) ||
+        this.selectedRouteBusIds.has(track.id);
+
       if (track.isParkedAge && !this.showParked) {
         hidden.stale++;
         continue;
@@ -643,11 +679,6 @@ export class BusInterpolator {
         hidden.stale++;
         continue;
       }
-
-      const isSelected = track.id === this.selectedBusId;
-      const isRouteMatch = (this.selectedRouteNo && track.route === this.selectedRouteNo) ||
-        (this.selectedRouteParentId && track.routeParentId === this.selectedRouteParentId) ||
-        this.selectedRouteBusIds.has(track.id);
 
       // Selected route bypasses type filter so all buses of a searched route are drawn
       if (filter !== 'all' && track.typeClass !== filter && !isRouteMatch && !isSelected) {
@@ -666,6 +697,11 @@ export class BusInterpolator {
       const respawnFade = track.respawnFadeAt ? Math.min(1.0, (now - track.respawnFadeAt) / 200) : 1.0;
       const dimThresh = this.liveThresholdSec || 150;
       track.opacity = this.isServerUnreachable ? 0.25 : ((totalAge > dimThresh ? 0.5 : 1.0) * respawnFade);
+
+      if (now < this._tabResumeFadeUntil) {
+        track.isRespawnFrame = true;
+        track.respawnFadeAt = now;
+      }
 
       if (this.isServerUnreachable || this.isCachedMode || track.isParked || track.isStopped) {
         track.v = 0;
@@ -694,10 +730,12 @@ export class BusInterpolator {
           if (u >= 1) {
             const extrapSec = (now - (track.glideStartAt + durMs)) / 1000;
             const lastSpd = track.lastMovingSpeedMs || 0;
-            if (!track.isStopped && !track.isParkedAge && !track.lowConfidence && totalAge < 120 && lastSpd > 1.39 && extrapSec > 0 && extrapSec <= 60) {
-              // Bounded extrapolation <=60s along matched road/corridor at decaying last speed
-              const decay = Math.max(0.25, 1 - extrapSec / 60);
-              const vExtrap = Math.min(MAX_SPEED_MS, lastSpd * decay);
+            const decayMult = totalAge >= 120
+              ? Math.max(0, 1 - (totalAge - 120) / 20)
+              : Math.max(0.2, 1 - extrapSec / 90);
+            if (!track.isStopped && !track.isParkedAge && !track.lowConfidence && lastSpd > 1.39 && extrapSec >= 0 && extrapSec <= 90 && decayMult > 0.01) {
+              // Bounded extrapolation <=90s along matched road/corridor; decaying to 0 within 20s if age 120-300s
+              const vExtrap = Math.min(MAX_SPEED_MS, lastSpd * decayMult);
               const stepExtrapM = vExtrap * Math.max(0.001, dt);
               if (track.isSnapped && corridor && corridor.points?.length >= 2 && Number.isFinite(track.s)) {
                 const nextS = Math.min(corridor.totalDist || track.s, track.s + stepExtrapM);
@@ -720,9 +758,8 @@ export class BusInterpolator {
               }
               targetV = vExtrap;
             } else {
-              nextLat = f1.lat;
-              nextLng = f1.lng;
-              track.s = f1.s;
+              nextLat = prevLat;
+              nextLng = prevLng;
               targetV = 0;
             }
           } else {
@@ -793,12 +830,41 @@ export class BusInterpolator {
             }
           }
         } else {
-          // Only 1 fix seen so far -> hold at newest fix, not stopped
+          // Cold start (1st fix): move immediately if speedMs > 1.39 m/s and < 120s old
           track.isWaitingUpdate = false;
           track.renderLagSec = track.interpFixMonoT ? Math.max(0, (now - track.interpFixMonoT) / 1000) : (track.ageSec || 0);
+          const extrapSec = track.extrapStartAt ? (now - track.extrapStartAt) / 1000 : 0;
+          const lastSpd = track.lastMovingSpeedMs || 0;
+          const decayMult = totalAge >= 120
+            ? Math.max(0, 1 - (totalAge - 120) / 20)
+            : Math.max(0.2, 1 - extrapSec / 90);
+          if (!track.isStopped && !track.isParkedAge && !track.lowConfidence && lastSpd > 1.39 && extrapSec <= 90 && decayMult > 0.01) {
+            const vExtrap = Math.min(MAX_SPEED_MS, lastSpd * decayMult);
+            const stepExtrapM = vExtrap * Math.max(0.001, dt);
+            if (track.isSnapped && corridor && corridor.points?.length >= 2 && Number.isFinite(track.s)) {
+              const nextS = Math.min(corridor.totalDist || track.s, track.s + stepExtrapM);
+              track.s = nextS;
+              const pts = corridor.points;
+              const cum = corridor.cumDist;
+              let seg = track.segIdx || 0;
+              if (seg >= pts.length - 1) seg = pts.length - 2;
+              while (seg < pts.length - 2 && cum[seg + 1] < nextS) seg++;
+              const pA = pts[seg];
+              const pB = pts[seg + 1] || pA;
+              const segLen = cum[seg + 1] - cum[seg];
+              const ptT = segLen > 0 ? Math.max(0, Math.min(1, (nextS - cum[seg]) / segLen)) : 0;
+              nextLat = pA[0] + ptT * (pB[0] - pA[0]);
+              nextLng = pA[1] + ptT * (pB[1] - pA[1]);
+            } else {
+              const rad = (track.heading || 0) * Math.PI / 180;
+              nextLat = prevLat + (stepExtrapM * Math.cos(rad)) / METERS_PER_LAT;
+              nextLng = prevLng + (stepExtrapM * Math.sin(rad)) / METERS_PER_LNG;
+            }
+            targetV = vExtrap;
+          }
         }
 
-        track.v = Math.max(0, Math.min(MAX_SPEED_MS, targetV));
+        track.v = Math.max(0, Math.min(MAX_SPEED_MS, track.maxAllowedSpeedMs || MAX_SPEED_MS, targetV));
         // Frame jump guard: never jump > 15 m between consecutive continuous frames
         const stepM = haversineMeters(prevLat, prevLng, nextLat, nextLng);
         const frameSpeedCapMs = track.maxAllowedSpeedMs ? Math.min(MAX_SPEED_MS, track.maxAllowedSpeedMs) : MAX_SPEED_MS;

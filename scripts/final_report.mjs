@@ -70,30 +70,21 @@ for (const [label, fromQ, toQ] of [
   }
 }
 
-// Browser checks: our UI + reference All chip
+// Browser checks: our UI only (never call or fetch the reference site)
 const browser = await puppeteer.launch({ executablePath: findChrome(), headless: true, args: ['--no-sandbox'] });
 let ui = {};
-let refAll = null;
 try {
   const ourPage = await browser.newPage();
-  const refPage = await browser.newPage();
-  await Promise.all([
-    ourPage.goto('http://127.0.0.1:5173', { waitUntil: 'domcontentloaded', timeout: 30000 }),
-    refPage.goto('https://bengalurubus.one', { waitUntil: 'domcontentloaded', timeout: 30000 })
-  ]);
-  await refPage.waitForFunction(() => /All\s*[\d,]+/i.test(document.body.innerText), { timeout: 25000 }).catch(() => {});
+  await ourPage.goto('http://127.0.0.1:5173', { waitUntil: 'domcontentloaded', timeout: 30000 });
   await ourPage.waitForFunction(() => (window.radarMap?.interpolator?.busTracks?.size || 0) > 50, { timeout: 20000 }).catch(() => {});
   await sleep(3000);
   ui = await ourPage.evaluate(() => ({
     allChip: document.getElementById('count-all')?.textContent?.trim() || '',
     statusLabel: document.getElementById('status-label')?.textContent?.trim() || '',
+    delayedChip: document.getElementById('count-delayed')?.textContent?.trim() || '',
     parkedChip: document.getElementById('count-parked')?.textContent?.trim() || '',
     tracks: window.radarMap?.interpolator?.busTracks?.size || 0
   }));
-  refAll = await refPage.evaluate(() => {
-    const m = document.body.innerText.match(/All\s*([\d,]+)/i);
-    return m ? m[0].replace(/\s+/g, ' ').trim() : null;
-  });
 } finally {
   await browser.close();
 }
@@ -106,7 +97,10 @@ console.log(JSON.stringify({
     parked: health?.parkedBuses,
     headlineTotal: health?.activeBuses,
     apiBusesAll: apiBuses?.counts?.all,
-    rssMB: health?.memory?.rssMB
+    rssMB: health?.memory?.rssMB,
+    heapUsedMB: health?.memory?.heapUsedMB,
+    externalMB: health?.memory?.externalMB,
+    arrayBuffersMB: health?.memory?.arrayBuffersMB
   },
   rates: {
     requestsPerMin: Math.round((health?.requestsPerSec || 0) * 60),
@@ -119,6 +113,5 @@ console.log(JSON.stringify({
   roadMatchStats: health?.roadMatchStats,
   ageBuckets: health?.funnel?.ageBuckets,
   plannerResults,
-  ui,
-  refAll
+  ui
 }, null, 2));

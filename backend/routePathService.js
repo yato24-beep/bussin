@@ -317,7 +317,7 @@ class RoutePathService {
         if (!upPath && !downPath) return null;
 
         const result = { upPath, downPath, upRouteId: upId, downRouteId: downId };
-        if (this.parentGeomCache.size >= 4000) {
+        if (this.parentGeomCache.size >= 2000) {
           const oldest = this.parentGeomCache.keys().next().value;
           this.parentGeomCache.delete(oldest);
         }

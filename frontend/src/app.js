@@ -203,6 +203,7 @@ class BussinApp {
 
         <div class="filter-notice" id="filter-notice" style="display:none;">
           <span id="filter-notice-text"></span>
+          <button class="route-banner-clear" id="btn-filter-zoom-out" style="display:none;">zoom out</button>
           <button class="route-banner-clear" id="btn-filter-show-all">show all</button>
         </div>
 
@@ -399,6 +400,15 @@ class BussinApp {
       this.fetchAndRenderBuses();
     });
 
+    const zoomOutFilterBtn = document.getElementById('btn-filter-zoom-out');
+    if (zoomOutFilterBtn) {
+      zoomOutFilterBtn.addEventListener('click', () => {
+        if (this.lastFilteredBounds && this.map?.map) {
+          this.map.map.fitBounds(this.lastFilteredBounds, { padding: 84, duration: 700, maxZoom: 13 });
+        }
+      });
+    }
+
     document.getElementById('btn-filter-show-all').addEventListener('click', () => {
       document.querySelectorAll('.filter-chip').forEach(c => c.classList.toggle('active', c.dataset.filter === 'all'));
       this.saveFilter('all');
@@ -442,6 +452,7 @@ class BussinApp {
       if (document.visibilityState === 'hidden') {
         this.stopPolling();
       } else {
+        this.map?.interpolator?.onTabVisible?.();
         this.startPolling();
       }
     });
@@ -1540,12 +1551,7 @@ class BussinApp {
       inViewWrap.style.display = 'inline';
     }
 
-    if (flyIfEmpty && this.activeFilter !== 'all' && filteredLiveTotal > 0 && inViewLiveCount === 0 && filteredBounds && this.map.map) {
-      const labels = { standard: 'Standard', ac: 'AC', express: 'Express', feeder: 'Feeder' };
-      this.map.map.fitBounds(filteredBounds, { padding: 84, duration: 700, maxZoom: 14 });
-      this.showToast(`Showing ${filteredLiveTotal} ${labels[this.activeFilter] || this.activeFilter} buses`);
-    }
-
+    this.lastFilteredBounds = filteredBounds;
     this.updateFilterNotice();
     this.updateStatusDisplay();
   }
@@ -1592,7 +1598,16 @@ class BussinApp {
     const shown = this.activeFilter === 'all'
       ? (this.lastCounts?.live ?? this.totalBusCount)
       : (this.lastCounts?.[this.activeFilter] ?? this.lastUnifiedCounts?.filteredLiveTotal ?? 0);
-    txt.innerText = `${labels[this.activeFilter] || this.activeFilter}: ${shown.toLocaleString()} of ${this.totalBusCount.toLocaleString()}`;
+    const inView = this.lastUnifiedCounts?.inViewLiveCount ?? 0;
+    const label = labels[this.activeFilter] || this.activeFilter;
+    const zoomBtn = document.getElementById('btn-filter-zoom-out');
+    if (inView === 0 && shown > 0) {
+      txt.innerText = `No ${label} buses in view — ${shown.toLocaleString()} elsewhere`;
+      if (zoomBtn) zoomBtn.style.display = 'inline-block';
+    } else {
+      txt.innerText = `${label}: ${shown.toLocaleString()} of ${this.totalBusCount.toLocaleString()}`;
+      if (zoomBtn) zoomBtn.style.display = 'none';
+    }
     notice.style.display = 'inline-flex';
   }
 

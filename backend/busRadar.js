@@ -35,12 +35,12 @@ class BusRadar {
     this.routeHourlyStats = new Map(); // routeId -> { [hour]: { h, p } }
 
     // Adaptive concurrency (4..8) & polite request budget (<= 16 req/s; 10% trickle when idle > 5m)
-    this.activeConcurrency = 12;
-    this.maxConcurrency = 16;
+    this.activeConcurrency = 8;
+    this.maxConcurrency = 10;
     this.minConcurrency = 4;
-    this.maxReqPerSec = Number(CONFIG.POLLER_MAX_REQ_PER_SEC || 16);
-    this.lastCleanRate = 12;
-    this.currentRate = 12;
+    this.maxReqPerSec = Number(CONFIG.POLLER_MAX_REQ_PER_SEC || 8);
+    this.lastCleanRate = Math.min(8, this.maxReqPerSec);
+    this.currentRate = Math.min(8, this.maxReqPerSec);
     this.effectiveReqPerSec = this.currentRate;
     this.rateHoldUntil = 0;
     this.lastRateStepAt = Date.now();
@@ -162,7 +162,7 @@ class BusRadar {
           for (const b of data.buses) {
             const fixTs = Number(b[18]) || data.timestamp;
             const ageMs = now - fixTs;
-            if (ageMs > 7200000) { // Cut parked retention to 2 hours
+            if (ageMs > 3600000) { // Cut parked retention to 1 hour
               skippedOld++;
               continue;
             }
@@ -219,7 +219,7 @@ class BusRadar {
         const now = Date.now();
         for (const b of this.buses.values()) {
           const fixTs = b.fixTs || b.lastSeen || now;
-          if (now - fixTs > 7200000) continue; // Keep <= 2h in snapshot
+          if (now - fixTs > 3600000) continue; // Keep <= 1h in snapshot
           liveBuses.push([
             b.id, b.plate, b.route, b.lat, b.lng, b.heading, b.speed || 0, b.typeCode,
             b.nextStop, b.eta, Math.max(0, Math.floor((now - fixTs) / 1000)),
@@ -501,7 +501,10 @@ class BusRadar {
     if (this.circuitState === 'OPEN') {
       return false;
     }
-    const cap = Math.min(this.maxReqPerSec, this.effectiveReqPerSec || this.maxReqPerSec);
+    const istHour = this.getIstHour();
+    const isOvernight = istHour >= 23 || istHour < 5;
+    const baseCap = Math.min(this.maxReqPerSec, this.effectiveReqPerSec || this.maxReqPerSec);
+    const cap = isOvernight ? Math.min(4, baseCap) : baseCap;
     // Prune slots older than 1000ms and enforce strict <= cap req/s without burst overshoot
     while (this.slotTimestamps.length > 0 && now - this.slotTimestamps[0] >= 1000) {
       this.slotTimestamps.shift();
@@ -886,7 +889,7 @@ class BusRadar {
 
         const prevS = (existing && existing.routeParentId === routeParentId) ? existing.s : null;
         const fixHist = existing && existing.routeParentId === routeParentId && Array.isArray(existing.fixHist)
-          ? existing.fixHist.slice(-5)
+          ? existing.fixHist.slice(-2)
           : [];
         if (fixHist.length === 0 || fixTs > fixHist[fixHist.length - 1].ts) {
           fixHist.push({ lat: rawLat, lng: rawLng, ts: fixTs });
@@ -1138,7 +1141,7 @@ class BusRadar {
           lowConfidence: Boolean(roadMatch?.lowConfidence),
           matchedPath,
           roadDistM: roadMatch?.roadDistM ?? 999,
-          lastRoadMatch: roadMatch,
+          lastRoadMatch: roadMatch ? { matched: roadMatch.matched, lowConfidence: roadMatch.lowConfidence, roadDistM: roadMatch.roadDistM, heading: roadMatch.heading, snapLat: roadMatch.snapLat, snapLng: roadMatch.snapLng } : null,
           isSnapped: projection.isSnapped || Boolean(roadMatch?.matched),
           isRunning: item.tripposition === 1 || item.stopCoveredStatus === 1,
           tripposition: item.tripposition !== undefined ? Number(item.tripposition) : 1,
@@ -1201,9 +1204,9 @@ class BusRadar {
     let removed = 0;
 
     for (const [id, bus] of this.buses.entries()) {
-      // Retain up to 2 hours (7200s) in store
+      // Retain up to 1 hour (3600s) in store
       const seenAgeMs = now - (bus.lastSeen || bus.fixTs);
-      if (seenAgeMs > 7200000) {
+      if (seenAgeMs > 3600000) {
         this.buses.delete(id);
         this.droppedBusIds.add(id);
         this.funnel.cleanupDropped++;

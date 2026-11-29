@@ -41,29 +41,16 @@ while (Date.now() - t0 < 180000) {
 
 const apiBuses = await (await fetch('http://127.0.0.1:3001/api/buses')).json();
 const browser = await puppeteer.launch({ executablePath: findChrome(), headless: true, args: ['--no-sandbox'] });
-let refAllChip = null;
-let refAllNum = null;
 let ourAllChip = '';
 try {
   const ourPage = await browser.newPage();
-  const refPage = await browser.newPage();
-  await Promise.all([
-    ourPage.goto('http://127.0.0.1:5173', { waitUntil: 'domcontentloaded', timeout: 30000 }),
-    refPage.goto('https://bengalurubus.one', { waitUntil: 'domcontentloaded', timeout: 30000 })
-  ]);
-  await refPage.waitForFunction(() => /All\s*[\d,]+/i.test(document.body.innerText), { timeout: 25000 }).catch(() => {});
+  await ourPage.goto('http://127.0.0.1:5173', { waitUntil: 'domcontentloaded', timeout: 30000 });
   await ourPage.waitForFunction(() => (window.radarMap?.interpolator?.busTracks?.size || 0) > 50, { timeout: 20000 }).catch(() => {});
   await sleep(2000);
   ourAllChip = await ourPage.evaluate(() => {
     const el = Array.from(document.querySelectorAll('button, .filter-chip')).find(e => /All\s*\d+/i.test(e.textContent));
     return el ? el.textContent.replace(/\s+/g, ' ').trim() : '';
   });
-  const refRes = await refPage.evaluate(() => {
-    const m = document.body.innerText.match(/All\s*([\d,]+)/i);
-    return m ? { chip: m[0].replace(/\s+/g, ' ').trim(), num: Number(m[1].replace(/,/g, '')) } : { chip: null, num: null };
-  });
-  refAllChip = refRes.chip;
-  refAllNum = refRes.num;
 } finally {
   await browser.close();
 }
@@ -102,8 +89,6 @@ console.log(JSON.stringify({
     apiBusesLength: (apiBuses.buses || []).length,
     apiBusesLiveCount: apiBuses.liveCount,
     healthActiveBuses: health?.activeBuses,
-    ourAllChip,
-    refAllChip,
-    refAllNum
+    ourAllChip
   }
 }, null, 2));

@@ -80,7 +80,7 @@ class RoadMatcher {
 
     // Match cache keyed by `${busId}:${prevTs}:${currTs}`
     this.matchCache = new Map();
-    this.maxCacheSize = 15000;
+    this.maxCacheSize = 6000;
 
     // Telemetry
     this.loadMs = 0;

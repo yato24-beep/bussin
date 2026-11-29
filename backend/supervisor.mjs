@@ -18,8 +18,8 @@ let child = null;
 
 function startServer() {
   if (stopping) return;
-  logLine('Starting server.js (--max-old-space-size=512)...');
-  child = spawn(process.execPath, ['--max-old-space-size=512', serverPath], {
+  logLine('Starting server.js (--max-old-space-size=256)...');
+  child = spawn(process.execPath, ['--max-old-space-size=256', serverPath], {
     cwd: __dirname,
     stdio: 'inherit'
   });
