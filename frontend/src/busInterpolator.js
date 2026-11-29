@@ -428,7 +428,7 @@ export class BusInterpolator {
         };
         this.busTracks.set(id, track);
 
-        if (routeParentId && isSnapped) {
+        if (routeParentId) {
           this.ensureRouteGeom(routeParentId);
         }
         continue;
@@ -666,8 +666,8 @@ export class BusInterpolator {
         const sameDirSnapped = !justSwitchedRoute && isSnapped && prevSnapped && prevDirection === direction;
         const overshotAhead = sameDirSnapped && packetS < track.s && (track.s - packetS) <= 150;
         if (overshotAhead) {
-          // Prediction ran slightly ahead of traffic: slow down smoothly instead of snapping backward
-          track.drSpeedMs = Math.max(0.4, Math.min(track.drSpeedMs || 1, trueArcSpeedMs * 0.6));
+          // Prediction ran slightly ahead of traffic: slow down smoothly without crushing speed
+          track.drSpeedMs = Math.max(2.0, Math.min(track.drSpeedMs || 6.5, (trueArcSpeedMs || 4.0) * 0.75));
           track.corrOffsetLat = 0;
           track.corrOffsetLng = 0;
         } else {
@@ -743,7 +743,7 @@ export class BusInterpolator {
         }
       }
 
-      if (routeParentId && isSnapped && !this.routeGeoms.has(routeParentId)) {
+      if (routeParentId && !this.routeGeoms.has(routeParentId)) {
         this.ensureRouteGeom(routeParentId);
       }
     }
@@ -914,10 +914,11 @@ export class BusInterpolator {
           ? clampedElapsed
           : 90 + (clampedElapsed - 90) * (1 - (clampedElapsed - 90) / 60);
         const decay = clampedElapsed <= 90 ? 1 : Math.max(0, 1 - (clampedElapsed - 90) / 30);
+        const fallbackSpd = (track.typeClass === 'express' || track.typeClass === 'ac') ? 8.5 : 6.5;
         const baseDrSpd = (corridor && track.isSnapped && !track.isStopped)
           ? ((track.drSpeedMs && track.drSpeedMs > 0.2)
               ? track.drSpeedMs
-              : (track.lastMovingSpeedMs && track.lastMovingSpeedMs > 0.2 ? track.lastMovingSpeedMs : 4.2))
+              : (track.lastMovingSpeedMs && track.lastMovingSpeedMs > 0.2 ? track.lastMovingSpeedMs : fallbackSpd))
           : 0;
         const drSpd = baseDrSpd * decay;
         if (!track.isParkedAge && !track.isStopped && totalAge <= liveMax && corridor && track.isSnapped && baseDrSpd > 0.2 && predElapsedSec <= 120) {
