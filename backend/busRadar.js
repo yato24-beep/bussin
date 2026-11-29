@@ -990,6 +990,14 @@ class BusRadar {
           }
         }
 
+        // Stale-fix protection: ignore older fixTs completely, only refresh lastSeen
+        if (existing && !existing.isCachedFallback && fixTs < existing.fixTs) {
+          existing.lastSeen = now;
+          this.decisionCounts.notNewer++;
+          busesFoundOnRoute++;
+          continue;
+        }
+
         const movedFromExisting = existing ? haversineMeters(existing.rawLat, existing.rawLng, rawLat, rawLng) : 999;
 
         // Fast path: identical upstream fix & position -> skip 5 polyline projections + object allocation
@@ -1140,13 +1148,27 @@ class BusRadar {
           }
         }
 
-        // Noise rule: reject impossible teleport (> 108 km/h = 30 m/s, or > 800 m in < 25 s)
+        // Noise rule: reject single-fix teleport (> 108 km/h = 30 m/s, or > 800 m in < 25 s),
+        // but if 2 consecutive fixes agree with each other, accept as respawn
+        let isRespawnJump = false;
         if (existing && !existing.isCachedFallback && fixTs > existing.fixTs) {
           const dtFixSec = (fixTs - existing.fixTs) / 1000;
           const jumpM = haversineMeters(existing.rawLat, existing.rawLng, rawLat, rawLng);
           if ((dtFixSec > 0 && jumpM / dtFixSec > 30) || (jumpM > 800 && dtFixSec < 25)) {
-            this.funnel.drops.noiseJump++;
-            continue;
+            const pj = existing.pendingJump;
+            const pjDt = pj ? Math.max(1, (fixTs - pj.ts) / 1000) : 0;
+            const pjDist = pj ? haversineMeters(pj.lat, pj.lng, rawLat, rawLng) : Infinity;
+            if (pj && fixTs > pj.ts && (pjDist <= 500 || pjDist / pjDt <= 30)) {
+              existing.pendingJump = null;
+              isRespawnJump = true;
+            } else {
+              existing.pendingJump = { lat: rawLat, lng: rawLng, ts: fixTs };
+              existing.lastSeen = now;
+              this.funnel.drops.noiseJump++;
+              continue;
+            }
+          } else {
+            existing.pendingJump = null;
           }
         }
 
