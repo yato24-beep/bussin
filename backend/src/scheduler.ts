@@ -434,9 +434,10 @@ export class MinHeapScheduler {
         await new Promise(r => setTimeout(r, 200));
         continue;
       }
-      // Discovery <= 10%: keep 90% of 8 req/s budget for active viewer & live routes
-      if ((item.tier === 'scheduled' || item.tier === 'dead') && (this.totalPolls % 10 !== 0) && (now - item.dueAt < 600000)) {
-        this.upsert(item.routeId, now + (item.tier === 'dead' ? 900000 : 120000), item.tier);
+      // Ensure every route in catalog is discovered at least once; thereafter cap empty discovery to 10%
+      const neverPolled = !this.routeLastPolled.has(item.routeId);
+      if ((item.tier === 'scheduled' || item.tier === 'dead') && (neverPolled ? (this.totalPolls % 3 !== 0) : (this.totalPolls % 10 !== 0)) && (now - item.dueAt < 600000)) {
+        this.upsert(item.routeId, now + (neverPolled ? 15000 : (item.tier === 'dead' ? 900000 : 120000)), item.tier);
         continue;
       }
       await this.pollRouteNow(item.routeId);
