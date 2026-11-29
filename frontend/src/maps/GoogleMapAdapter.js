@@ -168,7 +168,7 @@ export class GoogleMapAdapter {
         data: inView,
         getPosition: d => d.geometry.coordinates,
         getFillColor: d => {
-          const rgb = TYPE_COLORS[d.properties.typeClass] || TYPE_COLORS.standard;
+          const rgb = TYPE_COLORS[d.properties.serviceClass || d.properties.typeClass] || TYPE_COLORS.standard;
           const alpha = Math.round((d.properties.opacity ?? 1) * 235);
           return [rgb[0], rgb[1], rgb[2], alpha];
         },
@@ -197,7 +197,7 @@ export class GoogleMapAdapter {
         const feat = inView[i];
         const p = feat.properties;
         const suf = getSuffix(p);
-        const sc = p.typeClass || 'standard';
+        const sc = p.serviceClass || p.typeClass || 'standard';
         p._badgeKey = this.atlas.ensureBadge(sc, this.theme, suf);
         p._pillKey = this.atlas.ensurePill(deriveShortRoute(p.route || ''), sc, this.theme, suf);
         const [lng, lat] = feat.geometry.coordinates;

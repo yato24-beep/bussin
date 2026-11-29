@@ -174,23 +174,15 @@ class BussinApp {
             <span>${this.t('AC', 'ಎಸಿ')}</span>
             <span class="filter-count tabular-nums" id="count-ac">0</span>
           </button>
-          <button class="filter-chip ${this.activeFilter === 'express' ? 'active' : ''}" data-filter="express" title="Express &amp; Ring Road: EXP (EX* token), Ring Road (500-x non-AC), G-series, KBS">
+          <button class="filter-chip ${this.activeFilter === 'express' ? 'active' : ''}" data-filter="express" title="Deluxe / Express &amp; Ring Road">
             <span class="chip-icon">${ICONS.chipExpress}</span>
-            <span>${this.t('Express & Ring Road', 'ಎಕ್ಸ್‌ಪ್ರೆಸ್')}</span>
+            <span>${this.t('Deluxe/Exp', 'ಎಕ್ಸ್‌ಪ್ರೆಸ್')}</span>
             <span class="filter-count tabular-nums" id="count-express">0</span>
           </button>
-          <button class="filter-chip ${this.activeFilter === 'feeder' ? 'active' : ''}" data-filter="feeder" title="Metro Feeder (MF* token)">
+          <button class="filter-chip ${this.activeFilter === 'feeder' ? 'active' : ''}" data-filter="feeder" title="Small / Metro Feeder (MF*)">
             <span class="chip-icon">${ICONS.chipFeeder}</span>
-            <span>${this.t('Feeder', 'ಫೀಡರ್')}</span>
+            <span>${this.t('Small/Feeder', 'ಫೀಡರ್')}</span>
             <span class="filter-count tabular-nums" id="count-feeder">0</span>
-          </button>
-          <button class="filter-chip" id="btn-show-delayed" title="Show delayed buses (5-30 min old)">
-            <span>Show delayed</span>
-            <span class="filter-count tabular-nums" id="count-delayed">0</span>
-          </button>
-          <button class="filter-chip" id="btn-show-parked" title="Show parked (>30 min old, never counted or moved)">
-            <span>Show parked</span>
-            <span class="filter-count tabular-nums" id="count-parked">0</span>
           </button>
         </div>
 
@@ -431,30 +423,6 @@ class BussinApp {
       this.map.updateBuses(this.currentBuses, 'all', [], null, this.radarStatus === 'cached');
       this.syncUnifiedCounts(false);
     });
-
-    const showDelayedBtn = document.getElementById('btn-show-delayed');
-    if (showDelayedBtn) {
-      showDelayedBtn.classList.toggle('active', Boolean(this.map?.interpolator?.showDelayed ?? true));
-      showDelayedBtn.addEventListener('click', () => {
-        if (this.map?.interpolator) {
-          this.map.interpolator.showDelayed = !this.map.interpolator.showDelayed;
-          showDelayedBtn.classList.toggle('active', this.map.interpolator.showDelayed);
-          this.syncUnifiedCounts(false);
-        }
-      });
-    }
-
-    const showParkedBtn = document.getElementById('btn-show-parked');
-    if (showParkedBtn) {
-      showParkedBtn.classList.toggle('active', Boolean(this.map?.interpolator?.showParked ?? false));
-      showParkedBtn.addEventListener('click', () => {
-        if (this.map?.interpolator) {
-          this.map.interpolator.showParked = !this.map.interpolator.showParked;
-          showParkedBtn.classList.toggle('active', this.map.interpolator.showParked);
-          this.syncUnifiedCounts(false);
-        }
-      });
-    }
 
     const exportCsvBtn = document.getElementById('dbg-export-csv');
     if (exportCsvBtn) {
@@ -804,11 +772,13 @@ class BussinApp {
             if (mainEl && mainEl.style.fontSize !== '12px') mainEl.style.fontSize = '12px';
           } else if (st.isStopped) {
             setText('bus-card-speed-main', st.stopStateLabel);
-            setText('bus-card-speed-sub', '');
+            setText('bus-card-speed-sub', st.fixAgeSec > 300 ? ` · Last seen ${Math.max(1, Math.round(st.fixAgeSec / 60))} min ago` : '');
             const mainEl = document.getElementById('bus-card-speed-main');
             if (mainEl && mainEl.style.fontSize !== '12px') mainEl.style.fontSize = '12px';
           } else {
-            const subTxt = st.isWaiting ? ` waiting (${st.fixAgeSec}s old)` : ` ${st.speedState}`;
+            const subTxt = st.fixAgeSec > 300
+              ? ` · Last seen ${Math.max(1, Math.round(st.fixAgeSec / 60))} min ago`
+              : (st.isWaiting ? ` waiting (${st.fixAgeSec}s old)` : ` ${st.speedState}`);
             setText('bus-card-speed-main', `${st.speedKmh} km/h`);
             setText('bus-card-speed-sub', subTxt);
             const mainEl = document.getElementById('bus-card-speed-main');
@@ -1565,12 +1535,7 @@ class BussinApp {
     this.inViewCount = Math.min(filteredLiveTotal, inViewLiveCount);
     this.lastCounts = counts;
 
-    const liveN = counts.live ?? counts.live5m ?? counts.all;
-    const delayedN = counts.delayed ?? 0;
-    const parkedN = counts.parked ?? 0;
-    const showDelayed = this.map?.interpolator?.showDelayed ?? true;
-    const showParked = this.map?.interpolator?.showParked ?? false;
-    const headlineCount = liveN + (showDelayed ? delayedN : 0) + (showParked ? parkedN : 0);
+    const headlineCount = counts.all ?? (counts.standard + counts.ac + counts.express + counts.feeder);
     if (this.map?.interpolator && counts.liveMaxAgeSec) {
       this.map.interpolator.liveMaxAgeSec = counts.liveMaxAgeSec;
       this.map.interpolator.delayedMaxAgeSec = counts.delayedMaxAgeSec || 1800;
@@ -1582,10 +1547,6 @@ class BussinApp {
     document.getElementById('count-ac').innerText = String(counts.ac);
     document.getElementById('count-express').innerText = String(counts.express);
     document.getElementById('count-feeder').innerText = String(counts.feeder);
-    const delayedEl = document.getElementById('count-delayed');
-    if (delayedEl) delayedEl.innerText = String(delayedN);
-    const parkedEl = document.getElementById('count-parked');
-    if (parkedEl) parkedEl.innerText = String(counts.parked ?? 0);
 
     if (typeof window !== 'undefined') {
       const ds = this.map?.declutterStats || {};
@@ -1642,8 +1603,7 @@ class BussinApp {
       const age = Math.round(tr.ageSec || 0);
       const state = tr.isParkedAge ? 'parked' : (tr.isStopped ? 'stopped' : (tr.lowConfidence ? 'lowConfidence' : (tr.isDetour ? 'detour' : (age > 300 ? 'delayed' : 'live'))));
       let hiddenReason = 'visible';
-      if (tr.isParkedAge && !this.map.interpolator.showParked) hiddenReason = 'parked_toggle_off';
-      else if (age > 300 && !tr.isParkedAge && !this.map.interpolator.showDelayed) hiddenReason = 'delayed_toggle_off';
+      if (tr.isParkedAge || age > 1800) hiddenReason = 'stale_over_30m';
       else if (this.activeFilter !== 'all' && tr.typeClass !== this.activeFilter) hiddenReason = `filtered_${this.activeFilter}`;
       rows.push([
         JSON.stringify(tr.route || ''),
@@ -1738,9 +1698,9 @@ class BussinApp {
       timerEl.innerText = 'warming up...';
       dotEl.className = 'status-dot stale';
     } else {
-      const labels = { standard: 'Standard bus', ac: 'Vajra / Vayu Vajra (AC)', express: 'Express / Ring Road', feeder: 'Metro Feeder (MF)' };
-      labelEl.innerText = this.activeFilter === 'all' ? `Live + delayed = ${this.totalBusCount}` : `${labels[this.activeFilter] || this.activeFilter} buses live`;
-      timerEl.innerText = `updated ${formatAge(diffSec)}`;
+      const labels = { standard: 'Standard', ac: 'AC', express: 'Deluxe/Exp', feeder: 'Small/Feeder' };
+      labelEl.innerText = this.activeFilter === 'all' ? 'Buses Live' : `${labels[this.activeFilter] || this.activeFilter} Buses Live`;
+      timerEl.innerText = `Updated ${formatAge(diffSec)}`;
       dotEl.className = 'status-dot';
     }
 

@@ -369,9 +369,19 @@ export class BusStateStore {
     const buses: any[] = [];
     let cachedCount = 0;
     let liveSourceCount = 0;
+    let hasLiveSource = false;
+    for (let i = 0; i < slots.length; i++) {
+      if (this.isCached[slots[i]] === 0) { hasLiveSource = true; break; }
+    }
 
     for (let i = 0; i < slots.length; i++) {
       const slot = slots[i];
+      if (this.isCached[slot]) cachedCount++;
+      else liveSourceCount++;
+
+      // Snapshot-restored buses stay cached and do not count as live once live polling begins
+      if (hasLiveSource && this.isCached[slot] === 1) continue;
+
       const ageSec = Math.max(0, Math.floor((now - this.fixTs[slot]) / 1000));
       const st = ageSec > CONFIG.PARKED_AFTER_SEC ? STATE_PARKED : (ageSec > CONFIG.LIVE_MAX_AGE_SEC ? STATE_DELAYED : this.state[slot]);
       const tc = NUM_TO_TYPE[this.typeClass[slot]] || 'standard';
@@ -379,7 +389,7 @@ export class BusStateStore {
 
       if (st === STATE_PARKED) {
         counts.parked++;
-      } else {
+      } else if (this.isCached[slot] === 0) {
         if (st === STATE_DELAYED) counts.delayed++;
         else counts.live++;
         if (tc === 'express') {
@@ -390,9 +400,6 @@ export class BusStateStore {
         else if (tc === 'feeder') counts.feeder++;
         else counts.standard++;
       }
-
-      if (this.isCached[slot]) cachedCount++;
-      else liveSourceCount++;
 
       if (onlyDirty && !this.dirty[slot]) continue;
       if (sinceTs > 0 && this.lastSeen[slot] <= sinceTs) continue;

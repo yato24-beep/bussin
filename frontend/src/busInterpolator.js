@@ -103,8 +103,6 @@ export class BusInterpolator {
     this.selectedRouteBusIds = new Set();
     this.filter = 'all';
     this.subFilter = 'all';
-    this.showDelayed = true;
-    this.showParked = false;
     this.serverTimeOffsetMs = 0;
     this.liveMaxAgeSec = 300;
     this.delayedMaxAgeSec = 1800;
@@ -754,12 +752,9 @@ export class BusInterpolator {
         (this.selectedRouteParentId && track.routeParentId === this.selectedRouteParentId) ||
         this.selectedRouteBusIds.has(track.id);
 
-      if (track.isParkedAge && !this.showParked && !isSelected && !isRouteMatch) {
-        hidden.stale++;
-        continue;
-      }
       const liveMax = this.liveMaxAgeSec || 300;
-      if (!track.isParkedAge && totalAge > liveMax && !this.showDelayed && !isSelected && !isRouteMatch) {
+      const delayedMax = this.delayedMaxAgeSec || 1800;
+      if ((track.isParkedAge || totalAge > delayedMax) && !isSelected) {
         hidden.stale++;
         continue;
       }
@@ -774,12 +769,12 @@ export class BusInterpolator {
         continue;
       }
 
-      // Dimmed (0.5 opacity) for 150-300s stale fixes, full opacity for live <=150s
+      // Dimmed (~0.45 opacity) for 5-30 min fixes, full opacity for live <= 5 min
       if (track.respawnFadeAt && (now - track.respawnFadeAt) >= 200) {
         track.respawnFadeAt = null;
       }
       const respawnFade = track.respawnFadeAt ? Math.min(1.0, (now - track.respawnFadeAt) / 200) : 1.0;
-      track.opacity = this.isServerUnreachable ? 0.25 : ((totalAge > liveMax ? 0.4 : 1.0) * respawnFade);
+      track.opacity = this.isServerUnreachable ? 0.25 : ((totalAge > liveMax ? 0.45 : 1.0) * respawnFade);
 
       if (now < this._tabResumeFadeUntil) {
         track.isRespawnFrame = true;

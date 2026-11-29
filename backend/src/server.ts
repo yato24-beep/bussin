@@ -299,8 +299,9 @@ app.get('/api/maps/:provider/tiles/:z/:x/:y.mvt', async (req, reply) => {
 function buildDiagnostics() {
   const mem = process.memoryUsage();
   const now = Date.now();
-  const countsByState = { live: 0, delayed: 0, parked: 0, moving: 0, stopped: 0, detour: 0, total: busState.size };
+  const countsByState = { live: 0, delayed: 0, parked: 0, moving: 0, stopped: 0, detour: 0, cached: 0, total: busState.size };
   const fixAgeHistogram = { le60: 0, le120: 0, le300: 0, le1800: 0, gt1800: 0 };
+  const staleOver5mBreakdown = { total: 0, cached: 0, liveBmtc: 0, liveChalo: 0 };
 
   for (const slot of busState.idToSlot.values()) {
     const age = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
@@ -309,6 +310,14 @@ function buildDiagnostics() {
     else if (age <= 300) fixAgeHistogram.le300++;
     else if (age <= 1800) fixAgeHistogram.le1800++;
     else fixAgeHistogram.gt1800++;
+
+    if (busState.isCached[slot] === 1) countsByState.cached++;
+    if (age > 300 && age <= 1800) {
+      staleOver5mBreakdown.total++;
+      if (busState.isCached[slot] === 1) staleOver5mBreakdown.cached++;
+      else if (busState.sourceId[slot] === 2) staleOver5mBreakdown.liveChalo++;
+      else staleOver5mBreakdown.liveBmtc++;
+    }
 
     const st = busState.state[slot];
     if (st === STATE_PARKED) countsByState.parked++;
@@ -346,6 +355,7 @@ function buildDiagnostics() {
     latencyMs: { p50: scheduler.getLatencyP50(), p95: scheduler.getLatencyP95() },
     liveRoutePollIntervalSec: scheduler.getLivePollIntervalStats(),
     fixAgeHistogram,
+    staleOver5mBreakdown,
     sseClients: sseClients.size,
     sseBytesPerClientPerMin,
     countsByState,
