@@ -812,9 +812,14 @@ export class BusInterpolator {
         // F4: Latest-fix dead reckoning for up to 120s along matched road/corridor
         const elapsedSec = track.fixTs ? Math.max(0, (srvNow - track.fixTs) / 1000) : (track.ageSec || 0);
         const activeElapsed = Math.min(120, elapsedSec);
-        const drSpd = track.drSpeedMs || 0;
+        const drSpd = (track.drSpeedMs && track.drSpeedMs > 0.2)
+          ? track.drSpeedMs
+          : (!track.isStopped && corridor && track.isSnapped ? 4.2 : 0);
         if (!track.isParkedAge && !track.isStopped && drSpd > 0.2 && elapsedSec <= 120) {
+          const origDr = track.drSpeedMs;
+          track.drSpeedMs = drSpd;
           const drPos = this.computeDeadReckonPos(track, corridor, activeElapsed, track.isSnapped ? track.s : null);
+          track.drSpeedMs = origDr;
           track.s = drPos.s;
           track.segIdx = drPos.segIdx;
           nextLat = drPos.lat;

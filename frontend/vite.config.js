@@ -40,8 +40,6 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          deckgl: ['@deck.gl/core', '@deck.gl/layers', '@deck.gl/google-maps', '@deck.gl/extensions'],
-          googlemaps: ['@googlemaps/js-api-loader'],
           maplibre: ['maplibre-gl']
         }
       }

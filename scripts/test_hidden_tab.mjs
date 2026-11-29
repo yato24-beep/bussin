@@ -1,6 +1,5 @@
 import fs from 'fs';
 import { createRequire } from 'module';
-import { stubGoogleMaps } from './lib/googleMapsStub.mjs';
 
 const require = createRequire(import.meta.url);
 const puppeteer = require('puppeteer-core');
@@ -18,7 +17,6 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const browser = await puppeteer.launch({ executablePath: findChrome(), headless: true, args: ['--no-sandbox'] });
 try {
   const page = await browser.newPage();
-  await stubGoogleMaps(page);
   await page.goto('http://127.0.0.1:5173', { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.waitForFunction(() => (window.radarMap?.interpolator?.busTracks?.size || 0) > 100, { timeout: 30000 });
   await sleep(3000);

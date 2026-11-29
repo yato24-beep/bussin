@@ -312,6 +312,19 @@ async function ensureRouteGeometry(id: number) {
   return geometryStore.getClientGeom(id);
 }
 
+app.get('/api/route-geoms', async (req) => {
+  const rawIds = String((req.query as any).ids || '');
+  const ids = rawIds.split(',').map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n > 0).slice(0, 40);
+  const geoms: Record<number, { up: [number, number][]; down: [number, number][] }> = {};
+  for (const id of ids) {
+    const g = geometryStore.getClientGeom(id);
+    if (Array.isArray(g?.up) && g.up.length >= 2) {
+      geoms[id] = { up: g.up, down: g.down || [] };
+    }
+  }
+  return { geoms };
+});
+
 app.get('/api/route-geom/:id', async (req) => {
   const id = Number((req.params as any).id);
   const g = await ensureRouteGeometry(id);
@@ -387,22 +400,20 @@ app.get('/api/directions', async (req, reply) => {
   return { fromId, toId, directRoutes: direct, options: plan?.options || [] };
 });
 
-// 7. MapLibre fallback proxy routes (CARTO when CARTO_API_KEY is set, else OpenFreeMap)
+// 7. MapLibre proxy routes (CARTO primary without requiring API key; OpenFreeMap fallback)
 app.get('/api/map/:provider/style.json', async (req, reply) => {
-  let provider = String((req.params as any).provider || 'carto');
+  const provider = String((req.params as any).provider || 'carto');
   if (provider !== 'carto' && provider !== 'ofm') return reply.code(404).send({ error: 'Unknown provider' });
   const q = req.query as any;
   const theme = String(q.theme || 'light').toLowerCase() === 'dark' ? 'dark' : 'light';
-  if (provider === 'carto' && !CONFIG.CARTO_API_KEY) {
-    provider = 'ofm';
-  }
   const cacheKey = `style_${provider}_${theme}.json`;
   let cached = mapProxyService.getCache(cacheKey);
   if (!cached) {
     try {
+      const keyQ = CONFIG.CARTO_API_KEY ? `?api_key=${CONFIG.CARTO_API_KEY}` : '';
       const upstreamUrl = provider === 'ofm'
         ? (theme === 'dark' ? 'https://tiles.openfreemap.org/styles/dark' : 'https://tiles.openfreemap.org/styles/positron')
-        : `https://basemaps.cartocdn.com/gl/${theme === 'dark' ? 'dark-matter-gl-style' : 'voyager-gl-style'}/style.json?api_key=${CONFIG.CARTO_API_KEY}`;
+        : `https://basemaps.cartocdn.com/gl/${theme === 'dark' ? 'dark-matter-gl-style' : 'voyager-gl-style'}/style.json${keyQ}`;
       const { body } = await mapProxyService.fetchUpstream(upstreamUrl, false);
       const parsedStyle = JSON.parse(body);
       if (provider === 'ofm') {
@@ -445,9 +456,10 @@ app.get('/api/map/:provider/sprite*', async (req, reply) => {
     try {
       const styleSlug = theme === 'dark' ? 'dark-matter-gl-style' : 'voyager-gl-style';
       const cartoSpriteBase = mapProxyService.cartoAssets[theme]?.spriteBase || `https://tiles.basemaps.cartocdn.com/v/20261118-01/gl/${styleSlug}/sprite`;
+      const keySuffix = CONFIG.CARTO_API_KEY ? `?key=${CONFIG.CARTO_API_KEY}` : '';
       const upstreamUrl = provider === 'ofm'
         ? `https://tiles.openfreemap.org/sprites/ofm_f384/ofm${rawStar}`
-        : `${cartoSpriteBase}${rawStar}?key=${CONFIG.CARTO_API_KEY}`;
+        : `${cartoSpriteBase}${rawStar}${keySuffix}`;
       const { body, contentType } = await mapProxyService.fetchUpstream(upstreamUrl, true);
       mapProxyService.setCache(cacheKey, body, contentType);
       cached = mapProxyService.getCache(cacheKey);
@@ -472,9 +484,10 @@ app.get('/api/map/:provider/fonts/:fontstack/:range.pbf', async (req, reply) => 
     try {
       const encodedFont = encodeURIComponent(resolvedFont);
       const cartoGlyphs = mapProxyService.cartoAssets.light?.glyphsTemplate || mapProxyService.cartoAssets.dark?.glyphsTemplate || 'https://tiles.basemaps.cartocdn.com/v/20261118-01/fonts/{fontstack}/{range}.pbf';
+      const keySuffix = CONFIG.CARTO_API_KEY ? `?key=${CONFIG.CARTO_API_KEY}` : '';
       const upstreamUrl = provider === 'ofm'
         ? `https://tiles.openfreemap.org/fonts/${encodedFont}/${range}.pbf`
-        : `${cartoGlyphs.replace('{fontstack}', encodedFont).replace('{range}', range)}?key=${CONFIG.CARTO_API_KEY}`;
+        : `${cartoGlyphs.replace('{fontstack}', encodedFont).replace('{range}', range)}${keySuffix}`;
       const { body } = await mapProxyService.fetchUpstream(upstreamUrl, true);
       mapProxyService.setCache(cacheKey, body, 'application/x-protobuf');
       cached = mapProxyService.getCache(cacheKey);
@@ -500,9 +513,10 @@ app.get('/api/map/:provider/tiles/:z/:x/:y.mvt', async (req, reply) => {
     try {
       if (provider === 'carto') mapProxyService.recordTileRequest();
       const cartoTile = mapProxyService.cartoAssets.light?.tileTemplate || mapProxyService.cartoAssets.dark?.tileTemplate || 'https://tiles.basemaps.cartocdn.com/v/20261118-01/vectortiles/carto.streets/v2/{z}/{x}/{y}.mvt';
+      const keySuffix = CONFIG.CARTO_API_KEY ? `?key=${CONFIG.CARTO_API_KEY}` : '';
       const upstreamUrl = provider === 'ofm'
         ? (mapProxyService.ofmTileTemplate || 'https://tiles.openfreemap.org/planet/{z}/{x}/{y}.pbf').replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y))
-        : `${cartoTile.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y))}?key=${CONFIG.CARTO_API_KEY}`;
+        : `${cartoTile.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y))}${keySuffix}`;
       const { body } = await mapProxyService.fetchUpstream(upstreamUrl, true);
       mapProxyService.setCache(key, body, 'application/x-protobuf');
       cached = mapProxyService.getCache(key);

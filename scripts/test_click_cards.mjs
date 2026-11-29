@@ -1,7 +1,6 @@
 import assert from 'assert';
 import fs from 'fs';
 import { createRequire } from 'module';
-import { stubGoogleMaps } from './lib/googleMapsStub.mjs';
 
 const require = createRequire(import.meta.url);
 const puppeteer = require('puppeteer-core');
@@ -33,12 +32,10 @@ async function testMode(browser, { blockGoogle, mobile, screenshotPath }) {
   const page = await browser.newPage();
   const vp = mobile ? { width: 390, height: 844, isMobile: true, hasTouch: true } : { width: 1280, height: 800 };
   await page.setViewport(vp);
-  await stubGoogleMaps(page, { blockGoogle });
   await page.goto('http://127.0.0.1:5173', { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.waitForFunction(
-    (exp) => window.mapProvider === exp && (window.radarMap?.declutterStats?.drawn || 0) > 5,
-    { timeout: 25000 },
-    blockGoogle ? 'maplibre' : 'google'
+    () => (window.radarMap?.declutterStats?.drawn || 0) > 5,
+    { timeout: 25000 }
   );
   await page.evaluate(() => {
     window.radarMap.map.jumpTo({ center: [77.575, 12.976], zoom: 14 });
@@ -47,7 +44,7 @@ async function testMode(browser, { blockGoogle, mobile, screenshotPath }) {
 
   // Pick a visible bus near the center of the viewport (not under top header / left rail)
   const target = await page.evaluate((w, h) => {
-    if (window.mapProvider === 'maplibre' && Array.isArray(window.radarMap?.overlayHitBoxes)) {
+    if (Array.isArray(window.radarMap?.overlayHitBoxes)) {
       for (const hb of window.radarMap.overlayHitBoxes) {
         const sx = Math.round(hb.x + hb.w / 2);
         const sy = Math.round(hb.y + hb.h / 2);

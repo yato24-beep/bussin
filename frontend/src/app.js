@@ -292,43 +292,8 @@ class BussinApp {
         this.isFollowingBus = false;
         const btn = document.getElementById('btn-bus-follow');
         if (btn) btn.innerText = 'Follow bus';
-      },
-      onRetryGoogle: async () => {
-        try { this.map?.destroy?.(); } catch {}
-        const cEl = document.getElementById('map-container');
-        if (cEl) cEl.innerHTML = '';
-        const { map, provider } = await createMapWithFallback('map-container', mapOpts);
-        this.map = map;
-        if (typeof window !== 'undefined') {
-          window.radarMap = map;
-          window.mapProvider = provider;
-        }
-        if (provider === 'google') updateBasemapBadge('Google', '', mapOpts.onRetryGoogle);
-        if (this.currentBuses?.length) {
-          this.map.updateBuses(this.currentBuses, this.activeFilter, [], null, this.radarStatus === 'cached');
-          this.syncUnifiedCounts(false);
-        }
-      },
-      onSwitchToBackup: async (reason = 'runtime_error', detail = '') => {
-        if (typeof window !== 'undefined') window.mapProvider = 'maplibre';
-        const backup = new RadarMap('map-container', {
-          ...mapOpts,
-          onBasemapChange: (name) => {
-            if (typeof window === 'undefined' || window.mapProvider === 'maplibre') {
-              updateBasemapBadge(name, reason, mapOpts.onRetryGoogle, detail);
-            }
-          }
-        });
-        await backup.init();
-        this.map = backup;
-        if (typeof window !== 'undefined') {
-          window.radarMap = backup;
-          window.mapProvider = 'maplibre';
-        }
-        this.fetchAndRenderBuses();
       }
     };
-    this._mapOpts = mapOpts;
     const { map, provider } = await createMapWithFallback('map-container', mapOpts);
     this.map = map;
     if (typeof window !== 'undefined') {
@@ -507,15 +472,7 @@ class BussinApp {
     try { localStorage.setItem('bussin_theme', this.theme); } catch {}
     const icon = document.getElementById('theme-icon');
     if (icon) icon.innerHTML = this.theme === 'dark' ? ICONS.sun : ICONS.moon;
-    if (typeof window !== 'undefined' && window.mapProvider !== 'google' && this._mapOpts?.onRetryGoogle && import.meta.env.VITE_GOOGLE_MAPS_API_KEY) {
-      this._mapOpts.theme = this.theme;
-      this._mapOpts.onRetryGoogle();
-    } else if (this.map) {
-      this.map.setTheme(this.theme);
-      if (typeof window !== 'undefined' && window.mapProvider === 'google') {
-        updateBasemapBadge('Google', '', this._mapOpts?.onRetryGoogle);
-      }
-    }
+    if (this.map) this.map.setTheme(this.theme);
   }
 
   clearRouteSelection() {
@@ -1585,24 +1542,33 @@ class BussinApp {
   }
 
   async prefetchInViewRoutes() {
-    if (!this.map?.map || !this.map?.activeBusMetadata) return;
+    if (!this.map?.map || !this.map?.activeBusMetadata || !this.map?.interpolator) return;
     if (!this._routePrefetchInFlight) this._routePrefetchInFlight = new Set();
     const b = this.map.map.getBounds();
-    let targetRp = null;
+    const needed = [];
     for (const m of this.map.activeBusMetadata.values()) {
       if (!m.routeParentId) continue;
-      if (this.map.interpolator?.routeGeoms?.has(m.routeParentId) || this._routePrefetchInFlight.has(m.routeParentId)) continue;
+      if (this.map.interpolator.routeGeoms.has(m.routeParentId) || this._routePrefetchInFlight.has(m.routeParentId)) continue;
       if (m.lng >= b.getWest() && m.lng <= b.getEast() && m.lat >= b.getSouth() && m.lat <= b.getNorth()) {
-        targetRp = m.routeParentId;
-        break; // At most 1 route per poll
+        needed.push(m.routeParentId);
+        this._routePrefetchInFlight.add(m.routeParentId);
+        if (needed.length >= 40) break;
       }
     }
-    if (!targetRp) return;
-    this._routePrefetchInFlight.add(targetRp);
+    if (needed.length === 0) return;
     try {
-      await this.map.interpolator?.ensureRouteGeom(targetRp);
+      const res = await fetch(`/api/route-geoms?ids=${needed.join(',')}`);
+      if (res.ok) {
+        const data = await res.json();
+        for (const [idStr, g] of Object.entries(data?.geoms || {})) {
+          const rid = Number(idStr);
+          if (Array.isArray(g?.up) && g.up.length >= 2) {
+            this.map.interpolator.setRouteGeom(rid, g.up, g.down || []);
+          }
+        }
+      }
     } catch {} finally {
-      this._routePrefetchInFlight.delete(targetRp);
+      for (const rid of needed) this._routePrefetchInFlight.delete(rid);
     }
   }
 
@@ -1620,7 +1586,6 @@ class BussinApp {
   }
 
   startStreamOrPoll() {
-    const bbox = this.map ? this.map.getBBoxString() : null;
     const selectedRoute = this.selectedRoute?.routeParentId || this.selectedBus?.routeParentId || null;
     let sseErrors = 0;
     const handlePayload = (data) => {
@@ -1635,8 +1600,9 @@ class BussinApp {
       const isCached = this.radarStatus === 'cached' || this.radarStatus === 'upstream_offline';
       this.map?.updateBuses(data.buses, this.activeFilter, data.dropped || [], data.serverTs || data.ts, isCached, Boolean(data.isPartial));
       this.syncUnifiedCounts(false);
+      this.prefetchInViewRoutes();
     };
-    const es = api.connectStream(bbox, selectedRoute, {
+    const es = api.connectStream(null, selectedRoute, {
       onSnapshot: handlePayload,
       onDelta: handlePayload,
       onError: () => {

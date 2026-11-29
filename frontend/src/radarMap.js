@@ -1,6 +1,6 @@
 import * as importedMaplibre from 'maplibre-gl';
 import { BusInterpolator } from './busInterpolator.js';
-import { registerMapIcons, ensurePillImage, getBadgeCanvas, getPillCanvas, measurePillSize, CATEGORY_COLORS, SERVICE_NAMES } from './busIcons.js';
+import { registerMapIcons, ensurePillImage, getBadgeCanvas, getPillCanvas, measurePillSize, clearSpriteCaches, CATEGORY_COLORS, SERVICE_NAMES } from './busIcons.js';
 import { MAP_CONFIG, API_BASE_URL } from '../config.js';
 
 const maplibregl = (typeof window !== 'undefined' && window.maplibregl) ? window.maplibregl : importedMaplibre;
@@ -138,6 +138,7 @@ export class RadarMap {
         this.setupLayers();
         this.setupInteractions();
         this.interpolator.start();
+        this.renderLastOverlay();
 
         if (this.lastRouteData) {
           this.showRoutePath(this.lastRouteData.routeNo, this.lastRouteData.points, this.lastRouteData.stops, this.lastRouteData.color);
@@ -167,15 +168,15 @@ export class RadarMap {
 
     this.map.on('error', (e) => {
       const msg = e?.error?.message || '';
-      if (!this.useOfmFallback && (msg.includes('502') || msg.includes('503') || msg.includes('404') || msg.includes('style') || msg.includes('Failed to fetch'))) {
+      if (!this.useOfmFallback && (!this.isStyleReady || msg.includes('502') || msg.includes('503') || msg.includes('404') || msg.includes('style') || msg.includes('Failed to fetch') || msg.includes('ERR_FAILED'))) {
         this.cartoErrors++;
-        if (this.cartoErrors >= 3) {
+        if (!this.isStyleReady || this.cartoErrors >= 2) {
           this.useOfmFallback = true;
           this.activeBasemap = 'OpenFreeMap';
           this.onBasemapChange('OpenFreeMap');
           this.showMapFallbackNotice('Basemap: OpenFreeMap fallback (CARTO unavailable)');
           this.isStyleReady = false;
-          this.map.setStyle(this.getStyleUrl(this.theme));
+          this.map.setStyle(this.getStyleUrl(this.theme), { diff: false });
         }
       }
     });
@@ -219,10 +220,11 @@ export class RadarMap {
     this.theme = theme;
     localStorage.setItem('bussin_theme', theme);
     document.documentElement.setAttribute('data-theme', theme);
+    clearSpriteCaches();
 
     if (this.map) {
       this.isStyleReady = false;
-      this.map.setStyle(this.getStyleUrl(theme));
+      this.map.setStyle(this.getStyleUrl(theme), { diff: false });
     }
   }
 
@@ -787,17 +789,79 @@ export class RadarMap {
       if (lng < b.getWest() || lng > b.getEast() || lat < b.getSouth() || lat > b.getNorth()) continue;
       inViewList.push({ f, live, lng, lat });
     }
-    // Draw lowest sortKey first so highest-priority buses paint on top
+    // Draw all badges (sorted lowest sortKey first), and collision-filter route pills by priority
     inViewList.sort((a, c) => (a.f.properties.sortKey || 0) - (c.f.properties.sortKey || 0));
 
-    for (const item of inViewList) {
+    const pillPriorityList = [...inViewList].sort((a, c) => {
+      const pa = a.f.properties, pc = c.f.properties;
+      const prio = (p) => p.isSelected ? 3 : (!p.isStale5m && !p.isStopped ? 2 : (!p.isStale5m ? 1 : 0));
+      const diff = prio(pc) - prio(pa);
+      return diff !== 0 ? diff : (pc.sortKey || 0) - (pa.sortKey || 0);
+    });
+
+    const pillPlacedIds = new Set();
+    const pillGrid = new Map();
+    const CELL = 32;
+    const projectedPts = new Map();
+
+    for (const item of pillPriorityList) {
       const { f, live, lng, lat } = item;
       const p = f.properties;
       const pt = this.map.project([lng, lat]);
+      projectedPts.set(p.id, pt);
 
-      const suffix = p.suffix || '';
+      const suffix = p.isSelected ? '_selected' : (p.isStale5m ? '_stale' : (p.isStopped ? '_stopped' : ''));
       const sc = p.serviceClass || 'standard';
-      const label = p.routeLabel || p.shortRoute || p.route || '?';
+      const baseLabel = p.routeLabel || p.shortRoute || p.route || '?';
+      const label = p.isStale5m && p.ageMin >= 5 ? `${baseLabel} · ${p.ageMin}m` : baseLabel;
+      const pillEntry = getPillCanvas(label, sc, this.theme, suffix);
+      const [ox, oy] = p.pillOffset || [18, 0];
+      const x1 = pt.x + ox;
+      const x2 = x1 + pillEntry.widthCss;
+      const y1 = pt.y + oy - pillEntry.heightCss / 2;
+      const y2 = y1 + pillEntry.heightCss;
+      const gx1 = Math.floor(x1 / CELL), gx2 = Math.floor(x2 / CELL);
+      const gy1 = Math.floor(y1 / CELL), gy2 = Math.floor(y2 / CELL);
+      let collides = false;
+      if (!p.isSelected) {
+        for (let gx = gx1; gx <= gx2 && !collides; gx++) {
+          for (let gy = gy1; gy <= gy2 && !collides; gy++) {
+            const bucket = pillGrid.get((gx << 16) ^ gy);
+            if (!bucket) continue;
+            for (let k = 0; k < bucket.length; k++) {
+              const bBox = bucket[k];
+              if (x1 < bBox[2] && x2 > bBox[0] && y1 < bBox[3] && y2 > bBox[1]) {
+                collides = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (!collides) {
+        pillPlacedIds.add(p.id);
+        const box = [x1, y1, x2, y2];
+        for (let gx = gx1; gx <= gx2; gx++) {
+          for (let gy = gy1; gy <= gy2; gy++) {
+            const key = (gx << 16) ^ gy;
+            let bucket = pillGrid.get(key);
+            if (!bucket) { bucket = []; pillGrid.set(key, bucket); }
+            bucket.push(box);
+          }
+        }
+      }
+    }
+
+    for (const item of inViewList) {
+      const { f, live } = item;
+      const p = f.properties;
+      const pt = projectedPts.get(p.id);
+      if (!pt) continue;
+
+      const suffix = p.isSelected ? '_selected' : (p.isStale5m ? '_stale' : (p.isStopped ? '_stopped' : ''));
+      const sc = p.serviceClass || 'standard';
+      const baseLabel = p.routeLabel || p.shortRoute || p.route || '?';
+      const label = p.isStale5m && p.ageMin >= 5 ? `${baseLabel} · ${p.ageMin}m` : baseLabel;
       const heading = live.properties.heading ?? p.heading ?? 0;
 
       // 1. Draw rotated 28px heading badge
@@ -810,16 +874,18 @@ export class RadarMap {
       ctx.drawImage(badgeCanvas, -halfBadge, -halfBadge, badgeDrawSize, badgeDrawSize);
       ctx.restore();
 
-      // 2. Draw pre-rendered route pill glued to arrow at fixed [18, 0] offset
-      const pillEntry = getPillCanvas(label, sc, this.theme, suffix);
-      const [ox, oy] = p.pillOffset || [18, 0];
-      const px = pt.x + ox;
-      const py = pt.y + oy - pillEntry.heightCss / 2;
-      ctx.globalAlpha = live.properties.opacity ?? p.opacity ?? 1;
-      ctx.drawImage(pillEntry.canvas, px, py, pillEntry.widthCss, pillEntry.heightCss);
+      hitBoxes.push({ id: p.id, label: baseLabel, x: pt.x - halfBadge, y: pt.y - halfBadge, w: badgeDrawSize, h: badgeDrawSize });
 
-      hitBoxes.push({ id: p.id, label, x: pt.x - halfBadge, y: pt.y - halfBadge, w: badgeDrawSize, h: badgeDrawSize });
-      hitBoxes.push({ id: p.id, label, x: px, y: py, w: pillEntry.widthCss, h: pillEntry.heightCss });
+      // 2. Draw non-overlapping route pill beside badge
+      if (pillPlacedIds.has(p.id)) {
+        const pillEntry = getPillCanvas(label, sc, this.theme, suffix);
+        const [ox, oy] = p.pillOffset || [18, 0];
+        const px = pt.x + ox;
+        const py = pt.y + oy - pillEntry.heightCss / 2;
+        ctx.globalAlpha = live.properties.opacity ?? p.opacity ?? 1;
+        ctx.drawImage(pillEntry.canvas, px, py, pillEntry.widthCss, pillEntry.heightCss);
+        hitBoxes.push({ id: p.id, label: baseLabel, x: px, y: py, w: pillEntry.widthCss, h: pillEntry.heightCss });
+      }
     }
     ctx.globalAlpha = 1;
     this.overlayHitBoxes = hitBoxes;

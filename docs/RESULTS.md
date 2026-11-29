@@ -61,3 +61,15 @@
 | Saturated Icons & Exact Pill Collision (`test_bus_icons_pixels.mjs`) | **PASS** (`z10`: `2260` badges / `57` pills; `z12`: `2090` badges / `185` pills, `stdBlue=485005, acGreen=97037, expOrange=110679, fdrPurple=3634`; `z15`: `255` badges / `88` pills) | `docs/screens/item5_z10.png`, `docs/screens/item5_z12.png`, `docs/screens/item5_z15.png` |
 | Theme Toggle & Dark Reload (`test_theme_toggle.mjs`) | **PASS** (`dark lum=78, drawn=632` -> `light lum=207, drawn=632` -> `dark lum=79, drawn=569` -> dark reload `drawn=572`) | `docs/screens/theme_dark.png`, `docs/screens/theme_light.png`, `docs/screens/theme_dark2.png` |
 | Classifier Unit Tests (`test_classifier.mjs`) | **PASS** (`13/13` cases) | — |
+
+
+## CARTO Primary + OpenFreeMap Fallback Migration (2026-11-29)
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| CARTO Primary & OpenFreeMap Fallback (`test_maps_fallback.mjs`) | **PASS** (`CARTO`: `drawn=284`, `checked=1817`, `moved=729`, `distinctBuckets=280`, `nonBaseRatio=0.933`; `OpenFreeMap` fallback: `distinctBuckets=284`, `nonBaseRatio=0.623`) | `docs/screens/carto_primary.png`, `docs/screens/ofm_fallback.png` |
+| Bus & Stop Card Clicks (`test_click_cards.mjs`) | **PASS** (Desktop `G-7`, `28` stops, `hasRouteLine=true`; Mobile `210-N`, `25` stops, `hasRouteLine=true`; Stop Card `Kempegowda Bus Station`) | — |
+| Bus Icons & Pixels (`test_bus_icons_pixels.mjs`) | **PASS** (`z10`: `1908` drawn, `stdBlue=227923, acGreen=13942, expOrange=77042, fdrPurple=23512, whiteBadge=294197`; `z12`: `1137` drawn; `z15`: `51` drawn) | — |
+| Theme Toggle & Dark Reload (`test_theme_toggle.mjs`) | **PASS** (`dark lum=43, drawn=117` -> `light lum=231, drawn=122` -> `dark lum=43, drawn=122` -> dark reload `provider=carto, theme=dark, drawn=332`) | — |
+| Instant Load (`test_load_time.mjs` on `:4173`) | **PASS** (Cold: `1368 ms` wall / `646 ms` perfLoadMs, `drawn=203, tracks=1988`; Repeat: `577 ms` wall / `86 ms` perfLoadMs, `drawn=203, tracks=1989`) | — |
+| Classifier Unit Tests (`test_classifier.mjs`) | **PASS** (`13/13` cases) | — |

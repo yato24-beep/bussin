@@ -1,7 +1,6 @@
 import assert from 'assert';
 import fs from 'fs';
 import { createRequire } from 'module';
-import { stubGoogleMaps } from './lib/googleMapsStub.mjs';
 
 const require = createRequire(import.meta.url);
 const puppeteer = require('puppeteer-core');
@@ -21,7 +20,6 @@ try {
   // Cold load (fresh context/cache disabled)
   const c1 = await browser.createBrowserContext();
   const p1 = await c1.newPage();
-  await stubGoogleMaps(p1);
   await p1.setCacheEnabled(false);
   const tCold0 = Date.now();
   await p1.goto('http://127.0.0.1:4173', { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -36,7 +34,6 @@ try {
 
   // Repeat visit (warm cache)
   const p2 = await browser.newPage();
-  await stubGoogleMaps(p2);
   await p2.goto('http://127.0.0.1:4173', { waitUntil: 'domcontentloaded', timeout: 30000 });
   await p2.waitForFunction(() => (window.radarMap?.declutterStats?.drawn || 0) > 0, { timeout: 15000 });
   const tWarm0 = Date.now();

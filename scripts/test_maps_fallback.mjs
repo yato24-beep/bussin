@@ -1,7 +1,6 @@
 import assert from 'assert';
 import fs from 'fs';
 import { createRequire } from 'module';
-import { stubGoogleMaps } from './lib/googleMapsStub.mjs';
 
 const require = createRequire(import.meta.url);
 const puppeteer = require('puppeteer-core');
@@ -44,39 +43,66 @@ async function checkNonBlankTiles(page, pngPath) {
 const browser = await puppeteer.launch({ executablePath: findChrome(), headless: true, args: ['--no-sandbox'] });
 
 try {
-  // 1. Blocked Google -> automatic fallback within 8s -> non-blank tiles & drawn buses
+  // 1. Primary CARTO basemap + live bus motion check
+  const p1 = await browser.newPage();
+  await p1.setViewport({ width: 1280, height: 800 });
+  await p1.goto('http://127.0.0.1:5173', { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await p1.waitForFunction(() => (window.radarMap?.declutterStats?.drawn || 0) > 10, { timeout: 25000 });
+  await sleep(2500);
+  await p1.screenshot({ path: 'docs/screens/carto_primary.png' });
+
+  const pos0 = await p1.evaluate(() => {
+    const m = {};
+    for (const tr of window.radarMap.interpolator.busTracks.values()) {
+      m[tr.id] = { lat: tr.lat, lng: tr.lng, v: tr.v, isStopped: tr.isStopped };
+    }
+    return m;
+  });
+  await sleep(4000);
+  const movedStats = await p1.evaluate((before) => {
+    let moved = 0, checked = 0;
+    for (const tr of window.radarMap.interpolator.busTracks.values()) {
+      const b = before[tr.id];
+      if (!b) continue;
+      checked++;
+      const d = Math.hypot((tr.lat - b.lat) * 111000, (tr.lng - b.lng) * 108000);
+      if (d > 1.5) moved++;
+    }
+    return {
+      badge: document.getElementById('basemap-badge')?.textContent?.trim() || '',
+      drawn: window.radarMap?.declutterStats?.drawn || 0,
+      checked,
+      moved
+    };
+  }, pos0);
+  const cartoTiles = await checkNonBlankTiles(p1, 'docs/screens/carto_primary.png');
+  await p1.close();
+
+  assert.strictEqual(movedStats.badge, 'CARTO', `Expected CARTO badge, got ${movedStats.badge}`);
+  assert(movedStats.drawn > 0, 'Expected drawn buses on CARTO');
+  assert(movedStats.moved > 5, `Expected live buses to move smoothly over 4s, got moved=${movedStats.moved}/${movedStats.checked}`);
+  assert(cartoTiles.distinctBuckets >= 12 && cartoTiles.nonBaseRatio >= 0.08, `CARTO basemap appears blank: ${JSON.stringify(cartoTiles)}`);
+
+  // 2. CARTO style/tiles failing -> automatic fallback to OpenFreeMap
   const p2 = await browser.newPage();
   await p2.setViewport({ width: 1280, height: 800 });
-  await stubGoogleMaps(p2);
-  const t0 = Date.now();
+  await p2.setRequestInterception(true);
+  p2.on('request', req => {
+    if (req.url().includes('/api/map/carto/')) return req.abort();
+    return req.continue();
+  });
   await p2.goto('http://127.0.0.1:5173', { waitUntil: 'domcontentloaded', timeout: 30000 });
-  await p2.waitForFunction(() => window.mapProvider === 'maplibre' && (window.radarMap?.declutterStats?.drawn || 0) > 0, { timeout: 15000 });
-  const fallbackMs = Date.now() - t0;
+  await p2.waitForFunction(() => document.getElementById('basemap-badge')?.textContent?.trim() === 'OpenFreeMap' && (window.radarMap?.declutterStats?.drawn || 0) > 0, { timeout: 20000 });
   await sleep(2000);
-  await p2.screenshot({ path: 'docs/screens/basemap_fallback.png' });
-  const tilePixels = await checkNonBlankTiles(p2, 'docs/screens/basemap_fallback.png');
-  const fallbackRes = await p2.evaluate(() => ({
-    provider: window.mapProvider,
-    badge: document.getElementById('basemap-badge')?.textContent?.trim() || '',
-    tooltip: document.getElementById('basemap-badge')?.title || '',
-    notice: document.getElementById('backup-map-notice')?.textContent?.trim() || '',
-    drawn: window.radarMap?.declutterStats?.drawn || 0
-  }));
-
-  // Verify "Try Google again" button exists in badge menu
-  await p2.click('#basemap-badge');
-  await p2.waitForSelector('#btn-retry-google', { visible: true, timeout: 3000 });
-  const retryText = await p2.evaluate(() => document.getElementById('btn-retry-google')?.textContent?.trim() || '');
+  await p2.screenshot({ path: 'docs/screens/ofm_fallback.png' });
+  const ofmTiles = await checkNonBlankTiles(p2, 'docs/screens/ofm_fallback.png');
+  const ofmBadge = await p2.evaluate(() => document.getElementById('basemap-badge')?.textContent?.trim() || '');
   await p2.close();
 
-  assert.strictEqual(fallbackRes.provider, 'maplibre');
-  assert(fallbackMs <= 8000, `Expected fallback <= 8000ms, got ${fallbackMs}ms`);
-  assert(fallbackRes.badge === 'OpenFreeMap' || fallbackRes.badge === 'CARTO');
-  assert(fallbackRes.tooltip.includes('Fallback reason:'));
-  assert.strictEqual(retryText, 'Try Google again');
-  assert(tilePixels.distinctBuckets >= 12 && tilePixels.nonBaseRatio >= 0.08);
+  assert.strictEqual(ofmBadge, 'OpenFreeMap');
+  assert(ofmTiles.distinctBuckets >= 12 && ofmTiles.nonBaseRatio >= 0.08, `OpenFreeMap basemap appears blank: ${JSON.stringify(ofmTiles)}`);
 
-  console.log(JSON.stringify({ fallbackMs, fallbackRes, retryText, tilePixels, pass: true }, null, 2));
+  console.log(JSON.stringify({ movedStats, cartoTiles, ofmBadge, ofmTiles, pass: true }, null, 2));
 } finally {
   await browser.close();
 }
