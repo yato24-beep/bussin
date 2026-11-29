@@ -922,8 +922,13 @@ class BusRadar {
       if (!Array.isArray(list)) return;
       const targetRouteId = (direction === 'DOWN') ? downRouteId : upRouteId;
       const targetFallbackCoords = (direction === 'DOWN') ? downStopsCoords : upStopsCoords;
+      let sliceStart = performance.now();
 
       for (const item of list) {
+        if (performance.now() - sliceStart > 5) {
+          await new Promise(r => setImmediate(r));
+          sliceStart = performance.now();
+        }
         if (direction === 'DOWN') this.funnel.rawDownSum++;
         else this.funnel.rawUpSum++;
 
@@ -1112,9 +1117,12 @@ class BusRadar {
         const isDetour = consecutiveOffRouteFixes >= 2 || (Boolean(existing?.isDetour) && isOffRouteNow);
         const useRoutePrior = !isDetour && Boolean(cachedPaths);
 
-        // Road matching against local OSM Bengaluru road graph (cached per (busId, prevTs, currTs))
+        // Road matching against local OSM Bengaluru road graph (skip if already <=15m of route polyline)
         let roadMatch = existing?.lastRoadMatch || null;
-        if (roadMatcher.loaded && (isNewFix || !roadMatch)) {
+        const alreadyOnPolyline = projection.isSnapped && projection.perpDist <= 15 && !isDetour;
+        if (alreadyOnPolyline) {
+          roadMatch = null;
+        } else if (roadMatcher.loaded && (isNewFix || !roadMatch)) {
           const prevF = fixHist.length >= 2 ? fixHist[fixHist.length - 2] : null;
           const currF = fixHist[fixHist.length - 1];
           let priorFn = null;
