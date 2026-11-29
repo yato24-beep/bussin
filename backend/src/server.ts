@@ -327,7 +327,7 @@ app.get('/api/viewport', (req) => {
 
 app.get('/api/route-geoms', async (req) => {
   const rawIds = String((req.query as any).ids || '');
-  const ids = rawIds.split(',').map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n > 0).slice(0, 40);
+  const ids = rawIds.split(',').map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n > 0).slice(0, 150);
   const geoms: Record<number, { up: [number, number][]; down: [number, number][] }> = {};
   for (const id of ids) {
     const g = geometryStore.getClientGeom(id);

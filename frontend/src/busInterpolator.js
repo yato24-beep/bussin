@@ -237,21 +237,77 @@ export class BusInterpolator {
     }
   }
 
-  async ensureRouteGeom(routeParentId) {
+  _buildCorridor(pts) {
+    if (!Array.isArray(pts) || pts.length < 2) return null;
+    const cumDist = new Float32Array(pts.length);
+    for (let i = 1; i < pts.length; i++) {
+      cumDist[i] = cumDist[i - 1] + haversineMeters(pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]);
+    }
+    return { points: pts, cumDist, totalDist: cumDist[pts.length - 1] };
+  }
+
+  setRouteGeom(routeParentId, upPoints, downPoints) {
+    const pid = Number(routeParentId);
+    if (!pid) return null;
+    const up = this._buildCorridor(upPoints);
+    const down = this._buildCorridor(downPoints);
+    if (!up && !down) return null;
+    if (this.routeGeoms.size >= 2500) {
+      const oldest = this.routeGeoms.keys().next().value;
+      this.routeGeoms.delete(oldest);
+    }
+    const entry = { up: up || down, down: down || up };
+    this.routeGeoms.set(pid, entry);
+    return entry;
+  }
+
+  ensureRouteGeom(routeParentId) {
     const pid = Number(routeParentId);
     if (!pid || this.routeGeoms.has(pid)) return this.routeGeoms.get(pid);
+    if (!this._pendingGeomIds) this._pendingGeomIds = new Set();
+    if (!this._inflightGeomIds) this._inflightGeomIds = new Set();
+    if (this._pendingGeomIds.has(pid) || this._inflightGeomIds.has(pid)) return null;
+    this._pendingGeomIds.add(pid);
+    if (!this._geomBatchTimer) {
+      this._geomBatchTimer = setTimeout(() => {
+        this._geomBatchTimer = null;
+        this._flushGeomBatch();
+      }, 150);
+    }
+    return null;
+  }
+
+  async _flushGeomBatch() {
+    if (!this._pendingGeomIds || this._pendingGeomIds.size === 0) return;
+    const batch = [];
+    for (const pid of this._pendingGeomIds) {
+      this._pendingGeomIds.delete(pid);
+      if (!this.routeGeoms.has(pid) && !this._inflightGeomIds.has(pid)) {
+        this._inflightGeomIds.add(pid);
+        batch.push(pid);
+        if (batch.length >= 150) break;
+      }
+    }
+    if (batch.length === 0) return;
     try {
-      const geom = await api.fetchRouteGeom(pid);
-      if (geom) {
-        if (this.routeGeoms.size >= 400) {
-          const oldest = this.routeGeoms.keys().next().value;
-          this.routeGeoms.delete(oldest);
+      const res = await fetch(`/api/route-geoms?ids=${batch.join(',')}`);
+      if (res.ok) {
+        const data = await res.json();
+        for (const [idStr, g] of Object.entries(data?.geoms || {})) {
+          const rid = Number(idStr);
+          if (Array.isArray(g?.up) && g.up.length >= 2) {
+            this.setRouteGeom(rid, g.up, g.down || []);
+          }
         }
-        this.routeGeoms.set(pid, geom);
-        return geom;
       }
     } catch {}
-    return null;
+    for (const pid of batch) this._inflightGeomIds.delete(pid);
+    if (this._pendingGeomIds.size > 0 && !this._geomBatchTimer) {
+      this._geomBatchTimer = setTimeout(() => {
+        this._geomBatchTimer = null;
+        this._flushGeomBatch();
+      }, 80);
+    }
   }
 
   getServerNowMs() {
@@ -638,6 +694,19 @@ export class BusInterpolator {
             track.corrOffsetLng = track.lng - drPos.lng;
             track.corrStartAt = now;
           }
+          // If GPS moved meaningfully and fix is >120s old at receipt (upstream clock lag), glide smoothly to new fix
+          if (dispFromDisplayed > 2 && drElapsed >= 120) {
+            track.fixGlide = {
+              startLat: track.lat,
+              startLng: track.lng,
+              endLat: newLat,
+              endLng: newLng,
+              startAt: now,
+              durMs: Math.min(8000, Math.max(2500, Math.round((dispFromDisplayed / Math.max(3, realSpeedMs || 5)) * 1000)))
+            };
+          } else {
+            track.fixGlide = null;
+          }
         }
         track.isWaitingUpdate = false;
 
@@ -872,6 +941,15 @@ export class BusInterpolator {
             targetV = 0;
           }
           track.isWaitingUpdate = false;
+        } else if (track.fixGlide) {
+          const fg = track.fixGlide;
+          const u = Math.max(0, Math.min(1, (now - fg.startAt) / Math.max(200, fg.durMs)));
+          const eased = 1 - Math.pow(1 - u, 2);
+          nextLat = fg.startLat + eased * (fg.endLat - fg.startLat);
+          nextLng = fg.startLng + eased * (fg.endLng - fg.startLng);
+          targetV = u < 1 ? Math.max(1, haversineMeters(fg.startLat, fg.startLng, fg.endLat, fg.endLng) / (fg.durMs / 1000)) : 0;
+          track.isWaitingUpdate = u >= 1;
+          if (u >= 1) track.fixGlide = null;
         } else {
           nextLat = prevLat;
           nextLng = prevLng;
