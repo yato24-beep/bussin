@@ -405,8 +405,8 @@ export class BusInterpolator {
           isStopped: false,
           stoppedSince: null,
           isWaitingUpdate: false,
-          lastMovingSpeedMs: speedMs > 1.39 ? Math.min(MAX_SPEED_MS, speedMs) : 0,
-          maxAllowedSpeedMs: speedMs > 1.39 ? Math.min(MAX_SPEED_MS, speedMs * 1.15) : MAX_SPEED_MS,
+          lastMovingSpeedMs: speedMs > 0.5 ? Math.min(MAX_SPEED_MS, speedMs) : 0,
+          maxAllowedSpeedMs: speedMs > 0.5 ? Math.min(MAX_SPEED_MS, speedMs * 1.15) : MAX_SPEED_MS,
           extrapStartAt: now,
           intervalSec: 16,
           interpFixMonoT: now - ageSec * 1000,
@@ -418,7 +418,7 @@ export class BusInterpolator {
           rawLat: newLat,
           rawLng: newLng,
           rawS: packetS,
-          drSpeedMs: speedMs > 1.39 ? Math.min(MAX_SPEED_MS, speedMs) : 0,
+          drSpeedMs: speedMs > 0.5 ? Math.min(MAX_SPEED_MS, speedMs) : 0,
           corrOffsetLat: 0,
           corrOffsetLng: 0,
           corrStartAt: now,
@@ -904,7 +904,7 @@ export class BusInterpolator {
           ? clampedElapsed
           : 30 + (clampedElapsed - 30) * (1 - (clampedElapsed - 30) / 30);
         const decay = clampedElapsed <= 30 ? 1 : Math.max(0, 1 - (clampedElapsed - 30) / 15);
-        const hasRealSpeed = (track.fixBuffer?.length >= 2) && Number.isFinite(track.drSpeedMs) && track.drSpeedMs > 0.5;
+        const hasRealSpeed = Number.isFinite(track.drSpeedMs) && track.drSpeedMs > 0.5;
         const baseDrSpd = (corridor && track.isSnapped && !track.isStopped && hasRealSpeed) ? track.drSpeedMs : 0;
         const drSpd = baseDrSpd * decay;
         if (!track.isParkedAge && !track.isStopped && totalAge <= liveMax && corridor && track.isSnapped && baseDrSpd > 0.5 && predElapsedSec <= 45) {

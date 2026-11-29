@@ -259,16 +259,16 @@ export class BusStateStore {
       obsMs = reportedMs;
     }
 
-    // 7. Stopped detection (>= 2 distinct fixes < 10 m or reported speed 0)
+    // 7. Stopped detection: ONLY when >= 2 distinct fixes have < 10 m movement (BMTC often reports speed=0 while moving)
     const movedM = prevSlot !== undefined ? haversineMeters(prevLat, prevLng, rec.lat, rec.lng) : 999;
     if (isNewFix) {
-      if (movedM < 10 || reportedMs === 0) {
+      if (movedM < 10) {
         this.stationaryCount[slot] = Math.min(255, this.stationaryCount[slot] + 1);
       } else {
         this.stationaryCount[slot] = 0;
       }
     }
-    const isStopped = this.stationaryCount[slot] >= 2 || (reportedMs === 0 && movedM < 10 && prevSlot !== undefined);
+    const isStopped = this.stationaryCount[slot] >= 2;
 
     const routeNo = rec.routeNo || routeNoFallback || this.routeNos[slot] || '';
     const cls = classifyBusType(rec.serviceType, routeNo, rec.plate, rec.serviceTypeId || 0);
