@@ -512,8 +512,33 @@ export class BusInterpolator {
           track.glideFrom = null;
           track.glideTo = null;
           track.segT = 1.0;
+          if (dispFromDisplayed > 150) {
+            track.lat = newLat;
+            track.lng = newLng;
+            track.s = packetS;
+            track.respawnFadeAt = now;
+            track.isRespawnFrame = true;
+            track.stopTarget = null;
+          } else if (dispFromDisplayed > 0.5) {
+            track.stopTarget = {
+              lat: newLat,
+              lng: newLng,
+              s: packetS,
+              startLat: track.lat,
+              startLng: track.lng,
+              startS: track.s,
+              startAt: now,
+              durMs: Math.min(1500, Math.max(250, Math.round((dispFromDisplayed / 10) * 1000)))
+            };
+          } else {
+            track.lat = newLat;
+            track.lng = newLng;
+            track.s = packetS;
+            track.stopTarget = null;
+          }
           continue;
         }
+        track.stopTarget = null;
 
         // Set up per-bus real-fix glide using the REAL timestamp gap (never faster than 1.15x real speed)
         const prevFix = buf.length >= 2 ? buf[buf.length - 2] : null;
@@ -565,8 +590,12 @@ export class BusInterpolator {
         track.isParkedAge = isParkedAge;
         track.lastMovingSpeedMs = trueArcSpeedMs;
 
-        if (isParkedAge) {
-          // Parked (>30 min old): never move
+        if (isParkedAge || this.isCachedMode) {
+          // Parked (>30 min old) or cached mode: snap to latest fix
+          track.lat = newLat;
+          track.lng = newLng;
+          track.s = packetS;
+          track.stopTarget = null;
           track.glideFrom = null;
           track.glideTo = null;
           track.v = 0;
@@ -726,6 +755,33 @@ export class BusInterpolator {
         track.vTarget = 0;
         track.isWaitingUpdate = false;
         track.renderLagSec = track.interpFixMonoT ? Math.max(0, (now - track.interpFixMonoT) / 1000) : (track.ageSec || 0);
+        if (this.isCachedMode || track.isParkedAge) {
+          track.lat = track.rawLat;
+          track.lng = track.rawLng;
+          track.stopTarget = null;
+        } else if (track.stopTarget) {
+          const st = track.stopTarget;
+          const su = Math.max(0, Math.min(1, (now - st.startAt) / Math.max(200, st.durMs)));
+          const eased = 1 - Math.pow(1 - su, 2);
+          const candLat = st.startLat + eased * (st.lat - st.startLat);
+          const candLng = st.startLng + eased * (st.lng - st.startLng);
+          const stepM = haversineMeters(track.lat, track.lng, candLat, candLng);
+          if (stepM > 14.5 && !track.isRespawnFrame) {
+            const frac = 14.5 / stepM;
+            track.lat = track.lat + (candLat - track.lat) * frac;
+            track.lng = track.lng + (candLng - track.lng) * frac;
+          } else {
+            track.lat = candLat;
+            track.lng = candLng;
+          }
+          track.isRespawnFrame = false;
+          if (su >= 1 && haversineMeters(track.lat, track.lng, st.lat, st.lng) < 1) {
+            track.lat = st.lat;
+            track.lng = st.lng;
+            track.s = st.s;
+            track.stopTarget = null;
+          }
+        }
       } else {
         const prevLat = track.lat;
         const prevLng = track.lng;
