@@ -78,6 +78,7 @@ class BusRadar {
     this.watchedRouteLastPolled = new Map(); // routeParentId -> lastPolledMs
     this.watchedRoutesList = [];
     this.lastWatchedRebuild = 0;
+    this.watchedPollTimestamps = [];
 
     // Metrics
     this.currentSweepStartTime = Date.now();
@@ -429,6 +430,39 @@ class BusRadar {
     this.recentErrorCount = 0;
   }
 
+  isRouteOutOfServiceForHour(rid, hour) {
+    const hs = this.routeHourlyStats.get(rid)?.[hour];
+    if (hs && hs.p >= 4 && (hs.bSum || hs.h || 0) === 0) {
+      const rInfo = routeStore.routes.get(rid);
+      const deps = rInfo?.routeNo ? gtfsLookup.getScheduledDepartures(rInfo.routeNo) : [];
+      if (deps && deps.length > 0) {
+        const hasNearbyDep = deps.some(t => {
+          const h = parseInt(String(t).split(':')[0], 10);
+          return Number.isFinite(h) && Math.abs(h - hour) <= 1;
+        });
+        if (!hasNearbyDep) return true;
+      } else if (hs.p >= 6) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getRouteTargetIntervalSec(rid, hour, now) {
+    const meta = this.routeLiveMeta.get(rid);
+    const liveCount = meta?.count || 0;
+    if (liveCount > 0) {
+      return Math.max(25, Math.min(45, 45 - Math.min(15, (liveCount - 1) * 3)));
+    }
+    if ((this.routeLastHitAt.get(rid) || 0) >= now - 7200000) {
+      return 90;
+    }
+    if (this.isRouteOutOfServiceForHour(rid, hour)) {
+      return 1800;
+    }
+    return 750;
+  }
+
   getNextRouteToPoll(workerId) {
     if (this.activeRoutes.length === 0) {
       this.initAdaptiveQueues();
@@ -437,27 +471,49 @@ class BusRadar {
     const now = Date.now();
     const hour = this.getIstHour();
 
-    // 1. Viewport-priority interest routes: refresh every 10s (capped at 30 routes = <=3 req/s)
-    if (this.watchedRoutesList.length > 0) {
-      const limit = Math.min(30, this.watchedRoutesList.length);
+    // Prune watched poll timestamps (60s window) to enforce <=25% budget share
+    const cut60 = now - 60000;
+    while (this.watchedPollTimestamps.length > 0 && this.watchedPollTimestamps[0] < cut60) {
+      this.watchedPollTimestamps.shift();
+    }
+    const recentTotalPolls = this.pollTimestamps.filter(ts => ts >= cut60).length || 1;
+    const watchedShareOk = this.watchedPollTimestamps.length < Math.max(2, Math.floor(recentTotalPolls * 0.25));
+
+    // Check if any live route is severely overdue (>= 1.5x its target interval)
+    let hasUrgentStaleLive = false;
+    for (const rid of this.liveRoutes) {
+      if (this.inFlightRoutes.has(rid)) continue;
+      const last = this.routeLastPolledAt.get(rid) || 0;
+      const secSince = last === 0 ? 900 : (now - last) / 1000;
+      const target = this.getRouteTargetIntervalSec(rid, hour, now);
+      if (secSince >= target * 1.5) {
+        hasUrgentStaleLive = true;
+        break;
+      }
+    }
+
+    // 1. Viewport-priority interest routes: capped at <=25% budget and yield to stale live routes
+    if (watchedShareOk && !hasUrgentStaleLive && this.watchedRoutesList.length > 0) {
+      const limit = Math.min(20, this.watchedRoutesList.length);
       for (let i = 0; i < limit; i++) {
         const rid = this.watchedRoutesList[i];
         if (this.inFlightRoutes.has(rid)) continue;
         const last = this.watchedRouteLastPolled.get(rid) || 0;
-        if (now - last >= 10000) {
+        if (now - last >= 15000) {
           this.watchedRouteLastPolled.set(rid, now);
           this.routeLastPolledAt.set(rid, now);
+          this.watchedPollTimestamps.push(now);
           return { routeId: rid, isCold: false, isWatched: true };
         }
       }
     }
 
-    // 2. Discovery reserve (35% of budget): ensure unpolled or >180s-stale routes are swept continuously
-    const forceDiscovery = (this.totalPollCount % 3 === 0);
-    // 3. Every 10th poll, check the oldest backed-off route at a low steady rate instead of skipping
-    const checkBackedOff = (this.totalPollCount % 10 === 0);
+    // 2. Discovery reserve (~10% of polls, timetable/hourly-aware)
+    const forceDiscovery = (this.totalPollCount % 10 === 0);
+    // 3. Every 10th poll, check the oldest backed-off route
+    const checkBackedOff = (this.totalPollCount % 10 === 5);
 
-    // 4. Single priority queue: (expectedBuses * secSinceLastPoll)
+    // 4. Adaptive staleness-ratio priority queue: (stalenessRatio * busWeight)
     let bestRid = null;
     let bestScore = -1;
     let fallbackRid = null;
@@ -477,19 +533,23 @@ class BusRadar {
       if (!checkBackedOff && backoffUntil > now) continue;
 
       const secSince = last === 0 ? 900 : Math.max(1, (now - last) / 1000);
-      if (secSince < 12) continue; // Prevent single-route hogging; watched viewport uses 10s
+      if (secSince < 12) continue;
 
       const meta = this.routeLiveMeta.get(rid);
       const liveCount = meta?.count || 0;
-      if (forceDiscovery && liveCount > 0 && secSince < 85) continue;
+      const targetSec = this.getRouteTargetIntervalSec(rid, hour, now);
 
+      if (forceDiscovery) {
+        if (liveCount > 0 && secSince < 90) continue;
+        if (targetSec >= 1800 && secSince < 1800) continue;
+      }
+
+      const stalenessRatio = secSince / targetSec;
       const hs = this.routeHourlyStats.get(rid)?.[hour];
-      const expectedBuses = hs && hs.p > 0 ? ((hs.bSum || hs.h) / hs.p) : 0.4;
-      const hitLast2h = (this.routeLastHitAt.get(rid) || 0) >= now - 7200000;
-      const urgency = (hitLast2h && secSince >= 80) ? 8.0 : 1.0;
-      const baseWeight = liveCount > 0 ? Math.max(liveCount, expectedBuses) : Math.max(0.35, expectedBuses);
-      const parkedMult = meta?.allParked ? 0.45 : 1.0;
-      const score = baseWeight * secSince * parkedMult * urgency;
+      const expectedBuses = hs && hs.p > 0 ? ((hs.bSum || hs.h) / hs.p) : 0.2;
+      const busWeight = liveCount > 0 ? (1 + liveCount * 0.5) : Math.max(0.15, expectedBuses * 0.5);
+      const parkedMult = meta?.allParked ? 0.35 : 1.0;
+      const score = stalenessRatio * busWeight * parkedMult;
 
       if (score > bestScore) {
         bestScore = score;
@@ -689,6 +749,7 @@ class BusRadar {
       const { routeId, isCold } = task;
       const t0 = performance.now();
       this.inFlightRoutes.add(routeId);
+      this.totalPollCount++;
 
       try {
         const details = await bmtc.getRouteDetails(routeId, 0, this.circuitState === 'HALF_OPEN' ? 0 : 1);
@@ -729,7 +790,6 @@ class BusRadar {
         }
         this.recordRouteHourlyPoll(routeId, count > 0, count);
         this.lastSuccessfulPoll = pollNow;
-        this.totalPollCount++;
 
         if (count > 0) {
           this.liveRoutes.add(routeId);
