@@ -10,6 +10,10 @@ import { roadMatcher } from './roadMatcher.js';
 import { parseBmtcTimestamp } from './timeUtils.js';
 import crypto from 'crypto';
 import zlib from 'zlib';
+import { monitorEventLoopDelay } from 'perf_hooks';
+
+const elMonitor = monitorEventLoopDelay({ resolution: 10 });
+elMonitor.enable();
 
 function haversineMeters(lat1, lng1, lat2, lng2) {
   const R = 6371000;
@@ -104,6 +108,9 @@ class BusRadar {
     this.routeLiveMeta = new Map(); // routeParentId -> { count, allParked, maxAgeSec }
     this.routeLastPolledAt = new Map();
     this.routePollIntervals = [];
+    this.newFixTimestamps = [];
+    this._cachedGzipBytes = 0;
+    this._cachedGzipAt = 0;
     this.parkedRoutesUntil = new Map();
     this.lastSuccessfulPoll = 0;
     this.snapshotTimestamp = 0;
@@ -1161,6 +1168,9 @@ class BusRadar {
 
         this.buses.set(id, busRecord);
         this.decisionCounts.accepted++;
+        if (isNewFix) {
+          this.newFixTimestamps.push(now);
+        }
         busesFoundOnRoute++;
       }
     };
@@ -1717,11 +1727,16 @@ class BusRadar {
         for (const s of this.funnel.plateRoutes.values()) {
           if (s.size >= 2) dupPlate2Routes++;
         }
-        const ageBuckets = { le2m: 0, le5m: 0, le30m: 0, le2h: 0, older: 0 };
+        const ageBuckets = { le60: 0, le120: 0, le300: 0, le1800: 0, gt1800: 0, le2m: 0, le5m: 0, le30m: 0, le2h: 0, older: 0 };
         const tpCounts = { tp1: 0, tp3: 0, other: 0 };
         let seenLast10m = 0;
         for (const b of this.buses.values()) {
           const a = Math.max(0, Math.floor((n - (b.fixTs || b.lastSeen)) / 1000));
+          if (a <= 60) ageBuckets.le60++;
+          else if (a <= 120) ageBuckets.le120++;
+          else if (a <= 300) ageBuckets.le300++;
+          else if (a <= 1800) ageBuckets.le1800++;
+          else ageBuckets.gt1800++;
           if (a <= 120) ageBuckets.le2m++;
           else if (a <= 300) ageBuckets.le5m++;
           else if (a <= 1800) ageBuckets.le30m++;
@@ -1754,7 +1769,25 @@ class BusRadar {
       cooldown60sAffectedCount: this.cooldown60sRoutes.size,
       routePollP50Sec: pct(rpSorted, 0.5),
       routePollP90Sec: pct(rpSorted, 0.9),
+      routePollP95Sec: pct(rpSorted, 0.95),
       routePollP99Sec: pct(rpSorted, 0.99),
+      eventLoopDelayMs: {
+        p50: Number((elMonitor.percentile(50) / 1e6).toFixed(2)),
+        p99: Number((elMonitor.percentile(99) / 1e6).toFixed(2))
+      },
+      newFixesPerSec: (() => {
+        const cut = Date.now() - 60000;
+        while (this.newFixTimestamps.length && this.newFixTimestamps[0] < cut) this.newFixTimestamps.shift();
+        return Number((this.newFixTimestamps.length / 60).toFixed(2));
+      })(),
+      apiBusesGzipBytes: (() => {
+        const t = Date.now();
+        if (t - this._cachedGzipAt > 5000 || !this._cachedGzipBytes) {
+          this._cachedGzipBytes = zlib.gzipSync(Buffer.from(JSON.stringify(compact))).length;
+          this._cachedGzipAt = t;
+        }
+        return this._cachedGzipBytes;
+      })(),
       httpStatusCounts: this.httpStatusCounts,
       storeSize: this.buses.size,
       offDutyHidden,
@@ -1852,7 +1885,7 @@ class BusRadar {
         dists.sort((a, b) => a - b);
         const roadDistP50M = dists.length ? dists[Math.floor(dists.length * 0.5)] : null;
         const roadDistP95M = dists.length ? dists[Math.floor(dists.length * 0.95)] : null;
-        return { ...rm, roadDistP50M, roadDistP95M };
+        return { ...rm, avgMsPerMatch: Number(((rm.avgCpuUsPerMatch || 0) / 1000).toFixed(3)), roadDistP50M, roadDistP95M };
       })(),
       latencyP50Ms: latMetrics.p50,
       latencyP95Ms: latMetrics.p95,

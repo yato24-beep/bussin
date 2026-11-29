@@ -83,7 +83,8 @@ try {
     statusLabel: document.getElementById('status-label')?.textContent?.trim() || '',
     delayedChip: document.getElementById('count-delayed')?.textContent?.trim() || '',
     parkedChip: document.getElementById('count-parked')?.textContent?.trim() || '',
-    tracks: window.radarMap?.interpolator?.busTracks?.size || 0
+    tracks: window.radarMap?.interpolator?.busTracks?.size || 0,
+    drawnBuses: window.radarMap?.declutterStats?.drawn || 0
   }));
 } finally {
   await browser.close();
@@ -107,7 +108,17 @@ console.log(JSON.stringify({
     currentRate: health?.currentRate,
     lastCleanRate: health?.lastCleanRate,
     emptyShare1m: health?.emptyShare1m,
-    circuitState: health?.circuitState
+    circuitState: health?.circuitState,
+    activeConcurrency: health?.activeConcurrency,
+    latencyP50Ms: health?.latencyP50Ms,
+    latencyP95Ms: health?.latencyP95Ms,
+    routePollP50Sec: health?.routePollP50Sec,
+    routePollP95Sec: health?.routePollP95Sec,
+    newFixesPerSec: health?.newFixesPerSec
+  },
+  perf: {
+    eventLoopDelayMs: health?.eventLoopDelayMs,
+    apiBusesGzipBytes: health?.apiBusesGzipBytes
   },
   fieldCoveragePct: { withDirPct, withNextStopPct, withEtaPct },
   roadMatchStats: health?.roadMatchStats,
