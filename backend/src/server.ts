@@ -380,6 +380,11 @@ async function boot() {
   geometryStore.load();
   await routeStore.init();
   busState.loadSnapshot();
+  if (!chaloAdapter.isConfigured()) {
+    console.warn('[Feed] CHALO_ACCESS_TOKEN or CHALO_USER_ID missing — running on BMTC-only polling (<=8 req/s cap).');
+  } else {
+    console.log('[Feed] Chalo primary feed configured.');
+  }
   scheduler.start();
 
   setInterval(() => busState.refreshStatesAndCleanup(), 10000);
