@@ -309,13 +309,13 @@ class BussinApp {
           this.syncUnifiedCounts(false);
         }
       },
-      onSwitchToBackup: async (reason = 'runtime_error') => {
+      onSwitchToBackup: async (reason = 'runtime_error', detail = '') => {
         if (typeof window !== 'undefined') window.mapProvider = 'maplibre';
         const backup = new RadarMap('map-container', {
           ...mapOpts,
           onBasemapChange: (name) => {
             if (typeof window === 'undefined' || window.mapProvider === 'maplibre') {
-              updateBasemapBadge(name, reason, mapOpts.onRetryGoogle);
+              updateBasemapBadge(name, reason, mapOpts.onRetryGoogle, detail);
             }
           }
         });

@@ -166,3 +166,7 @@ The client immediately uses this URL without needing to rebuild Vite!
 ## Deployment Notes (Instant Load)
 - A free Render instance spins down after inactivity and cold-starts slowly; a paid always-on instance is required for instant cold-start loads (`< 1 s`).
 - On server restart, `fleet_snapshot.json` is restored into `BusStateStore` with `isCached = 1` until fresh fixes arrive.
+
+## Testing & Google Maps Quota Protection
+- `npm test` runs the default Playwright/Node suite (`test_classifier`, `test_maps_fallback`, `test_click_cards`, `test_bus_icons_pixels`, `test_theme_toggle`, `test_load_time`) with `maps.googleapis.com` and `maps.gstatic.com` intercepted by `scripts/lib/googleMapsStub.mjs` so tests consume **zero** Google Maps API quota.
+- `npm run test:google-live` runs `scripts/test_google_live.mjs` (a single live Google Maps load) and is excluded from the default test suite.

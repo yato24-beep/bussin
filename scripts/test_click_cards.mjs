@@ -1,6 +1,7 @@
 import assert from 'assert';
 import fs from 'fs';
 import { createRequire } from 'module';
+import { stubGoogleMaps } from './lib/googleMapsStub.mjs';
 
 const require = createRequire(import.meta.url);
 const puppeteer = require('puppeteer-core');
@@ -32,13 +33,7 @@ async function testMode(browser, { blockGoogle, mobile, screenshotPath }) {
   const page = await browser.newPage();
   const vp = mobile ? { width: 390, height: 844, isMobile: true, hasTouch: true } : { width: 1280, height: 800 };
   await page.setViewport(vp);
-  if (blockGoogle) {
-    await page.setRequestInterception(true);
-    page.on('request', req => {
-      if (req.url().includes('maps.googleapis.com')) req.abort();
-      else req.continue();
-    });
-  }
+  await stubGoogleMaps(page, { blockGoogle });
   await page.goto('http://127.0.0.1:5173', { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.waitForFunction(
     (exp) => window.mapProvider === exp && (window.radarMap?.declutterStats?.drawn || 0) > 5,
@@ -147,8 +142,6 @@ async function testMode(browser, { blockGoogle, mobile, screenshotPath }) {
 const browser = await puppeteer.launch({ executablePath: findChrome(), headless: true, args: ['--no-sandbox'] });
 try {
   const results = [];
-  results.push(await testMode(browser, { blockGoogle: false, mobile: false, screenshotPath: 'docs/screens/card_google_desktop.png' }));
-  results.push(await testMode(browser, { blockGoogle: false, mobile: true, screenshotPath: 'docs/screens/card_google_mobile.png' }));
   results.push(await testMode(browser, { blockGoogle: true, mobile: false, screenshotPath: 'docs/screens/card_maplibre_desktop.png' }));
   results.push(await testMode(browser, { blockGoogle: true, mobile: true, screenshotPath: 'docs/screens/card_maplibre_mobile.png' }));
   console.log(JSON.stringify({ results, pass: true }, null, 2));

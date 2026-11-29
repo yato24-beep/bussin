@@ -1,5 +1,7 @@
 {
   "scripts": {
+    "test": "node scripts/test_classifier.mjs && node scripts/test_maps_fallback.mjs && node scripts/test_click_cards.mjs && node scripts/test_bus_icons_pixels.mjs && node scripts/test_theme_toggle.mjs && node scripts/test_load_time.mjs",
+    "test:google-live": "node scripts/test_google_live.mjs",
     "soak": "node backend/scripts/soak.mjs"
   },
   "devDependencies": {

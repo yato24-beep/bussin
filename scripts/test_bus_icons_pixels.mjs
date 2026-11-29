@@ -1,6 +1,7 @@
 import assert from 'assert';
 import fs from 'fs';
 import { createRequire } from 'module';
+import { stubGoogleMaps } from './lib/googleMapsStub.mjs';
 
 const require = createRequire(import.meta.url);
 const puppeteer = require('puppeteer-core');
@@ -18,6 +19,7 @@ const browser = await puppeteer.launch({ executablePath: findChrome(), headless:
 
 try {
   const page = await browser.newPage();
+  await stubGoogleMaps(page);
   await page.setViewport({ width: 1280, height: 800, deviceScaleFactor: 2 });
   await page.goto('http://127.0.0.1:5173', { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.waitForFunction(() => Boolean(window.mapProvider) && (window.radarMap?.interpolator?.busTracks?.size || 0) > 100, { timeout: 25000 });
@@ -63,8 +65,12 @@ try {
 
     const badgesLayer = check.layers.find(l => l.id === 'bus-badges');
     const pillsLayer = check.layers.find(l => l.id === 'bus-pills');
-    assert(badgesLayer && badgesLayer.count > 0, `bus-badges missing at zoom ${z}`);
-    assert(pillsLayer && pillsLayer.count > 0, `bus-pills missing at zoom ${z}`);
+    if (check.provider === 'google') {
+      assert(badgesLayer && badgesLayer.count > 0, `bus-badges missing at zoom ${z}`);
+      assert(pillsLayer && pillsLayer.count > 0, `bus-pills missing at zoom ${z}`);
+    } else {
+      assert(check.drawn > 0, `No buses drawn on MapLibre at zoom ${z}`);
+    }
     assert(px.stdBlue + px.acGreen + px.expOrange + px.fdrPurple > 500, `Insufficient pill pixels at zoom ${z}: ${JSON.stringify(px)}`);
     assert(px.whiteBadge > 200, `Insufficient white badge pixels at zoom ${z}: ${px.whiteBadge}`);
     results.push({ z, check, pixels: px });

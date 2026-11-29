@@ -78,30 +78,74 @@ export class GoogleMapAdapter {
     }
 
     let authFailed = false;
-    const recordFallback = (reason, detail = '') => {
-      const origin = typeof window !== 'undefined' ? window.location.origin : '';
-      if (typeof window !== 'undefined') {
-        window.__basemapDebug = { provider: 'maplibre', reason, detail, origin, ts: Date.now() };
+    let detectedErrorCode = '';
+    let detectedPlainMsg = '';
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+
+    const classifyGoogleMsg = (msg) => {
+      if (/OverQuotaMapError|daily quota|limit reached|Maps Demo Key/i.test(msg)) {
+        return {
+          code: 'OverQuotaMapError',
+          plain: 'Google Maps quota reached, using backup map'
+        };
       }
-      console.warn(`[GoogleMapAdapter] Fallback reason=${reason}${detail ? ` (${detail})` : ''} origin=${origin}`);
-      this.onFallbackRequired(reason, detail);
+      if (/RefererNotAllowedMapError/i.test(msg)) {
+        return {
+          code: 'RefererNotAllowedMapError',
+          plain: `Google Maps blocked origin ${origin} — add ${origin}/* in Google Cloud`
+        };
+      }
+      if (/BillingNotEnabledMapError/i.test(msg)) {
+        return {
+          code: 'BillingNotEnabledMapError',
+          plain: 'Google Maps billing not enabled, using backup map'
+        };
+      }
+      if (/ApiNotActivatedMapError/i.test(msg)) {
+        return {
+          code: 'ApiNotActivatedMapError',
+          plain: 'Maps JavaScript API not enabled, using backup map'
+        };
+      }
+      if (/InvalidKeyMapError/i.test(msg)) {
+        return {
+          code: 'InvalidKeyMapError',
+          plain: 'Google Maps API key invalid, using backup map'
+        };
+      }
+      return null;
+    };
+
+    const recordFallback = (reason, detail = '') => {
+      const code = detectedErrorCode || reason;
+      const plain = detectedPlainMsg || detail || reason;
+      if (typeof window !== 'undefined') {
+        window.__basemapDebug = { provider: 'maplibre', reason: code, detail: plain, origin, ts: Date.now() };
+      }
+      console.warn(`[GoogleMapAdapter] Fallback reason=${code} (${plain}) origin=${origin}`);
+      this.onFallbackRequired(code, plain);
     };
 
     window.gm_authFailure = () => {
       authFailed = true;
-      const origin = typeof window !== 'undefined' ? window.location.origin : '';
-      console.error(`[GoogleMapAdapter] gm_authFailure: Google Maps authentication/referrer check failed for origin "${origin}". If RefererNotAllowedMapError occurred, add "${origin}/*" to your API key's allowed HTTP referrers in Google Cloud Console.`);
-      recordFallback('gm_authFailure', `Auth/referrer failure for ${origin}`);
+      const code = detectedErrorCode || 'gm_authFailure';
+      const plain = detectedPlainMsg || `Google Maps authentication failed for ${origin}`;
+      console.error(`[GoogleMapAdapter] gm_authFailure (${code}): ${plain}`);
+      recordFallback(code, plain);
     };
 
     this._origConsoleError = console.error;
     console.error = (...args) => {
       const msg = args.map(a => String(a)).join(' ');
-      if (msg.includes('RefererNotAllowedMapError')) {
-        const origin = typeof window !== 'undefined' ? window.location.origin : '';
-        console.warn(`[GoogleMapAdapter] RefererNotAllowedMapError: add "${origin}/*" to your Google Maps API key HTTP referrer restrictions in Google Cloud Console.`);
+      const classified = classifyGoogleMsg(msg);
+      if (classified) {
+        detectedErrorCode = classified.code;
+        detectedPlainMsg = classified.plain;
         if (typeof window !== 'undefined') {
-          window.__basemapDebug = { provider: 'google', reason: 'RefererNotAllowedMapError', detail: `Add ${origin}/* to Google Cloud Console`, origin, ts: Date.now() };
+          window.__basemapDebug = { provider: 'google', reason: classified.code, detail: classified.plain, origin, ts: Date.now() };
+        }
+        if (classified.code === 'RefererNotAllowedMapError') {
+          console.warn(`[GoogleMapAdapter] RefererNotAllowedMapError: add "${origin}/*" to your Google Maps API key HTTP referrer restrictions in Google Cloud Console.`);
         }
       }
       return this._origConsoleError.apply(console, args);
