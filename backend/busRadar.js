@@ -1457,11 +1457,18 @@ class BusRadar {
     let parkedCount = 0;
     const delayedByType = { standard: 0, ac: 0, express: 0, feeder: 0 };
 
+    // B5: build dedupedByPlate map keeping the record with the newest fixTs (then emit)
+    const dedupedByPlate = new Map();
     for (const b of this.buses.values()) {
-      const ageSec = Math.max(0, Math.floor((now - (b.fixTs || b.lastSeen)) / 1000));
       const plateKey = String(b.plate || b.id).toUpperCase().trim();
-      if (seenPlates.has(plateKey)) continue; // Deduplicated by plate & vehicleId
-      seenPlates.add(plateKey);
+      const prev = dedupedByPlate.get(plateKey);
+      if (!prev || (b.fixTs || b.lastSeen || 0) > (prev.fixTs || prev.lastSeen || 0)) {
+        dedupedByPlate.set(plateKey, b);
+      }
+    }
+
+    for (const b of dedupedByPlate.values()) {
+      const ageSec = Math.max(0, Math.floor((now - (b.fixTs || b.lastSeen)) / 1000));
 
       const isParkedAge = ageSec > PARKED_AFTER_SEC;
       const isDelayed = !isParkedAge && (ageSec > LIVE_MAX_AGE_SEC);
