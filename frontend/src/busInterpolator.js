@@ -387,7 +387,7 @@ export class BusInterpolator {
           vTarget: Math.min(MAX_SPEED_MS, speedMs),
           fixTs: packetFixTs,
           lastFixReceivedTime: now,
-          predStartAt: ageSec <= 900 ? (now - Math.min(45000, ageSec * 50)) : (now - 125000),
+          predStartAt: ageSec <= 300 ? (now - Math.min(45000, ageSec * 150)) : (now - 125000),
           firstSeenAt: now,
           segIdx: 0,
           opacity: 1.0,
@@ -927,7 +927,7 @@ export class BusInterpolator {
               : (track.lastMovingSpeedMs && track.lastMovingSpeedMs > 0.2 ? track.lastMovingSpeedMs : 4.2))
           : 0;
         const drSpd = baseDrSpd * decay;
-        if (!track.isParkedAge && !track.isStopped && totalAge <= delayedMax && corridor && track.isSnapped && baseDrSpd > 0.2 && predElapsedSec <= 120) {
+        if (!track.isParkedAge && !track.isStopped && totalAge <= liveMax && corridor && track.isSnapped && baseDrSpd > 0.2 && predElapsedSec <= 120) {
           const origDr = track.drSpeedMs;
           track.drSpeedMs = baseDrSpd;
           const drPos = this.computeDeadReckonPos(track, corridor, effectiveElapsed, track.s);
