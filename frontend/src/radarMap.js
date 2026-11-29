@@ -1217,7 +1217,7 @@ export class RadarMap {
       }
     }
 
-    if (isFinite(minLng) && !this.isFollowingBus) {
+    if (isFinite(minLng) && !this.isFollowingBus && (!this.selectedBusId || (Array.isArray(liveBuses) && liveBuses.length > 0))) {
       this.map.fitBounds([[minLng, minLat], [maxLng, maxLat]], { padding: 84, duration: 500, maxZoom: 15 });
     }
 

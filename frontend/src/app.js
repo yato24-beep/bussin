@@ -732,17 +732,21 @@ class BussinApp {
           realSpeedKmH = Math.round((haversineM(f0.lat, f0.lng, f1.lat, f1.lng) / dtFix) * 3.6);
         }
       }
-      if (realSpeedKmH === null && Number.isFinite(b.speed) && b.speed >= 0 && buf.length >= 1) {
+      if (realSpeedKmH === null && Number.isFinite(b.speed) && b.speed > 0 && buf.length >= 1) {
         realSpeedKmH = Math.round(b.speed);
       }
-      const speedUnavailable = fixAgeSec > 90 || realSpeedKmH === null;
+      if ((realSpeedKmH === null || realSpeedKmH === 0) && track && !track.isStopped) {
+        const activeV = track.v > 0.3 ? track.v : (track.drSpeedMs > 0.3 ? track.drSpeedMs : (track.lastMovingSpeedMs > 0.3 ? track.lastMovingSpeedMs : 0));
+        if (activeV > 0.3) realSpeedKmH = Math.round(activeV * 3.6);
+      }
+      const speedUnavailable = fixAgeSec > (this.lastBackendCounts?.liveMaxAgeSec || 300) || realSpeedKmH === null;
       const speedKmh = speedUnavailable ? 0 : realSpeedKmH;
       const vMs = speedUnavailable ? 0 : (speedKmh / 3.6);
       const speedState = speedKmh >= 15 ? 'in transit' : (speedKmh >= 3 ? 'slow' : 'stopped');
       const compass = headingToCompass(track?.heading ?? b.heading ?? 0);
       const liveMaxAge = this.lastBackendCounts?.liveMaxAgeSec || this.lastBackendCounts?.liveThresholdSec || 300;
       const isDelayed = fixAgeSec > liveMaxAge;
-      const isStaleGps = fixAgeSec > 90;
+      const isStaleGps = fixAgeSec > liveMaxAge;
       const isStopped = !isStaleGps && (track?.isStopped || false);
       const isWaiting = !isStaleGps && !isStopped && Boolean(track?.isWaitingUpdate);
       const stoppedSec = track?.stoppedSince ? Math.max(0, Math.round((performance.now() - track.stoppedSince) / 1000)) : 0;
@@ -1082,33 +1086,50 @@ class BussinApp {
         if (first && (first.upStops?.length || first.downStops?.length)) return first;
         return api.getRouteDetails(rp).catch(() => first);
       };
-      const [busData, routeData] = await Promise.all([
-        api.getBusDetails(bus.id),
-        cachedRouteData ? Promise.resolve(cachedRouteData) : fetchRouteWithRetry(bus.routeParentId)
-      ]);
-      this._selectedBusDetails = { id: bus.id, data: busData };
-      if (routeData) {
-        this._selectedBusRouteData = routeData;
-        this._selectedBusRouteDataParentId = bus.routeParentId;
-        if (!this._routeDetailsCache) this._routeDetailsCache = new Map();
-        if (this._routeDetailsCache.size >= 200) {
-          this._routeDetailsCache.delete(this._routeDetailsCache.keys().next().value);
-        }
-        this._routeDetailsCache.set(bus.routeParentId, routeData);
-      }
-      if (this.selectedBus?.id === bus.id && this.currentTab === 'bus') {
-        const hasRouteLine = Array.isArray(routeData?.points) && routeData.points.length >= 2;
-        if (!hasRouteLine && (busData?.points?.length >= 2 || busData?.stops?.length >= 2)) {
-          const fallbackPts = (busData.points && busData.points.length >= 2)
-            ? busData.points
-            : busData.stops.map(s => [s.lat, s.lng]).filter(p => Number.isFinite(p[0]) && Number.isFinite(p[1]));
-          if (fallbackPts.length >= 2) {
-            const catColor = bus.typeClass === 'express' ? '#EA580C' : (bus.typeClass === 'ac' ? '#15803D' : (bus.typeClass === 'feeder' ? '#7C3AED' : '#2563EB'));
-            this.map.showRoutePath(bus.route || busData.routeNo, fallbackPts, busData.stops || [], catColor);
+      let resolvedBusData = cachedBusData;
+      let resolvedRouteData = cachedRouteData;
+
+      const routePromise = (cachedRouteData ? Promise.resolve(cachedRouteData) : fetchRouteWithRetry(bus.routeParentId))
+        .then(routeData => {
+          if (!routeData) return null;
+          resolvedRouteData = routeData;
+          this._selectedBusRouteData = routeData;
+          this._selectedBusRouteDataParentId = bus.routeParentId;
+          if (!this._routeDetailsCache) this._routeDetailsCache = new Map();
+          if (this._routeDetailsCache.size >= 200) {
+            this._routeDetailsCache.delete(this._routeDetailsCache.keys().next().value);
           }
-        }
-        patchCard(busData, routeData, false);
-      }
+          this._routeDetailsCache.set(bus.routeParentId, routeData);
+          if (this.selectedBus?.id === bus.id && this.currentTab === 'bus') {
+            patchCard(resolvedBusData, resolvedRouteData, false);
+          }
+          return routeData;
+        })
+        .catch(() => null);
+
+      const busPromise = api.getBusDetails(bus.id)
+        .then(busData => {
+          if (!busData) return null;
+          resolvedBusData = busData;
+          this._selectedBusDetails = { id: bus.id, data: busData };
+          if (this.selectedBus?.id === bus.id && this.currentTab === 'bus') {
+            const hasRouteLine = Array.isArray(resolvedRouteData?.points) && resolvedRouteData.points.length >= 2;
+            if (!hasRouteLine && (busData?.points?.length >= 2 || busData?.stops?.length >= 2)) {
+              const fallbackPts = (busData.points && busData.points.length >= 2)
+                ? busData.points
+                : busData.stops.map(s => [s.lat, s.lng]).filter(p => Number.isFinite(p[0]) && Number.isFinite(p[1]));
+              if (fallbackPts.length >= 2) {
+                const catColor = bus.typeClass === 'express' ? '#EA580C' : (bus.typeClass === 'ac' ? '#15803D' : (bus.typeClass === 'feeder' ? '#7C3AED' : '#2563EB'));
+                this.map.showRoutePath(bus.route || busData.routeNo, fallbackPts, busData.stops || [], catColor);
+              }
+            }
+            patchCard(resolvedBusData, resolvedRouteData, false);
+          }
+          return busData;
+        })
+        .catch(() => null);
+
+      await Promise.all([routePromise, busPromise]);
     } catch {}
   }
 
