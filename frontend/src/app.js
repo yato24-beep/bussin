@@ -1373,7 +1373,7 @@ class BussinApp {
         if (this.map?.interpolator && data.counts?.liveThresholdSec) {
           this.map.interpolator.liveThresholdSec = data.counts.liveThresholdSec;
         }
-        this.map.updateBuses(data.buses, this.activeFilter, data.dropped || [], data.serverTs || data.ts, isCached);
+        this.map.updateBuses(data.buses, this.activeFilter, data.dropped || [], data.serverTs || data.ts, isCached, Boolean(data.isPartial));
         this.syncUnifiedCounts(false);
         this.prefetchInViewRoutes();
         if (this.drawerOpen && this.currentTab === 'routes' && !this.selectedRoute) {

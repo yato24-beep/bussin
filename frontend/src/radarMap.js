@@ -1048,10 +1048,10 @@ export class RadarMap {
     this.interpolator.setSelectedBus(id, this.selectedRouteNo);
   }
 
-  updateBuses(busesArray, filter = 'all', dropped = [], serverTs = null, isCached = false) {
+  updateBuses(busesArray, filter = 'all', dropped = [], serverTs = null, isCached = false, isPartial = false) {
     this.activeFilter = filter;
     this.interpolator.setFilter(filter);
-    this.interpolator.updateTelemetry(busesArray, dropped, serverTs, isCached);
+    this.interpolator.updateTelemetry(busesArray, dropped, serverTs, isCached, isPartial);
 
     this.activeBusMetadata.clear();
     if (Array.isArray(busesArray)) {

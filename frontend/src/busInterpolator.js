@@ -266,7 +266,7 @@ export class BusInterpolator {
     return null;
   }
 
-  updateTelemetry(busesArray, droppedIds = [], serverTs = null, isCached = false) {
+  updateTelemetry(busesArray, droppedIds = [], serverTs = null, isCached = false, isPartial = false) {
     const now = performance.now();
     const srvNow = serverTs || Date.now();
     this.isCachedMode = !!isCached;
@@ -278,10 +278,12 @@ export class BusInterpolator {
     }
 
     if (!Array.isArray(busesArray)) return;
+    const seenIds = new Set();
 
     for (let i = 0; i < busesArray.length; i++) {
       const b = busesArray[i];
       const id = b[0];
+      seenIds.add(id);
       const plate = b[1];
       const route = b[2];
       const newLat = b[3];
@@ -650,6 +652,19 @@ export class BusInterpolator {
 
       if (routeParentId && isSnapped && !this.routeGeoms.has(routeParentId)) {
         this.ensureRouteGeom(routeParentId);
+      }
+    }
+
+    // F2: prune ghosts not in full snapshot and tracks older than PARKED_AFTER_SEC + 120s margin
+    const maxRetainSec = (this.parkedAfterSec || 1800) + 120;
+    for (const [tid, tr] of this.busTracks.entries()) {
+      if (!isPartial && !seenIds.has(tid)) {
+        this.busTracks.delete(tid);
+        continue;
+      }
+      const age = (tr.ageSec || 0) + (now - (tr.lastFixReceivedTime || now)) / 1000;
+      if (age > maxRetainSec) {
+        this.busTracks.delete(tid);
       }
     }
   }
