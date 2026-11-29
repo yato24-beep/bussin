@@ -449,7 +449,9 @@ class BussinApp {
     });
 
     document.getElementById('btn-manual-refresh').addEventListener('click', () => {
-      this.fetchAndRenderBuses();
+      api.lastETag = null;
+      this.reportViewportToBackend();
+      this.fetchAndRenderBuses(true);
     });
 
     const zoomOutFilterBtn = document.getElementById('btn-filter-zoom-out');
@@ -1496,11 +1498,13 @@ class BussinApp {
     }
   }
 
-  async fetchAndRenderBuses() {
+  async fetchAndRenderBuses(manualRefresh = false) {
     if (this._isFetchingBuses) return;
     this._isFetchingBuses = true;
+    const refBtn = document.getElementById('btn-manual-refresh');
+    if (manualRefresh && refBtn) refBtn.style.opacity = '0.5';
     try {
-      const bbox = this.map ? this.map.getBBoxString() : null;
+      const bbox = manualRefresh ? null : (this.map ? this.map.getBBoxString() : null);
       const zoom = this.map?.map ? this.map.map.getZoom() : null;
       const selectedRoute = this.selectedRoute?.routeParentId || this.selectedBus?.routeParentId || null;
       const data = await api.fetchBuses(bbox, null, zoom, selectedRoute);
@@ -1569,9 +1573,13 @@ class BussinApp {
       }
 
       this._isFetchingBuses = false;
-      this.scheduleNextPoll(3000);
+      if (refBtn) refBtn.style.opacity = '';
+      if (!api.activeEventSource) {
+        this.scheduleNextPoll(3000);
+      }
     } catch (err) {
       this._isFetchingBuses = false;
+      if (refBtn) refBtn.style.opacity = '';
       if (err?.name === 'AbortError') return;
       this.errorState = err.type || 'backend_unreachable';
       this.pollFailureCount = (this.pollFailureCount || 0) + 1;
