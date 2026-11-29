@@ -36,9 +36,9 @@ export const CONFIG = {
 
   // Single source of truth for bus freshness states
   LIVE_MAX_AGE_SEC: 300,
-  DELAYED_MAX_AGE_SEC: 1800,
-  PARKED_AFTER_SEC: 1800,
-  STORE_RETENTION_SEC: 3600,
+  DELAYED_MAX_AGE_SEC: 600,
+  PARKED_AFTER_SEC: 600,
+  STORE_RETENTION_SEC: 1200,
 
   // Render memory & SSE limits
   MAX_RSS_MB: parseInt(process.env.MAX_RSS_MB || '380', 10),

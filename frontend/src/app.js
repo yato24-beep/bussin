@@ -309,6 +309,7 @@ class BussinApp {
       this._viewportTimer = setInterval(() => {
         if (typeof document === 'undefined' || !document.hidden) {
           this.reportViewportToBackend();
+          this.prefetchInViewRoutes();
         }
       }, 15000);
     }

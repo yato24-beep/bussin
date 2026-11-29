@@ -177,7 +177,7 @@ export class MinHeapScheduler {
         const rid = busState.routeParentId[s];
         if (rid) this.viewerRoutes.add(rid);
       }
-      const corridorRoutes = geometryStore.findRoutesInBbox(b.minLng - pad, b.minLat - pad, b.maxLng + pad, b.maxLat + pad, 100);
+      const corridorRoutes = geometryStore.findRoutesInBbox(b.minLng - pad, b.minLat - pad, b.maxLng + pad, b.maxLat + pad, 200);
       for (const rid of corridorRoutes) {
         this.viewerRoutes.add(rid);
       }
@@ -415,9 +415,9 @@ export class MinHeapScheduler {
         await new Promise(r => setTimeout(r, 200));
         continue;
       }
-      // Discovery <= 10%: if item is 'dead', skip 90% of the time unless overdue > 30 min
-      if (item.tier === 'dead' && (this.totalPolls % 10 !== 0) && (now - item.dueAt < 1800000)) {
-        this.upsert(item.routeId, now + 900000, 'dead');
+      // Discovery <= ~16%: keep ~84% of 8 req/s budget for active viewer & live routes
+      if ((item.tier === 'scheduled' || item.tier === 'dead') && (this.totalPolls % 6 !== 0) && (now - item.dueAt < 600000)) {
+        this.upsert(item.routeId, now + (item.tier === 'dead' ? 900000 : 120000), item.tier);
         continue;
       }
       await this.pollRouteNow(item.routeId);
