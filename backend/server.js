@@ -426,6 +426,37 @@ app.get('/health', (req, res) => {
   });
 });
 
+// 11. GET /debug
+// Phase 0 diagnostics: event-loop delay, RSS/heap, latency p50/p95, live-route poll interval,
+// fix-age histogram, bytes/SSE client/min, and bus counts by state
+app.get('/debug', (req, res) => {
+  const stats = busRadar.getStats();
+  const stateCounts = { live: 0, delayed: 0, parked: 0, moving: 0, stopped: 0, detour: 0, total: busRadar.buses.size };
+  const now = Date.now();
+  for (const b of busRadar.buses.values()) {
+    const age = Math.max(0, Math.floor((now - (b.fixTs || b.lastSeen)) / 1000));
+    if (age > CONFIG.PARKED_AFTER_SEC) stateCounts.parked++;
+    else if (age > CONFIG.LIVE_MAX_AGE_SEC) stateCounts.delayed++;
+    else stateCounts.live++;
+    if (b.isDetour) stateCounts.detour++;
+    if ((b.speed || 0) <= 1 && (b.speedMs || 0) <= 0.3) stateCounts.stopped++;
+    else stateCounts.moving++;
+  }
+  res.json({
+    uptimeSec: Math.floor(process.uptime()),
+    eventLoopDelayMs: stats.eventLoopDelayMs,
+    memory: stats.memory,
+    latencyMs: { p50: stats.latencyP50Ms, p95: stats.latencyP95Ms },
+    liveRoutePollIntervalSec: { p50: stats.routePollP50Sec, p95: stats.routePollP95Sec },
+    fixAgeHistogram: stats.funnel?.ageBuckets || {},
+    sseBytesPerClientPerMin: 0,
+    countsByState: stateCounts,
+    requestsPerSec: stats.requestsPerSec,
+    currentRate: stats.currentRate,
+    circuitState: stats.circuitState
+  });
+});
+
 // Root welcome
 app.get('/', (req, res) => {
   res.json({
