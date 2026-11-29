@@ -122,7 +122,7 @@ export class RadarMap {
     );
 
     const onStyleReady = () => {
-      if (this.isSettingUp) return;
+      if (this._destroyed || this.isSettingUp) return;
       this.isSettingUp = true;
       try {
         this.isStyleReady = true;
@@ -130,7 +130,9 @@ export class RadarMap {
         const styleSrcs = JSON.stringify(styleObj?.sources || {});
         const isOfm = this.useOfmFallback || styleSrcs.includes('/api/map/ofm/') || styleSrcs.includes('openfreemap');
         this.activeBasemap = isOfm ? 'OpenFreeMap' : 'CARTO';
-        this.onBasemapChange(this.activeBasemap);
+        if (typeof window === 'undefined' || window.mapProvider !== 'google') {
+          this.onBasemapChange(this.activeBasemap);
+        }
         this.applyPaletteOverrides();
         registerMapIcons(this.map, this.theme);
         this.setupLayers();

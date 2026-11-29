@@ -98,6 +98,12 @@ class BussinApp {
 
     this.startPolling();
     this.startStatusClock();
+    if (this.debugMode) {
+      fetch('/debug').then(r => r.json()).then(d => {
+        const el = document.getElementById('dbg-chalo-banner');
+        if (el && d && d.chaloConfigured === false) el.style.display = 'inline-block';
+      }).catch(() => {});
+    }
   }
 
   loadSavedFilter() {
@@ -270,6 +276,7 @@ class BussinApp {
           <span>poll: <span class="debug-val" id="dbg-pollbytes">0KB</span></span>
           <span>&bull;</span>
           <span>last fix age p50/p95: <span class="debug-val" id="dbg-fixp50">0s</span> / <span class="debug-val" id="dbg-fixp95">0s</span></span>
+          <span id="dbg-chalo-banner" style="display:none;margin-left:8px;padding:1px 6px;border-radius:4px;background:#78350F;color:#FDE68A;font-size:10px;font-weight:700;">BMTC-only (CHALO_* missing)</span>
           <button id="dbg-export-csv" style="margin-left:8px;padding:2px 8px;border-radius:4px;border:1px solid #555;background:#222;color:#fff;font-size:11px;cursor:pointer;">Export Viewport CSV</button>
         </div>
       ` : ''}
@@ -296,15 +303,21 @@ class BussinApp {
           window.radarMap = map;
           window.mapProvider = provider;
         }
+        if (provider === 'google') updateBasemapBadge('Google', '', mapOpts.onRetryGoogle);
         if (this.currentBuses?.length) {
           this.map.updateBuses(this.currentBuses, this.activeFilter, [], null, this.radarStatus === 'cached');
           this.syncUnifiedCounts(false);
         }
       },
       onSwitchToBackup: async (reason = 'runtime_error') => {
+        if (typeof window !== 'undefined') window.mapProvider = 'maplibre';
         const backup = new RadarMap('map-container', {
           ...mapOpts,
-          onBasemapChange: (name) => updateBasemapBadge(name, reason, mapOpts.onRetryGoogle)
+          onBasemapChange: (name) => {
+            if (typeof window === 'undefined' || window.mapProvider === 'maplibre') {
+              updateBasemapBadge(name, reason, mapOpts.onRetryGoogle);
+            }
+          }
         });
         await backup.init();
         this.map = backup;
@@ -499,6 +512,9 @@ class BussinApp {
       this._mapOpts.onRetryGoogle();
     } else if (this.map) {
       this.map.setTheme(this.theme);
+      if (typeof window !== 'undefined' && window.mapProvider === 'google') {
+        updateBasemapBadge('Google', '', this._mapOpts?.onRetryGoogle);
+      }
     }
   }
 

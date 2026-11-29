@@ -588,7 +588,8 @@ function buildDiagnostics() {
     pollCount: scheduler.totalPolls,
     errorCount: scheduler.errorCount,
     sourceHealth: busState.arbiter.getHealth(),
-    chaloConfigured: chaloAdapter.isConfigured()
+    chaloConfigured: chaloAdapter.isConfigured(),
+    chaloWarning: chaloAdapter.isConfigured() ? null : 'CHALO_ACCESS_TOKEN or CHALO_USER_ID missing — running on BMTC-only polling (<=8 req/s cap).'
   };
 }
 
