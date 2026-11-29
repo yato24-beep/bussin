@@ -32,6 +32,10 @@ export const CONFIG = {
   BMTC_BASE_URL: process.env.BMTC_BASE_URL || 'https://bmtcmobileapi.karnataka.gov.in/WebAPI',
   POLLER_CONCURRENCY: parseInt(process.env.POLLER_CONCURRENCY || '8', 10),
   POLLER_MAX_REQ_PER_SEC: parseInt(process.env.POLLER_MAX_REQ_PER_SEC || '8', 10),
+  LIVE_MAX_AGE_SEC: 300,
+  DELAYED_MAX_AGE_SEC: 1800,
+  PARKED_AFTER_SEC: 1800,
+  STORE_RETENTION_SEC: 3600,
   BUS_TTL_MS: 300 * 1000, // 5 minutes TTL
   ROUTES_CACHE_FILE: path.join(__dirname, 'data', 'routes_cache.json'),
   STOPS_CACHE_FILE: path.join(__dirname, 'data', 'stops_cache.json'),

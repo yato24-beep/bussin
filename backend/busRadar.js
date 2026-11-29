@@ -1316,7 +1316,8 @@ class BusRadar {
     const subCounts = { all: 0, exp: 0, ring: 0, g: 0, kbs: 0 };
     const rpSorted = this.routePollIntervals.length ? [...this.routePollIntervals].sort((a, b) => a - b) : [];
     const rp95 = rpSorted.length ? rpSorted[Math.min(rpSorted.length - 1, Math.floor(rpSorted.length * 0.95))] : 120;
-    const LIVE_AGE_SEC = 300;
+    const LIVE_MAX_AGE_SEC = CONFIG.LIVE_MAX_AGE_SEC;
+    const PARKED_AFTER_SEC = CONFIG.PARKED_AFTER_SEC;
     let live5mCount = 0;
     let delayedCount = 0;
     let parkedCount = 0;
@@ -1328,8 +1329,8 @@ class BusRadar {
       if (seenPlates.has(plateKey)) continue; // Deduplicated by plate & vehicleId
       seenPlates.add(plateKey);
 
-      const isParkedAge = ageSec > 1800;
-      const isDelayed = !isParkedAge && (ageSec > LIVE_AGE_SEC);
+      const isParkedAge = ageSec > PARKED_AFTER_SEC;
+      const isDelayed = !isParkedAge && (ageSec > LIVE_MAX_AGE_SEC);
       const tc = b.typeClass || 'standard';
 
       if (isParkedAge) {
@@ -1393,7 +1394,7 @@ class BusRadar {
         b.lowConfidence ? 1 : 0,
         b.matchedPath || null,
         b.roadDistM ?? 999,
-        ageSec > 1800 ? 1 : 0
+        ageSec > PARKED_AFTER_SEC ? 1 : 0
       ]);
     }
 
@@ -1434,7 +1435,10 @@ class BusRadar {
         delayed: delayedCount,
         parked: parkedCount,
         stale: status !== 'live' && status !== 'warming',
-        liveThresholdSec: LIVE_AGE_SEC,
+        liveThresholdSec: LIVE_MAX_AGE_SEC,
+        liveMaxAgeSec: CONFIG.LIVE_MAX_AGE_SEC,
+        delayedMaxAgeSec: CONFIG.DELAYED_MAX_AGE_SEC,
+        parkedAfterSec: CONFIG.PARKED_AFTER_SEC,
         standard: standardCount,
         ac: acCount,
         express: expressCount,
