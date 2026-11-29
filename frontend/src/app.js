@@ -1684,14 +1684,23 @@ class BussinApp {
     });
     if (!es) {
       this.fetchAndRenderBuses();
-    } else if (!this._sseWatchdog) {
-      this._sseWatchdog = setInterval(() => {
-        if (typeof document !== 'undefined' && document.hidden) return;
-        if (this._lastSseAt && Date.now() - this._lastSseAt > 15000) {
-          this._lastSseAt = Date.now();
-          this.startStreamOrPoll();
-        }
-      }, 8000);
+    } else {
+      if (!this._autoRefreshTimer) {
+        this._autoRefreshTimer = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return;
+          this.reportViewportToBackend();
+          this.fetchAndRenderBuses(true);
+        }, 5000);
+      }
+      if (!this._sseWatchdog) {
+        this._sseWatchdog = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return;
+          if (this._lastSseAt && Date.now() - this._lastSseAt > 15000) {
+            this._lastSseAt = Date.now();
+            this.startStreamOrPoll();
+          }
+        }, 8000);
+      }
     }
   }
 
@@ -1699,6 +1708,10 @@ class BussinApp {
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this._autoRefreshTimer) {
+      clearInterval(this._autoRefreshTimer);
+      this._autoRefreshTimer = null;
     }
     api.closeStream();
     api.abortBusesRequest();
