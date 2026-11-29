@@ -708,7 +708,7 @@ export class RadarMap {
   renderLastOverlay(trailGeoJson = null, now = performance.now()) {
     if (!this.isStyleReady || !this.map || !this.lastRawGeoJson) return;
     const zoom = this.map.getZoom();
-    if (zoom < 10.5) {
+    if (zoom < 9.5) {
       if (now - this.lastDeclutterTime >= 250 || !this.cachedDeclutteredGeoJson) {
         this.lastDeclutterTime = now;
         this.cachedDeclutteredGeoJson = this.declutterGeoJson(this.lastRawGeoJson);
@@ -752,7 +752,7 @@ export class RadarMap {
     const zoom = this.map.getZoom();
     const hitBoxes = [];
 
-    if (zoom < 10.5) {
+    if (zoom < 9.5) {
       for (const f of features) {
         const live = this.liveFeatureById.get(f.properties.id) || f;
         const [lng, lat] = live.geometry.coordinates;
@@ -774,7 +774,7 @@ export class RadarMap {
       return;
     }
 
-    const badgeScale = zoom < 13 ? (0.85 + ((zoom - 10.5) / 2.5) * 0.15) : Math.min(1.08, 1 + ((zoom - 13) / 3) * 0.08);
+    const badgeScale = zoom < 13 ? (0.85 + ((zoom - 9.5) / 3.5) * 0.15) : Math.min(1.08, 1 + ((zoom - 13) / 3) * 0.08);
     const badgeDrawSize = 28 * badgeScale;
     const halfBadge = badgeDrawSize / 2;
     const b = this.map.getBounds();
@@ -863,7 +863,7 @@ export class RadarMap {
     inViewFeatures.sort((a, b) => (b.properties.sortKey || 0) - (a.properties.sortKey || 0));
 
     // Below z10.5, dots layer is active instead of pills
-    if (zoom < 10.5) {
+    if (zoom < 9.5) {
       this.declutterStats = {
         inView: inViewCount,
         drawn: inViewCount,

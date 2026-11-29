@@ -234,7 +234,7 @@ export class GoogleMapAdapter {
       this.onBusClick(primary);
     };
 
-    if (zoom < 11) {
+    if (zoom < 9.5) {
       layers.push(new ScatterplotLayer({
         id: 'bus-dots',
         data: inView,
