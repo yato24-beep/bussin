@@ -756,7 +756,7 @@ class BussinApp {
       const isDelayed = fixAgeSec > liveMaxAge;
       const isStaleGps = fixAgeSec > liveMaxAge;
       const isStopped = !isStaleGps && (track?.isStopped || false);
-      const isWaiting = !isStaleGps && !isStopped && Boolean(track?.isWaitingUpdate);
+      const isWaiting = !isStaleGps && !isStopped && (Boolean(track?.isWaitingUpdate) || fixAgeSec > 120);
       const stoppedSec = track?.stoppedSince ? Math.max(0, Math.round((performance.now() - track.stoppedSince) / 1000)) : 0;
       const stoppedDurStr = stoppedSec >= 60 ? `${Math.round(stoppedSec / 60)}m` : `${stoppedSec}s`;
 
@@ -1647,7 +1647,9 @@ class BussinApp {
   startStreamOrPoll() {
     const selectedRoute = this.selectedRoute?.routeParentId || this.selectedBus?.routeParentId || null;
     let sseErrors = 0;
+    this._lastSseAt = Date.now();
     const handlePayload = (data) => {
+      this._lastSseAt = Date.now();
       if (!data || !Array.isArray(data.buses)) return;
       this.errorState = null;
       this.pollFailureCount = 0;
@@ -1674,6 +1676,14 @@ class BussinApp {
     });
     if (!es) {
       this.fetchAndRenderBuses();
+    } else if (!this._sseWatchdog) {
+      this._sseWatchdog = setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (this._lastSseAt && Date.now() - this._lastSseAt > 15000) {
+          this._lastSseAt = Date.now();
+          this.startStreamOrPoll();
+        }
+      }, 8000);
     }
   }
 

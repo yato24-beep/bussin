@@ -461,8 +461,21 @@ export class BusInterpolator {
         const dtFixSec = Math.max(1, (packetFixTs - track.fixTs) / 1000);
         const jumpM = haversineMeters(track.rawLat, track.rawLng, newLat, newLng);
 
-        // Noise rule: reject >90 km/h (25 m/s) or >500m jump without plausible interval
-        if ((jumpM / dtFixSec > 25) || (jumpM > 500 && dtFixSec < 25)) {
+        // Backend already runs 2-fix pendingJump confirmation; if a large jump arrives, accept & respawn cleanly instead of dropping future updates
+        if ((jumpM / dtFixSec > 30) || (jumpM > 800 && dtFixSec < 25)) {
+          track.lat = newLat;
+          track.lng = newLng;
+          track.rawLat = newLat;
+          track.rawLng = newLng;
+          track.s = packetS;
+          track.rawS = packetS;
+          track.fixTs = packetFixTs;
+          track.predStartAt = now;
+          track.interpFixMonoT = fixMonoT;
+          track.lastFixReceivedTime = now;
+          track.respawnFadeAt = now;
+          track.isRespawnFrame = true;
+          track.fixBuffer = [{ t: fixMonoT, receivedAt: now, ts: packetFixTs, lat: newLat, lng: newLng, s: packetS, direction, speedKmH, isSnapped }];
           continue;
         }
 
