@@ -278,7 +278,8 @@ export class GoogleMapAdapter {
         return '';
       };
 
-      // Pre-populate atlas synchronously for all in-view buses
+      // Pre-populate atlas synchronously and sort so selected/route-match buses render on top
+      inView.sort((a, b) => (a.properties.isSelected ? 1 : 0) - (b.properties.isSelected ? 1 : 0));
       const scale = 256 * Math.pow(2, zoom);
       const pillCandidates = [];
       for (let i = 0; i < inView.length; i++) {

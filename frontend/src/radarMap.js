@@ -801,21 +801,11 @@ export class RadarMap {
       // 1. Draw rotated 28px heading badge
       const badgeEntry = getBadgeCanvas(sc, this.theme, suffix);
       const badgeCanvas = badgeEntry?.canvas || badgeEntry;
-      const isWaiting = Boolean(live.properties.isWaitingUpdate ?? p.isWaitingUpdate);
       ctx.save();
       ctx.globalAlpha = live.properties.opacity ?? p.opacity ?? 1;
       ctx.translate(pt.x, pt.y);
       ctx.rotate((heading * Math.PI) / 180);
       ctx.drawImage(badgeCanvas, -halfBadge, -halfBadge, badgeDrawSize, badgeDrawSize);
-      if (isWaiting) {
-        ctx.beginPath();
-        ctx.setLineDash([3, 3]);
-        ctx.arc(0, 0, halfBadge + 1.5, 0, Math.PI * 2);
-        ctx.strokeStyle = this.theme === 'dark' ? 'rgba(226,232,240,0.65)' : 'rgba(71,85,105,0.65)';
-        ctx.lineWidth = 1.25;
-        ctx.stroke();
-        ctx.setLineDash([]);
-      }
       ctx.restore();
 
       // 2. Draw pre-rendered route pill glued to arrow at fixed [18, 0] offset

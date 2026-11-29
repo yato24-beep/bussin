@@ -53,17 +53,19 @@ function drawHeadingBadge(serviceClass = 'standard', theme = 'light', isSelected
   ctx.clearRect(0, 0, size, size);
 
   const cfg = CATEGORY_COLORS[serviceClass] || CATEGORY_COLORS.standard;
-  if (isDimmed) ctx.globalAlpha = 0.35;
-  else if (isUnverified) ctx.globalAlpha = 0.82;
+  if (isDimmed) ctx.globalAlpha = 0.65;
+  else if (isUnverified) ctx.globalAlpha = 0.85;
 
   const cx = size / 2;
   const cy = size / 2;
   const radius = isSelected ? 27 : 24;
 
   ctx.save();
-  ctx.shadowColor = 'rgba(0, 0, 0, 0.28)';
-  ctx.shadowBlur = 4;
-  ctx.shadowOffsetY = 1.5;
+  if (!isDimmed) {
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.24)';
+    ctx.shadowBlur = 2;
+    ctx.shadowOffsetY = 1;
+  }
   ctx.beginPath();
   ctx.arc(cx, cy, radius, 0, Math.PI * 2);
   ctx.fillStyle = '#FFFFFF';
@@ -199,8 +201,8 @@ export function getPillCanvas(label, serviceClass = 'standard', theme = 'light',
   ctx.clearRect(0, 0, w2x, h2x);
 
   const cfg = CATEGORY_COLORS[serviceClass] || CATEGORY_COLORS.standard;
-  if (isDimmed) ctx.globalAlpha = 0.35;
-  else if (isUnverified) ctx.globalAlpha = 0.82;
+  if (isDimmed) ctx.globalAlpha = 0.65;
+  else if (isUnverified) ctx.globalAlpha = 0.85;
 
   const pad = 2;
   const bw = w2x - pad * 2;
@@ -208,9 +210,11 @@ export function getPillCanvas(label, serviceClass = 'standard', theme = 'light',
   const r = bh / 2;
 
   ctx.save();
-  ctx.shadowColor = 'rgba(0, 0, 0, 0.22)';
-  ctx.shadowBlur = 4;
-  ctx.shadowOffsetY = 1;
+  if (!isDimmed) {
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.2)';
+    ctx.shadowBlur = 2;
+    ctx.shadowOffsetY = 1;
+  }
   ctx.beginPath();
   ctx.roundRect(pad, pad, bw, bh, r);
   ctx.fillStyle = cfg.fill;

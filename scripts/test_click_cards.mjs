@@ -91,6 +91,17 @@ async function testMode(browser, { blockGoogle, mobile, screenshotPath }) {
   }));
   assert(cardInfo.open && cardInfo.routeBadge.length > 0, `Bus card failed to open: ${JSON.stringify(cardInfo)}`);
 
+  // Assert non-selected buses keep opacity >= 0.6 (no blur/dimming of map)
+  const minNonSelectedOpacity = await page.evaluate(() => {
+    let minOp = 1;
+    for (const tr of window.radarMap.interpolator.busTracks.values()) {
+      if (tr.isParkedAge || (tr.ageSec || 0) > 1800) continue;
+      if (Number.isFinite(tr.opacity) && tr.opacity < minOp) minOp = tr.opacity;
+    }
+    return minOp;
+  });
+  assert(minNonSelectedOpacity >= 0.6, `Non-selected bus opacity dropped below 0.6: ${minNonSelectedOpacity}`);
+
   // Theme toggle while card is open must keep card open
   if (!blockGoogle && !mobile) {
     await page.click('#rail-theme');

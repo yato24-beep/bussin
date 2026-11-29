@@ -769,8 +769,8 @@ export class BusInterpolator {
         continue;
       }
 
-      // Dimmed (~0.45 opacity) for 5-30 min fixes, full opacity for live <= 5 min (no entrance fade)
-      track.opacity = this.isServerUnreachable ? 0.25 : (totalAge > liveMax ? 0.45 : 1.0);
+      // Dimmed (0.65 opacity) for 5-30 min fixes, full opacity for live <= 5 min (never below 0.6)
+      track.opacity = this.isServerUnreachable ? 0.6 : (totalAge > liveMax ? 0.65 : 1.0);
 
       if (now < this._tabResumeFadeUntil) {
         track.isRespawnFrame = true;
@@ -874,7 +874,7 @@ export class BusInterpolator {
 
         // Recompute opacity so waiting buses look dimmed/distinct from live moving buses
         if (track.isWaitingUpdate) {
-          track.opacity = totalAge > 150 ? 0.45 : 0.6;
+          track.opacity = totalAge > liveMax ? 0.65 : 0.85;
         }
 
         // Heading from smoothed >=3s displayed movement; stopped buses keep last moving heading
@@ -899,8 +899,7 @@ export class BusInterpolator {
         }
       }
 
-      const isDimmed = (this.selectedBusId !== null || this.selectedRouteNo !== null) && !isSelected && !isRouteMatch;
-      const suffix = (isSelected || isRouteMatch) ? '_selected' : (isDimmed ? '_dimmed' : '');
+      const suffix = (isSelected || isRouteMatch) ? '_selected' : '';
       const badgeImage = `badge_${track.typeClass}${suffix}`;
       const shortRoute = deriveShortRoute(track.route);
 
@@ -924,7 +923,7 @@ export class BusInterpolator {
           subFamily: track.subFamily || 'std',
           isSelected: isSelected ? 1 : 0,
           isRouteMatch: isRouteMatch ? 1 : 0,
-          isDimmed: isDimmed ? 1 : 0,
+          isDimmed: 0,
           opacity: track.opacity,
           isWaitingUpdate: track.isWaitingUpdate ? 1 : 0,
           heading: track.heading,

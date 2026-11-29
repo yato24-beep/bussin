@@ -31,3 +31,10 @@
 ## Google Maps Eager Fallback Root Cause (2026-11-29)
 - **Root cause**: `createMapWithFallback.js` persisted `sessionStorage.setItem('bussin_map_fallback', '1')` on any transient error (such as 3 tile `<img>` errors or a 10 s `tilesloaded` delay), permanently locking the session onto MapLibre/OpenFreeMap with no recovery path.
 - **Fix**: Removed sticky `sessionStorage` lock; removed per-tile `<img>` error fallback; raised tile-load timeout to 16 s with a retry; added `window.__basemapDebug` + badge tooltip + `"Try Google again"` menu button + 60 s auto-retry on network/timeout errors + fresh Google attempt on theme toggle + explicit `RefererNotAllowedMapError` origin log.
+
+
+## Dashed Rings & Selection Dimming/Blur Root Cause (2026-11-29)
+- **Root cause**:
+  1. `radarMap.js` drew `ctx.setLineDash([3, 3])` around every `isWaiting` bus on the 2D canvas overlay.
+  2. `busInterpolator.js` assigned `_dimmed` to all non-selected buses whenever a bus or route was selected, and `busIcons.js` rendered `_dimmed` with `ctx.globalAlpha = 0.35` and `ctx.shadowBlur = 4`, making the rest of the map look blurry and inactive.
+- **Fix**: Removed the `isWaiting` dashed ring in `radarMap.js`; removed selection-induced `_dimmed` in `busInterpolator.js` (keeping non-selected live buses `>= 0.75` opacity, stale `5–30 min` buses at `0.65` opacity with zero `shadowBlur`); brought selected bus to the front in `GoogleMapAdapter.js`.
