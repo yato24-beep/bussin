@@ -211,9 +211,44 @@ app.get('/api/routes', (req) => {
   return { query: q, total: results.length, routes: results };
 });
 
-app.get('/api/route-geom/:id', (req) => {
+async function ensureRouteGeometry(id: number) {
+  let g = geometryStore.getClientGeom(id);
+  if (Array.isArray(g?.up) && g.up.length >= 2) return g;
+  const route = routeStore.getRoute(id);
+  const rs = routeStore.routeStops.get(id);
+
+  // Try BMTC RoutePoints through shared rate gate (fallback to stop sequence)
+  const buildFromStops = (stops: any[]) =>
+    (Array.isArray(stops) ? stops : [])
+      .filter((s: any) => Number.isFinite(Number(s.lat)) && Number.isFinite(Number(s.lng)) && Number(s.lat) !== 0)
+      .map((s: any) => [Number(s.lat), Number(s.lng)] as [number, number]);
+
+  let upPts: [number, number][] = [];
+  let downPts: [number, number][] = [];
+  try {
+    const upRid = Number(route?.upRouteId || id);
+    if (upRid) {
+      const pts = await bmtcAdapter.getRoutePoints(upRid);
+      if (Array.isArray(pts) && pts.length >= 2) {
+        upPts = pts
+          .map((p: any) => [Number(p.latitude || p.lat), Number(p.longitude || p.lng)] as [number, number])
+          .filter(p => Number.isFinite(p[0]) && Number.isFinite(p[1]) && p[0] !== 0);
+      }
+    }
+  } catch {}
+  if (upPts.length < 2 && rs?.up?.length) upPts = buildFromStops(rs.up);
+  if (upPts.length >= 2) geometryStore.setOnDemandCorridor(id, 'UP', upPts, rs?.up || []);
+
+  if (rs?.down?.length) {
+    downPts = buildFromStops(rs.down);
+    if (downPts.length >= 2) geometryStore.setOnDemandCorridor(id, 'DOWN', downPts, rs.down);
+  }
+  return geometryStore.getClientGeom(id);
+}
+
+app.get('/api/route-geom/:id', async (req) => {
   const id = Number((req.params as any).id);
-  const g = geometryStore.getClientGeom(id);
+  const g = await ensureRouteGeometry(id);
   const route = routeStore.getRoute(id);
   const rs = routeStore.routeStops.get(id);
   return {
@@ -229,9 +264,9 @@ app.get('/api/route-geom/:id', (req) => {
 app.get('/api/route/:id', async (req) => {
   const id = Number((req.params as any).id);
   await scheduler.pollRouteNow(id).catch(() => {});
+  const g = await ensureRouteGeometry(id);
   const route = routeStore.getRoute(id);
   const rs = routeStore.routeStops.get(id);
-  const g = geometryStore.getClientGeom(id);
   const gtfsMeta = gtfsLookup.getRouteOriginDest(route?.routeNo || '');
   return {
     routeId: id,

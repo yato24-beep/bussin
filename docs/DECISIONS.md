@@ -38,3 +38,8 @@
   1. `radarMap.js` drew `ctx.setLineDash([3, 3])` around every `isWaiting` bus on the 2D canvas overlay.
   2. `busInterpolator.js` assigned `_dimmed` to all non-selected buses whenever a bus or route was selected, and `busIcons.js` rendered `_dimmed` with `ctx.globalAlpha = 0.35` and `ctx.shadowBlur = 4`, making the rest of the map look blurry and inactive.
 - **Fix**: Removed the `isWaiting` dashed ring in `radarMap.js`; removed selection-induced `_dimmed` in `busInterpolator.js` (keeping non-selected live buses `>= 0.75` opacity, stale `5–30 min` buses at `0.65` opacity with zero `shadowBlur`); brought selected bus to the front in `GoogleMapAdapter.js`.
+
+
+## Missing Route Geometries Root Cause (2026-11-29)
+- **Root cause**: `backend/src/config.ts` checked `fs.existsSync(path.resolve(__dirname, '..', 'data'))`, which matched `backend/dist/data` (created at runtime for snapshots) instead of `backend/data`, so `geom_bundle.json` (`4,575` corridors) was never loaded on startup.
+- **Fix**: Updated `config.ts` to check `geom_bundle.json` specifically, and added `ensureRouteGeometry()` + `GeometryStore.setOnDemandCorridor()` (500-entry LRU) to build missing corridors on demand from BMTC `RoutePoints` or the route's stop sequence.

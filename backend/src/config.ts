@@ -4,7 +4,7 @@ import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const BACKEND_ROOT = fs.existsSync(path.resolve(__dirname, '..', 'data'))
+const BACKEND_ROOT = fs.existsSync(path.resolve(__dirname, '..', 'data', 'geom_bundle.json'))
   ? path.resolve(__dirname, '..')
   : path.resolve(__dirname, '..', '..');
 const DATA_DIR = path.join(BACKEND_ROOT, 'data');

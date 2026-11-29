@@ -67,7 +67,38 @@ function buildCorridor(flatInts: number[]): CorridorData {
 export class GeometryStore {
   private corridors = new Map<string, CorridorData>();
   private parentDirs = new Map<number, { upKey?: string; downKey?: string; upStops?: StopS[]; downStops?: StopS[] }>();
+  private onDemandKeys: string[] = [];
   public loadedCount = 0;
+
+  setOnDemandCorridor(parentId: number, dir: 'UP' | 'DOWN', points: [number, number][], stops: StopS[] = []): void {
+    if (!Array.isArray(points) || points.length < 2) return;
+    const key = dir === 'DOWN' ? `od_dn_${parentId}` : `od_up_${parentId}`;
+    const flat: number[] = [];
+    for (const pt of points) {
+      const lat = Number(pt[0]), lng = Number(pt[1]);
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        flat.push(Math.round(lat * 1e5), Math.round(lng * 1e5));
+      }
+    }
+    if (flat.length < 4) return;
+    if (!this.corridors.has(key)) {
+      this.onDemandKeys.push(key);
+      if (this.onDemandKeys.length > 500) {
+        const oldest = this.onDemandKeys.shift()!;
+        this.corridors.delete(oldest);
+      }
+    }
+    this.corridors.set(key, buildCorridor(flat));
+    const cur = this.parentDirs.get(parentId) || {};
+    if (dir === 'DOWN') {
+      cur.downKey = key;
+      if (stops.length) cur.downStops = stops;
+    } else {
+      cur.upKey = key;
+      if (stops.length) cur.upStops = stops;
+    }
+    this.parentDirs.set(parentId, cur);
+  }
 
   load(): void {
     const t0 = Date.now();
