@@ -47,10 +47,13 @@ export class RadarMap {
         this.interpolator.sourceUpdateMs = performance.now() - t0;
       }
 
-      if (this.isFollowingBus && this.selectedBusId && (!this._followZoomUntil || performance.now() > this._followZoomUntil)) {
-        const bus = this.interpolator.getBus(this.selectedBusId);
-        if (bus) {
-          this.map.panTo([bus.lng, bus.lat], { animate: false });
+      if (this.isFollowingBus && this.selectedBusId && (!this._followZoomUntil || now > this._followZoomUntil)) {
+        if (!this._lastFollowPanAt || now - this._lastFollowPanAt >= 250) {
+          const bus = this.interpolator.getBus(this.selectedBusId);
+          if (bus) {
+            this._lastFollowPanAt = now;
+            this.map.panTo([bus.lng, bus.lat], { animate: false });
+          }
         }
       }
     });
