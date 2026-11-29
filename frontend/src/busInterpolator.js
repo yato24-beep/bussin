@@ -896,18 +896,18 @@ export class BusInterpolator {
           }
         }
 
-        // F4: Real-speed-only bounded road-snapped motion (<= 45s from fix receipt, decaying 30-45s; zero 1st-fix fake speed)
+        // F4: Real-speed-only bounded road-snapped motion (<= 120s from fix receipt, decaying 90-120s)
         const elapsedSec = track.fixTs ? Math.max(0, (srvNow - track.fixTs) / 1000) : (track.ageSec || 0);
         const predElapsedSec = track.predStartAt ? Math.max(0, (now - track.predStartAt) / 1000) : elapsedSec;
-        const clampedElapsed = Math.min(45, predElapsedSec);
-        const effectiveElapsed = clampedElapsed <= 30
+        const clampedElapsed = Math.min(120, predElapsedSec);
+        const effectiveElapsed = clampedElapsed <= 90
           ? clampedElapsed
-          : 30 + (clampedElapsed - 30) * (1 - (clampedElapsed - 30) / 30);
-        const decay = clampedElapsed <= 30 ? 1 : Math.max(0, 1 - (clampedElapsed - 30) / 15);
+          : 90 + (clampedElapsed - 90) * (1 - (clampedElapsed - 90) / 60);
+        const decay = clampedElapsed <= 90 ? 1 : Math.max(0, 1 - (clampedElapsed - 90) / 30);
         const hasRealSpeed = Number.isFinite(track.drSpeedMs) && track.drSpeedMs > 0.5;
         const baseDrSpd = (corridor && track.isSnapped && !track.isStopped && hasRealSpeed) ? track.drSpeedMs : 0;
         const drSpd = baseDrSpd * decay;
-        if (!track.isParkedAge && !track.isStopped && totalAge <= liveMax && corridor && track.isSnapped && baseDrSpd > 0.5 && predElapsedSec <= 45) {
+        if (!track.isParkedAge && !track.isStopped && totalAge <= liveMax && corridor && track.isSnapped && baseDrSpd > 0.5 && predElapsedSec <= 120) {
           const origDr = track.drSpeedMs;
           track.drSpeedMs = baseDrSpd;
           const drPos = this.computeDeadReckonPos(track, corridor, effectiveElapsed, track.s);
