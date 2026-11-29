@@ -78,10 +78,33 @@ export class GoogleMapAdapter {
     }
 
     let authFailed = false;
+    const recordFallback = (reason, detail = '') => {
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      if (typeof window !== 'undefined') {
+        window.__basemapDebug = { provider: 'maplibre', reason, detail, origin, ts: Date.now() };
+      }
+      console.warn(`[GoogleMapAdapter] Fallback reason=${reason}${detail ? ` (${detail})` : ''} origin=${origin}`);
+      this.onFallbackRequired(reason, detail);
+    };
+
     window.gm_authFailure = () => {
       authFailed = true;
-      console.warn('[GoogleMapAdapter] gm_authFailure triggered; switching to MapLibre fallback.');
-      this.onFallbackRequired('gm_authFailure');
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      console.error(`[GoogleMapAdapter] gm_authFailure: Google Maps authentication/referrer check failed for origin "${origin}". If RefererNotAllowedMapError occurred, add "${origin}/*" to your API key's allowed HTTP referrers in Google Cloud Console.`);
+      recordFallback('gm_authFailure', `Auth/referrer failure for ${origin}`);
+    };
+
+    this._origConsoleError = console.error;
+    console.error = (...args) => {
+      const msg = args.map(a => String(a)).join(' ');
+      if (msg.includes('RefererNotAllowedMapError')) {
+        const origin = typeof window !== 'undefined' ? window.location.origin : '';
+        console.warn(`[GoogleMapAdapter] RefererNotAllowedMapError: add "${origin}/*" to your Google Maps API key HTTP referrer restrictions in Google Cloud Console.`);
+        if (typeof window !== 'undefined') {
+          window.__basemapDebug = { provider: 'google', reason: 'RefererNotAllowedMapError', detail: `Add ${origin}/* to Google Cloud Console`, origin, ts: Date.now() };
+        }
+      }
+      return this._origConsoleError.apply(console, args);
     };
 
     const loadWithTimeout = Promise.race([
@@ -108,26 +131,23 @@ export class GoogleMapAdapter {
         });
         this.overlay.setMap(this.gmap);
 
-        this._tileErrors = 0;
         this._tilesLoaded = false;
         this.gmap.addListener('tilesloaded', () => { this._tilesLoaded = true; });
         this._tileTimeout = setTimeout(() => {
           if (!this._tilesLoaded && !authFailed) {
-            console.warn('[GoogleMapAdapter] Google tiles did not load within 10s; falling back.');
-            this.onFallbackRequired('tile_timeout');
+            // Retry once before declaring definitive tile failure
+            try { this.gmap?.setZoom(this.gmap.getZoom()); } catch {}
+            this._tileRetryTimeout = setTimeout(() => {
+              if (!this._tilesLoaded && !authFailed) {
+                const imgs = el ? el.querySelectorAll('img[src*="maps.gstatic.com"], img[src*="maps.googleapis.com"]') : [];
+                const anyLoaded = Array.from(imgs).some(im => im.complete && im.naturalWidth > 0);
+                if (!anyLoaded) {
+                  recordFallback('tile_timeout', 'No Google tiles loaded after 20s');
+                }
+              }
+            }, 4000);
           }
-        }, 10000);
-        this._imgErrorHandler = (ev) => {
-          const src = ev?.target?.src || '';
-          if (ev?.target?.tagName === 'IMG' && (src.includes('maps.googleapis.com') || src.includes('maps.gstatic.com'))) {
-            this._tileErrors++;
-            if (this._tileErrors >= 3) {
-              console.warn('[GoogleMapAdapter] Google tile load errors; falling back.');
-              this.onFallbackRequired('tile_load_error');
-            }
-          }
-        };
-        el.addEventListener('error', this._imgErrorHandler, true);
+        }, 16000);
 
         this._idleListener = this.gmap.addListener('idle', () => this.onViewportChange());
         this._bindGmapPicking(el);
@@ -540,11 +560,8 @@ export class GoogleMapAdapter {
   destroy() {
     this.interpolator.stop();
     if (this._tileTimeout) { clearTimeout(this._tileTimeout); this._tileTimeout = null; }
-    if (this._imgErrorHandler) {
-      const el = document.getElementById(this.containerId);
-      if (el) el.removeEventListener('error', this._imgErrorHandler, true);
-      this._imgErrorHandler = null;
-    }
+    if (this._tileRetryTimeout) { clearTimeout(this._tileRetryTimeout); this._tileRetryTimeout = null; }
+    if (this._origConsoleError) { console.error = this._origConsoleError; this._origConsoleError = null; }
     if (this.overlay) { this.overlay.setMap(null); this.overlay = null; }
   }
 }

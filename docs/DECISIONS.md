@@ -26,3 +26,8 @@
   2. `GoogleMapsOverlay` had no `pickingRadius` (defaulting to 0 px on touch) or `getCursor` pointer styling, and did not resolve overlapping buses at a clicked coordinate.
   3. `handleStopClick(stop)` in `app.js` only opened the `'routes'` tab instead of fetching `/api/stop/:id/arrivals` and rendering a Stop Card.
 - **Additional Google Maps Raster-Mode Root Cause**: Without a `mapId`, `GoogleMapsOverlay` mounts its `<canvas>` beneath Google Maps' `gm-style` event `DIV`, so DOM pointer events on the deck canvas do not trigger `IconLayer.onClick`. Handling `gmap.addListener('click', ...)` and `gmap.addListener('mousemove', ...)` with `overlay.pickMultipleObjects({ x, y, radius: 14 })` resolves both desktop clicks and mobile taps reliably.
+
+
+## Google Maps Eager Fallback Root Cause (2026-11-29)
+- **Root cause**: `createMapWithFallback.js` persisted `sessionStorage.setItem('bussin_map_fallback', '1')` on any transient error (such as 3 tile `<img>` errors or a 10 s `tilesloaded` delay), permanently locking the session onto MapLibre/OpenFreeMap with no recovery path.
+- **Fix**: Removed sticky `sessionStorage` lock; removed per-tile `<img>` error fallback; raised tile-load timeout to 16 s with a retry; added `window.__basemapDebug` + badge tooltip + `"Try Google again"` menu button + 60 s auto-retry on network/timeout errors + fresh Google attempt on theme toggle + explicit `RefererNotAllowedMapError` origin log.

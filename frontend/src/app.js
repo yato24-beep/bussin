@@ -286,8 +286,26 @@ class BussinApp {
         const btn = document.getElementById('btn-bus-follow');
         if (btn) btn.innerText = 'Follow bus';
       },
-      onSwitchToBackup: async () => {
-        const backup = new RadarMap('map-container', { ...mapOpts, onBasemapChange: (name) => updateBasemapBadge(name) });
+      onRetryGoogle: async () => {
+        try { this.map?.destroy?.(); } catch {}
+        const cEl = document.getElementById('map-container');
+        if (cEl) cEl.innerHTML = '';
+        const { map, provider } = await createMapWithFallback('map-container', mapOpts);
+        this.map = map;
+        if (typeof window !== 'undefined') {
+          window.radarMap = map;
+          window.mapProvider = provider;
+        }
+        if (this.currentBuses?.length) {
+          this.map.updateBuses(this.currentBuses, this.activeFilter, [], null, this.radarStatus === 'cached');
+          this.syncUnifiedCounts(false);
+        }
+      },
+      onSwitchToBackup: async (reason = 'runtime_error') => {
+        const backup = new RadarMap('map-container', {
+          ...mapOpts,
+          onBasemapChange: (name) => updateBasemapBadge(name, reason, mapOpts.onRetryGoogle)
+        });
         await backup.init();
         this.map = backup;
         if (typeof window !== 'undefined') {
@@ -297,6 +315,7 @@ class BussinApp {
         this.fetchAndRenderBuses();
       }
     };
+    this._mapOpts = mapOpts;
     const { map, provider } = await createMapWithFallback('map-container', mapOpts);
     this.map = map;
     if (typeof window !== 'undefined') {
@@ -475,7 +494,12 @@ class BussinApp {
     try { localStorage.setItem('bussin_theme', this.theme); } catch {}
     const icon = document.getElementById('theme-icon');
     if (icon) icon.innerHTML = this.theme === 'dark' ? ICONS.sun : ICONS.moon;
-    if (this.map) this.map.setTheme(this.theme);
+    if (typeof window !== 'undefined' && window.mapProvider !== 'google' && this._mapOpts?.onRetryGoogle && import.meta.env.VITE_GOOGLE_MAPS_API_KEY) {
+      this._mapOpts.theme = this.theme;
+      this._mapOpts.onRetryGoogle();
+    } else if (this.map) {
+      this.map.setTheme(this.theme);
+    }
   }
 
   clearRouteSelection() {
