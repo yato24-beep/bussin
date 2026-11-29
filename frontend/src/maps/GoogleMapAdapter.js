@@ -3,6 +3,7 @@ import { GoogleMapsOverlay } from '@deck.gl/google-maps';
 import { IconLayer, PathLayer, ScatterplotLayer } from '@deck.gl/layers';
 import { BusInterpolator, deriveShortRoute } from '../busInterpolator.js';
 import { SpriteAtlas } from '../spriteAtlas.js';
+import { clearSpriteCaches } from '../busIcons.js';
 
 const TYPE_COLORS = {
   standard: [47, 95, 208],
@@ -88,6 +89,8 @@ export class GoogleMapAdapter {
         setOptions({ key: apiKey, v: 'weekly' });
         const { Map } = await importLibrary('maps');
         if (authFailed) throw new Error('GM_AUTH_FAILURE');
+        this._MapClass = Map;
+        this._mapId = mapId;
         const el = document.getElementById(this.containerId);
         const mapOpts = {
           center: { lat: 12.9716, lng: 77.5946 },
@@ -101,7 +104,7 @@ export class GoogleMapAdapter {
         this.overlay = new GoogleMapsOverlay({ layers: [] });
         this.overlay.setMap(this.gmap);
 
-        this.gmap.addListener('idle', () => this.onViewportChange());
+        this._idleListener = this.gmap.addListener('idle', () => this.onViewportChange());
         this.interpolator.start();
       })(),
       new Promise((_, reject) => setTimeout(() => reject(new Error('GOOGLE_MAPS_TIMEOUT_8S')), 8000))
@@ -111,6 +114,7 @@ export class GoogleMapAdapter {
   }
 
   renderFrame(frame) {
+    this._lastFrame = frame;
     if (!this.overlay || !this.gmap) return;
     const zoom = this.gmap.getZoom() || 12;
     const features = frame?.features || frame?.geoJson?.features || [];
@@ -301,7 +305,47 @@ export class GoogleMapAdapter {
 
   zoomIn() { if (this.gmap) this.gmap.setZoom((this.gmap.getZoom() || 12) + 1); }
   zoomOut() { if (this.gmap) this.gmap.setZoom((this.gmap.getZoom() || 12) - 1); }
-  setTheme(theme) { this.theme = theme; }
+  setTheme(theme) {
+    if (this.theme === theme) return;
+    this.theme = theme;
+    if (!this.gmap || !this._MapClass) return;
+
+    const center = this.gmap.getCenter();
+    const zoom = this.gmap.getZoom();
+    const heading = this.gmap.getHeading();
+    const tilt = this.gmap.getTilt();
+
+    if (this._idleListener && window.google?.maps?.event) {
+      window.google.maps.event.removeListener(this._idleListener);
+      this._idleListener = null;
+    }
+    if (this.overlay) {
+      this.overlay.setMap(null);
+      if (typeof this.overlay.finalize === 'function') this.overlay.finalize();
+      this.overlay = null;
+    }
+
+    const el = document.getElementById(this.containerId);
+    const mapOpts = {
+      center,
+      zoom,
+      heading,
+      tilt,
+      disableDefaultUI: true,
+      gestureHandling: 'greedy',
+      colorScheme: theme === 'dark' ? 'DARK' : 'LIGHT'
+    };
+    if (this._mapId) mapOpts.mapId = this._mapId;
+
+    this.gmap = new this._MapClass(el, mapOpts);
+    this._idleListener = this.gmap.addListener('idle', () => this.onViewportChange());
+    this.overlay = new GoogleMapsOverlay({ layers: [] });
+    this.overlay.setMap(this.gmap);
+
+    clearSpriteCaches();
+    this.atlas.clear();
+    if (this._lastFrame) this.renderFrame(this._lastFrame);
+  }
   getDeclutterStats() { return this.declutterStats; }
 
   updateBuses(busesArray, filter = 'all', dropped = [], serverTs = null, isCached = false, isPartial = false) {
