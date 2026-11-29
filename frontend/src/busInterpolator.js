@@ -678,30 +678,16 @@ export class BusInterpolator {
             sameDirSnapped ? track.s : null
           );
           const corrDistM = haversineMeters(track.lat, track.lng, drPos.lat, drPos.lng);
-          if (corrDistM > 1500) {
+          if (corrDistM > 150 || (lowConfidence && corrDistM > 100) || drElapsed >= 120) {
+            // Move directly to the real updated GPS location (no fake multi-second glide)
             track.respawnFadeAt = now;
             track.isRespawnFrame = true;
-            track.lat = drPos.lat;
-            track.lng = drPos.lng;
-            track.s = drPos.s;
+            track.lat = newLat;
+            track.lng = newLng;
+            track.s = packetS;
             track.corrOffsetLat = 0;
             track.corrOffsetLng = 0;
             track.fixGlide = null;
-          } else if (corrDistM > 150 || (lowConfidence && corrDistM > 100) || (dispFromDisplayed > 2 && drElapsed >= 120)) {
-            const endLat = (dispFromDisplayed > 2 && drElapsed >= 120) ? newLat : drPos.lat;
-            const endLng = (dispFromDisplayed > 2 && drElapsed >= 120) ? newLng : drPos.lng;
-            const glideDist = haversineMeters(track.lat, track.lng, endLat, endLng);
-            track.fixGlide = {
-              startLat: track.lat,
-              startLng: track.lng,
-              endLat,
-              endLng,
-              startAt: now,
-              durMs: Math.min(6000, Math.max(1500, Math.round((glideDist / Math.max(4, realSpeedMs || 8)) * 1000)))
-            };
-            track.s = drPos.s;
-            track.corrOffsetLat = 0;
-            track.corrOffsetLng = 0;
           } else {
             track.corrOffsetLat = track.lat - drPos.lat;
             track.corrOffsetLng = track.lng - drPos.lng;
@@ -910,34 +896,18 @@ export class BusInterpolator {
           }
         }
 
-        // F4: Bounded road-snapped dead reckoning (<= 120s from fix receipt, decaying smoothly to a stop over 90-120s)
+        // F4: Real-speed-only bounded road-snapped motion (<= 45s from fix receipt, decaying 30-45s; zero 1st-fix fake speed)
         const elapsedSec = track.fixTs ? Math.max(0, (srvNow - track.fixTs) / 1000) : (track.ageSec || 0);
         const predElapsedSec = track.predStartAt ? Math.max(0, (now - track.predStartAt) / 1000) : elapsedSec;
-        const clampedElapsed = Math.min(120, predElapsedSec);
-        const effectiveElapsed = clampedElapsed <= 90
+        const clampedElapsed = Math.min(45, predElapsedSec);
+        const effectiveElapsed = clampedElapsed <= 30
           ? clampedElapsed
-          : 90 + (clampedElapsed - 90) * (1 - (clampedElapsed - 90) / 60);
-        const decay = clampedElapsed <= 90 ? 1 : Math.max(0, 1 - (clampedElapsed - 90) / 30);
-        const fallbackSpd = (track.typeClass === 'express' || track.typeClass === 'ac') ? 8.5 : 6.5;
-        const baseDrSpd = (corridor && track.isSnapped && !track.isStopped)
-          ? ((track.drSpeedMs && track.drSpeedMs > 0.2)
-              ? track.drSpeedMs
-              : (track.lastMovingSpeedMs && track.lastMovingSpeedMs > 0.2 ? track.lastMovingSpeedMs : fallbackSpd))
-          : 0;
+          : 30 + (clampedElapsed - 30) * (1 - (clampedElapsed - 30) / 30);
+        const decay = clampedElapsed <= 30 ? 1 : Math.max(0, 1 - (clampedElapsed - 30) / 15);
+        const hasRealSpeed = (track.fixBuffer?.length >= 2) && Number.isFinite(track.drSpeedMs) && track.drSpeedMs > 0.5;
+        const baseDrSpd = (corridor && track.isSnapped && !track.isStopped && hasRealSpeed) ? track.drSpeedMs : 0;
         const drSpd = baseDrSpd * decay;
-        if (track.fixGlide) {
-          const fg = track.fixGlide;
-          const u = Math.max(0, Math.min(1, (now - fg.startAt) / Math.max(200, fg.durMs)));
-          const eased = 1 - Math.pow(1 - u, 2);
-          nextLat = fg.startLat + eased * (fg.endLat - fg.startLat);
-          nextLng = fg.startLng + eased * (fg.endLng - fg.startLng);
-          targetV = u < 1 ? Math.max(2, Math.min(MAX_SPEED_MS, haversineMeters(fg.startLat, fg.startLng, fg.endLat, fg.endLng) / (fg.durMs / 1000))) : 0;
-          track.isWaitingUpdate = false;
-          if (u >= 1) {
-            track.fixGlide = null;
-            track.predStartAt = now;
-          }
-        } else if (!track.isParkedAge && !track.isStopped && totalAge <= liveMax && corridor && track.isSnapped && baseDrSpd > 0.2 && predElapsedSec <= 120) {
+        if (!track.isParkedAge && !track.isStopped && totalAge <= liveMax && corridor && track.isSnapped && baseDrSpd > 0.5 && predElapsedSec <= 45) {
           const origDr = track.drSpeedMs;
           track.drSpeedMs = baseDrSpd;
           const drPos = this.computeDeadReckonPos(track, corridor, effectiveElapsed, track.s);
