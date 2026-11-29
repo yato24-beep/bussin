@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: bussin-backend
+    runtime: node
+    plan: starter
+    rootDir: backend
+    buildCommand: npm install && npm run build && npm run build:geom
+    startCommand: node --max-old-space-size=300 dist/src/server.js
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 3001
+      - key: FRONTEND_ORIGIN
+        sync: false
+      - key: POLLER_MAX_REQ_PER_SEC
+        value: 8
+      - key: POLLER_CONCURRENCY
+        value: 8
+      - key: MAX_RSS_MB
+        value: 380
+      - key: CARTO_API_KEY
+        sync: false
+      - key: CHALO_ACCESS_TOKEN
+        sync: false
+      - key: CHALO_USER_ID
+        sync: false

@@ -119,7 +119,7 @@ export class GoogleMapAdapter {
   renderFrame(frame) {
     if (!this.overlay || !this.gmap) return;
     const zoom = this.gmap.getZoom() || 12;
-    const features = frame?.geoJson?.features || [];
+    const features = frame?.features || frame?.geoJson?.features || [];
     const bounds = this.map.getBounds();
     const west = bounds.getWest(), east = bounds.getEast(), south = bounds.getSouth(), north = bounds.getNorth();
 

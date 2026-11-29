@@ -1,10 +1,12 @@
 # bussin // where's my bus?
 
-Live BMTC bus radar, in-process OSM road matcher, and transit journey planner for Bengaluru, India.
+Live BMTC bus radar and transit journey planner for Bengaluru, India. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md), [docs/DECISIONS.md](docs/DECISIONS.md), and [docs/RESULTS.md](docs/RESULTS.md).
 
-- **Data Source Policy**: Chalo/zophop live feed (`Source A`) is **not used** because `https://chalo.com/terms-of-use` expressly prohibits using/posting Chalo Content on any other website or networked computer environment and prohibits reverse engineering. All live telemetry, stops, shapes, fares, and timetables use the BMTC web API (`Source B`: `https://bmtcmobileapi.karnataka.gov.in/WebAPI`) with a circuit breaker and `12–16 req/s` adaptive rate controller.
-- `/backend`: Node.js Express + `RoadMatcher` (binary CSR OSM Bengaluru road graph, `39.9 MB` buffer, total `RSS <= 400 MB`), 24-hour persisted bus store (`30 s` + exit flush), and `GetTimetableByStation_v4` / `GetFareRoutes` journey planner (`6 h` cache).
-- `/frontend`: Vanilla JS + Vite + MapLibre GL JS with `live (<=5 min)`, `delayed (5–30 min)`, and `parked (>30 min, Show parked toggle)` counts.
+- **Data Sources**: Pluggable source adapters (`backend/src/sources/`) with BMTC Web API active (`<= 8 req/s` day, `4 req/s` `23:00–05:00 IST`) and Chalo adapter ready for `CHALO_ACCESS_TOKEN` / `CHALO_USER_ID` (never committed or logged).
+- **Backend (`backend/src/`)**: TypeScript + Fastify + `undici` keep-alive pool, min-heap scheduler, SoA typed-array bus state (`~280 MB RSS`), offline precomputed geometry (`backend/scripts/buildGeometry.ts`, no runtime road graph), SSE `/api/stream` deltas, and `/api/stop/:id/arrivals` + `/api/bus/:id` ETAs.
+- **Frontend (`frontend/src/`)**: Vite + Google Maps (`@googlemaps/js-api-loader` + `@deck.gl/google-maps`) with automatic MapLibre fallback (`"using backup map"`), latest-fix dead reckoning (`<= 120 s`), and SSE + polling fallback.
+- **Render Hosting**: Configured via `render.yaml` (`node --max-old-space-size=300 dist/src/server.js`, health check `/health`). **Note**: Render's free tier (~0.1 CPU, spins down when idle) cannot run a continuous poller reliably; a paid Render instance (Starter or above) is recommended.
+- **Google Maps Key Security**: Set `VITE_GOOGLE_MAPS_API_KEY` and `VITE_GOOGLE_MAP_ID` in `frontend/.env` (never commit). Restrict the key by **HTTP referrer** and **Maps JavaScript API only**, and set a **daily quota cap** in Google Cloud.
 
 ---
 

@@ -1,9 +1,10 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { CONFIG } from '../backend/config.js';
-import { bmtc } from '../backend/bmtcClient.js';
+import { CONFIG } from '../backend/dist/src/config.js';
+import { BmtcAdapter } from '../backend/dist/src/sources/bmtcAdapter.js';
 
+const bmtc = new BmtcAdapter();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_FILE = path.join(__dirname, '..', 'backend', 'data', 'recorded_replay.jsonl');
 
@@ -11,10 +12,11 @@ async function record(routeIds = [1066, 1067, 1085, 1102, 1125], outFile = DEFAU
   const lines = [];
   for (const rid of routeIds) {
     const t0 = Date.now();
-    const details = await bmtc.getRouteDetails(rid, 0, 1);
-    lines.push(JSON.stringify({ ts: t0, routeId: rid, details }));
+    const res = await bmtc.fetchRoute(rid, 1);
+    lines.push(JSON.stringify({ ts: t0, routeId: rid, details: res.raw }));
     await new Promise(r => setTimeout(r, 350));
   }
+  await bmtc.close();
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
   fs.writeFileSync(outFile, lines.join('\n') + '\n');
   console.log(JSON.stringify({ mode: 'record', file: outFile, routes: routeIds.length }));
