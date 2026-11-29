@@ -1577,22 +1577,27 @@ class BussinApp {
       if (m.lng >= b.getWest() && m.lng <= b.getEast() && m.lat >= b.getSouth() && m.lat <= b.getNorth()) {
         needed.push(m.routeParentId);
         this._routePrefetchInFlight.add(m.routeParentId);
-        if (needed.length >= 40) break;
+        if (needed.length >= 120) break;
       }
     }
     if (needed.length === 0) return;
     try {
-      const res = await fetch(`/api/route-geoms?ids=${needed.join(',')}`);
-      if (res.ok) {
-        const data = await res.json();
-        for (const [idStr, g] of Object.entries(data?.geoms || {})) {
-          const rid = Number(idStr);
-          if (Array.isArray(g?.up) && g.up.length >= 2) {
-            this.map.interpolator.setRouteGeom(rid, g.up, g.down || []);
+      for (let i = 0; i < needed.length; i += 40) {
+        const batch = needed.slice(i, i + 40);
+        try {
+          const res = await fetch(`/api/route-geoms?ids=${batch.join(',')}`);
+          if (res.ok) {
+            const data = await res.json();
+            for (const [idStr, g] of Object.entries(data?.geoms || {})) {
+              const rid = Number(idStr);
+              if (Array.isArray(g?.up) && g.up.length >= 2) {
+                this.map.interpolator.setRouteGeom(rid, g.up, g.down || []);
+              }
+            }
           }
-        }
+        } catch {}
       }
-    } catch {} finally {
+    } finally {
       for (const rid of needed) this._routePrefetchInFlight.delete(rid);
     }
   }

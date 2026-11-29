@@ -610,25 +610,34 @@ export class BusInterpolator {
         const geom = this.routeGeoms.get(track.routeParentId);
         const corridor = geom ? (direction === 'DOWN' ? geom.down : geom.up) : null;
         const drElapsed = Math.min(120, Math.max(0, (srvNow - packetFixTs) / 1000));
-        const drPos = this.computeDeadReckonPos(
-          { rawLat: newLat, rawLng: newLng, rawS: packetS, heading: newHeading, isSnapped, drSpeedMs: track.drSpeedMs },
-          corridor,
-          drElapsed,
-          track.s
-        );
-        const corrDistM = haversineMeters(track.lat, track.lng, drPos.lat, drPos.lng);
-        if (corrDistM > 150 || (lowConfidence && corrDistM > 100)) {
-          track.respawnFadeAt = now;
-          track.isRespawnFrame = true;
-          track.lat = drPos.lat;
-          track.lng = drPos.lng;
-          track.s = drPos.s;
+        const sameDirSnapped = !justSwitchedRoute && isSnapped && prevSnapped && prevDirection === direction;
+        const overshotAhead = sameDirSnapped && packetS < track.s && (track.s - packetS) <= 150;
+        if (overshotAhead) {
+          // Prediction ran slightly ahead of traffic: slow down smoothly instead of snapping backward
+          track.drSpeedMs = Math.max(0.4, Math.min(track.drSpeedMs || 1, trueArcSpeedMs * 0.6));
           track.corrOffsetLat = 0;
           track.corrOffsetLng = 0;
         } else {
-          track.corrOffsetLat = track.lat - drPos.lat;
-          track.corrOffsetLng = track.lng - drPos.lng;
-          track.corrStartAt = now;
+          const drPos = this.computeDeadReckonPos(
+            { rawLat: newLat, rawLng: newLng, rawS: packetS, heading: newHeading, isSnapped, drSpeedMs: track.drSpeedMs },
+            corridor,
+            drElapsed,
+            sameDirSnapped ? track.s : null
+          );
+          const corrDistM = haversineMeters(track.lat, track.lng, drPos.lat, drPos.lng);
+          if (corrDistM > 150 || (lowConfidence && corrDistM > 100)) {
+            track.respawnFadeAt = now;
+            track.isRespawnFrame = true;
+            track.lat = drPos.lat;
+            track.lng = drPos.lng;
+            track.s = drPos.s;
+            track.corrOffsetLat = 0;
+            track.corrOffsetLng = 0;
+          } else {
+            track.corrOffsetLat = track.lat - drPos.lat;
+            track.corrOffsetLng = track.lng - drPos.lng;
+            track.corrStartAt = now;
+          }
         }
         track.isWaitingUpdate = false;
 
@@ -708,7 +717,10 @@ export class BusInterpolator {
         lat: pA[0] + ptT * (pB[0] - pA[0]),
         lng: pA[1] + ptT * (pB[1] - pA[1]),
         s: targetS,
-        segIdx: seg
+        segIdx: seg,
+        bearing: (pA[0] !== pB[0] || pA[1] !== pB[1])
+          ? ((Math.atan2((pB[1] - pA[1]) * Math.cos(pA[0] * Math.PI / 180), pB[0] - pA[0]) * 180 / Math.PI) + 360) % 360
+          : tr.heading
       };
     }
     const rad = (tr.heading || 0) * Math.PI / 180;
@@ -835,22 +847,30 @@ export class BusInterpolator {
           ? clampedElapsed
           : 90 + (clampedElapsed - 90) * (1 - (clampedElapsed - 90) / 60);
         const decay = clampedElapsed <= 90 ? 1 : Math.max(0, 1 - (clampedElapsed - 90) / 30);
-        const baseDrSpd = (track.drSpeedMs && track.drSpeedMs > 0.2)
-          ? track.drSpeedMs
-          : (track.lastMovingSpeedMs && track.lastMovingSpeedMs > 0.2)
-            ? track.lastMovingSpeedMs
-            : (!track.isStopped ? ((corridor && track.isSnapped) ? 5.0 : 3.5) : 0);
+        const baseDrSpd = (corridor && track.isSnapped && !track.isStopped)
+          ? ((track.drSpeedMs && track.drSpeedMs > 0.2)
+              ? track.drSpeedMs
+              : (track.lastMovingSpeedMs && track.lastMovingSpeedMs > 0.2 ? track.lastMovingSpeedMs : 4.2))
+          : 0;
         const drSpd = baseDrSpd * decay;
-        if (!track.isParkedAge && !track.isStopped && baseDrSpd > 0.2 && elapsedSec <= 120) {
+        if (!track.isParkedAge && !track.isStopped && corridor && track.isSnapped && baseDrSpd > 0.2 && elapsedSec <= 120) {
           const origDr = track.drSpeedMs;
           track.drSpeedMs = baseDrSpd;
-          const drPos = this.computeDeadReckonPos(track, corridor, effectiveElapsed, track.isSnapped ? track.s : null);
+          const drPos = this.computeDeadReckonPos(track, corridor, effectiveElapsed, track.s);
           track.drSpeedMs = origDr;
-          track.s = drPos.s;
-          track.segIdx = drPos.segIdx;
-          nextLat = drPos.lat;
-          nextLng = drPos.lng;
-          targetV = drSpd;
+          // Monotonic forward-only road progression within the same fix/direction
+          if (Number.isFinite(drPos.s) && drPos.s >= (track.s || 0)) {
+            track.s = drPos.s;
+            track.segIdx = drPos.segIdx;
+            nextLat = drPos.lat;
+            nextLng = drPos.lng;
+            if (Number.isFinite(drPos.bearing)) track.heading = drPos.bearing;
+            targetV = drSpd;
+          } else {
+            nextLat = prevLat;
+            nextLng = prevLng;
+            targetV = 0;
+          }
           track.isWaitingUpdate = false;
         } else {
           nextLat = prevLat;
