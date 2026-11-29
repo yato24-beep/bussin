@@ -311,7 +311,7 @@ class BussinApp {
           this.reportViewportToBackend();
           this.prefetchInViewRoutes();
         }
-      }, 15000);
+      }, 8000);
     }
   }
 

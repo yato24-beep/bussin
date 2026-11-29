@@ -191,7 +191,7 @@ export class MinHeapScheduler {
         const rid = busState.routeParentId[s];
         if (rid) this.viewerRoutes.add(rid);
       }
-      const corridorRoutes = geometryStore.findRoutesInBbox(b.minLng - pad, b.minLat - pad, b.maxLng + pad, b.maxLat + pad, 200);
+      const corridorRoutes = geometryStore.findRoutesInBbox(b.minLng - pad, b.minLat - pad, b.maxLng + pad, b.maxLat + pad, 60);
       for (const rid of corridorRoutes) {
         this.viewerRoutes.add(rid);
       }
@@ -215,11 +215,12 @@ export class MinHeapScheduler {
 
     if (!this.shedViewerTier && this.viewerRoutes.has(routeId)) {
       if (hadBuses || busState.hasFreshBusForRoute(routeId, 300)) {
-        const viewerMs = this.viewerRoutes.size > 60 ? 15000 : 12000;
+        // Cap viewer-tier demand at ~4 req/s so every route in view updates reliably without starving the rest of the city
+        const viewerMs = Math.max(10000, Math.min(35000, this.viewerRoutes.size * 250));
         return { ms: viewerMs, tier: 'viewer' };
       }
-      // Empty route in viewport: check every 60s instead of wasting 10s slots on off-duty routes
-      return { ms: 60000, tier: 'live' };
+      // Empty route in viewport: check every 90s instead of wasting viewer slots
+      return { ms: 90000, tier: 'live' };
     }
     if (hadBuses) {
       const obsIv = this.routeFixIntervalSec.get(routeId) || 32;
