@@ -214,8 +214,12 @@ export class MinHeapScheduler {
     const isPriorityOutskirts = /\b(EXP|VV-EXP|NICE|KIA|TMK|CPT|KNP|DBP|HSK|ANK|DLP)\b|^O\s|^500|^G-/i.test(rNo);
 
     if (!this.shedViewerTier && this.viewerRoutes.has(routeId)) {
-      const viewerMs = this.viewerRoutes.size > 60 ? 15000 : 10000;
-      return { ms: viewerMs, tier: 'viewer' };
+      if (hadBuses || busState.hasFreshBusForRoute(routeId, 300)) {
+        const viewerMs = this.viewerRoutes.size > 60 ? 15000 : 12000;
+        return { ms: viewerMs, tier: 'viewer' };
+      }
+      // Empty route in viewport: check every 60s instead of wasting 10s slots on off-duty routes
+      return { ms: 60000, tier: 'live' };
     }
     if (hadBuses) {
       const obsIv = this.routeFixIntervalSec.get(routeId) || 32;
