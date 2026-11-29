@@ -373,6 +373,11 @@ export class BusInterpolator {
           glideDurMs: 16000,
           rawLat: newLat,
           rawLng: newLng,
+          rawS: packetS,
+          drSpeedMs: speedMs > 1.39 ? Math.min(MAX_SPEED_MS, speedMs) : 0,
+          corrOffsetLat: 0,
+          corrOffsetLng: 0,
+          corrStartAt: now,
           nextStop,
           eta,
           ageSec
@@ -482,6 +487,7 @@ export class BusInterpolator {
         track.isOffRoute = isOffRoute;
         track.rawLat = newLat;
         track.rawLng = newLng;
+        track.rawS = packetS;
         track.fixTs = packetFixTs;
         track.lastFixReceivedTime = now;
 
@@ -597,6 +603,9 @@ export class BusInterpolator {
         track.lowConfidence = lowConfidence;
         track.isParkedAge = isParkedAge;
         track.lastMovingSpeedMs = trueArcSpeedMs;
+        const baseSpd = speedMs > 0.5 ? speedMs : trueArcSpeedMs;
+        track.drSpeedMs = Math.min(MAX_SPEED_MS, baseSpd, track.maxAllowedSpeedMs || MAX_SPEED_MS);
+        track.vTarget = track.drSpeedMs;
 
         if (isParkedAge || this.isCachedMode) {
           // Parked (>30 min old) or cached mode: snap to latest fix
@@ -611,42 +620,29 @@ export class BusInterpolator {
           continue;
         }
 
-        if (lowConfidence) {
-          if (dispFromDisplayed > 100) {
-            // >100m correction: short cross-fade instead of direct jump
-            track.respawnFadeAt = now;
-            track.isRespawnFrame = true;
-            track.lat = newLat;
-            track.lng = newLng;
-            track.s = packetS;
-            track.interpFixMonoT = fixMonoT;
-            track.glideFrom = null;
-            track.glideTo = null;
-            track.isWaitingUpdate = true;
-            track.segT = 1.0;
-          } else {
-            // <=100m correction: eased speed-capped glide (no jump > 15m)
-            track.glideFrom = prevDisplayed;
-            track.glideTo = { lat: newLat, lng: newLng, s: packetS, monoT: fixMonoT, direction, isSnapped, matchedPath: null };
-            track.glideStartAt = now;
-            track.glideDurMs = Math.max(2000, Math.round((dispFromDisplayed / 8) * 1000));
-            track.isWaitingUpdate = false;
-          }
-          continue;
+        const geom = this.routeGeoms.get(track.routeParentId);
+        const corridor = geom ? (direction === 'DOWN' ? geom.down : geom.up) : null;
+        const drElapsed = Math.min(120, Math.max(0, (srvNow - packetFixTs) / 1000));
+        const drPos = this.computeDeadReckonPos(
+          { rawLat: newLat, rawLng: newLng, rawS: packetS, heading: newHeading, isSnapped, drSpeedMs: track.drSpeedMs },
+          corridor,
+          drElapsed,
+          track.s
+        );
+        const corrDistM = haversineMeters(track.lat, track.lng, drPos.lat, drPos.lng);
+        if (corrDistM > 150 || (lowConfidence && corrDistM > 100)) {
+          track.respawnFadeAt = now;
+          track.isRespawnFrame = true;
+          track.lat = drPos.lat;
+          track.lng = drPos.lng;
+          track.s = drPos.s;
+          track.corrOffsetLat = 0;
+          track.corrOffsetLng = 0;
+        } else {
+          track.corrOffsetLat = track.lat - drPos.lat;
+          track.corrOffsetLng = track.lng - drPos.lng;
+          track.corrStartAt = now;
         }
-
-        track.glideFrom = prevDisplayed;
-        track.glideTo = {
-          lat: newLat,
-          lng: newLng,
-          s: packetS,
-          monoT: fixMonoT,
-          direction,
-          isSnapped,
-          matchedPath
-        };
-        track.glideStartAt = now;
-        track.glideDurMs = Math.round(Math.max(realGapMs, minDurForRealSpeedMs));
         track.isWaitingUpdate = false;
 
         const expectedInterval = Math.max(4, Math.min(45, dtFixSec));
@@ -704,6 +700,39 @@ export class BusInterpolator {
         this.busTracks.delete(tid);
       }
     }
+  }
+
+  computeDeadReckonPos(tr, corridor, elapsedSec, minS = null) {
+    const spd = tr.drSpeedMs || 0;
+    const distM = spd * Math.max(0, Math.min(120, elapsedSec));
+    if (tr.isSnapped && corridor && corridor.points?.length >= 2 && Number.isFinite(tr.rawS)) {
+      let targetS = tr.rawS + distM;
+      if (Number.isFinite(minS)) targetS = Math.max(minS, targetS);
+      targetS = Math.min(corridor.totalDist || targetS, targetS);
+      const pts = corridor.points;
+      const cum = corridor.cumDist;
+      let seg = tr.segIdx || 0;
+      if (seg >= pts.length - 1) seg = pts.length - 2;
+      while (seg < pts.length - 2 && cum[seg + 1] < targetS) seg++;
+      while (seg > 0 && cum[seg] > targetS) seg--;
+      const pA = pts[seg];
+      const pB = pts[seg + 1] || pA;
+      const segLen = cum[seg + 1] - cum[seg];
+      const ptT = segLen > 0 ? Math.max(0, Math.min(1, (targetS - cum[seg]) / segLen)) : 0;
+      return {
+        lat: pA[0] + ptT * (pB[0] - pA[0]),
+        lng: pA[1] + ptT * (pB[1] - pA[1]),
+        s: targetS,
+        segIdx: seg
+      };
+    }
+    const rad = (tr.heading || 0) * Math.PI / 180;
+    return {
+      lat: tr.rawLat + (distM * Math.cos(rad)) / METERS_PER_LAT,
+      lng: tr.rawLng + (distM * Math.sin(rad)) / METERS_PER_LNG,
+      s: tr.rawS || 0,
+      segIdx: tr.segIdx || 0
+    };
   }
 
   step(now, dt) {
@@ -799,153 +828,40 @@ export class BusInterpolator {
 
         let nextLat = prevLat;
         let nextLng = prevLng;
-        let targetV = track.vTarget || 0;
+        let targetV = 0;
 
-        if (track.glideFrom && track.glideTo) {
-          const f0 = track.glideFrom;
-          const f1 = track.glideTo;
-          const durMs = Math.max(1000, track.glideDurMs || 16000);
-          const u = Math.max(0, Math.min(1, (now - track.glideStartAt) / durMs));
-          track.isWaitingUpdate = u >= 1;
-          track.interpFixMonoT = f0.monoT + u * (f1.monoT - f0.monoT);
-          track.renderLagSec = Math.max(0, (now - track.interpFixMonoT) / 1000);
-
-          if (u >= 1) {
-            const extrapSec = (now - (track.glideStartAt + durMs)) / 1000;
-            const lastSpd = track.lastMovingSpeedMs || 0;
-            const decayMult = totalAge >= 120
-              ? Math.max(0, 1 - (totalAge - 120) / 20)
-              : Math.max(0.2, 1 - extrapSec / 90);
-            if (!track.isStopped && !track.isParkedAge && !track.lowConfidence && lastSpd > 1.39 && extrapSec >= 0 && extrapSec <= 90 && decayMult > 0.01) {
-              // Bounded extrapolation <=90s along matched road/corridor; decaying to 0 within 20s if age 120-300s
-              const vExtrap = Math.min(MAX_SPEED_MS, lastSpd * decayMult);
-              const stepExtrapM = vExtrap * Math.max(0.001, dt);
-              if (track.isSnapped && corridor && corridor.points?.length >= 2 && Number.isFinite(track.s)) {
-                const nextS = Math.min(corridor.totalDist || track.s, track.s + stepExtrapM);
-                track.s = nextS;
-                const pts = corridor.points;
-                const cum = corridor.cumDist;
-                let seg = track.segIdx || 0;
-                if (seg >= pts.length - 1) seg = pts.length - 2;
-                while (seg < pts.length - 2 && cum[seg + 1] < nextS) seg++;
-                const pA = pts[seg];
-                const pB = pts[seg + 1] || pA;
-                const segLen = cum[seg + 1] - cum[seg];
-                const ptT = segLen > 0 ? Math.max(0, Math.min(1, (nextS - cum[seg]) / segLen)) : 0;
-                nextLat = pA[0] + ptT * (pB[0] - pA[0]);
-                nextLng = pA[1] + ptT * (pB[1] - pA[1]);
-              } else {
-                const rad = (track.heading || 0) * Math.PI / 180;
-                nextLat = prevLat + (stepExtrapM * Math.cos(rad)) / METERS_PER_LAT;
-                nextLng = prevLng + (stepExtrapM * Math.sin(rad)) / METERS_PER_LNG;
-              }
-              targetV = vExtrap;
-            } else {
-              nextLat = prevLat;
-              nextLng = prevLng;
-              targetV = 0;
-            }
-          } else {
-            const directM = haversineMeters(f0.lat, f0.lng, f1.lat, f1.lng);
-            const hasMatchedRoad = Array.isArray(f1.matchedPath) && f1.matchedPath.length >= 2;
-            const canPoly = f0.isSnapped && f1.isSnapped && f0.direction === f1.direction && corridor && corridor.points?.length >= 2 && f1.s >= f0.s && (f1.s - f0.s) <= 1800 && (f1.s - f0.s) <= (directM * 1.35 + 30);
-            if (hasMatchedRoad) {
-              const mPts = f1.matchedPath;
-              if (!f1._matchedCum) {
-                const cum = new Float64Array(mPts.length);
-                for (let k = 1; k < mPts.length; k++) {
-                  cum[k] = cum[k - 1] + haversineMeters(mPts[k - 1][0], mPts[k - 1][1], mPts[k][0], mPts[k][1]);
-                }
-                f1._matchedCum = cum;
-                f1._matchedTotal = cum[mPts.length - 1];
-              }
-              const tot = f1._matchedTotal;
-              if (tot > 0.5) {
-                const targetD = u * tot;
-                let seg = 0;
-                while (seg < mPts.length - 2 && f1._matchedCum[seg + 1] < targetD) seg++;
-                const pA = mPts[seg];
-                const pB = mPts[seg + 1] || pA;
-                const segLen = f1._matchedCum[seg + 1] - f1._matchedCum[seg];
-                const ptT = segLen > 0 ? Math.max(0, Math.min(1, (targetD - f1._matchedCum[seg]) / segLen)) : 0;
-                nextLat = pA[0] + ptT * (pB[0] - pA[0]);
-                nextLng = pA[1] + ptT * (pB[1] - pA[1]);
-                const dy = (pB[0] - pA[0]) * METERS_PER_LAT;
-                const dx = (pB[1] - pA[1]) * METERS_PER_LNG;
-                if (Math.abs(dx) > 0.05 || Math.abs(dy) > 0.05) {
-                  track.heading = (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
-                }
-                targetV = tot / (durMs / 1000);
-              } else {
-                nextLat = f1.lat;
-                nextLng = f1.lng;
-                targetV = 0;
-              }
-            } else if (canPoly) {
-              const targetS = f0.s + u * (f1.s - f0.s);
-              track.s = targetS;
-              const points = corridor.points;
-              const cumDist = corridor.cumDist;
-              let seg = track.segIdx || 0;
-              if (seg >= points.length - 1) seg = points.length - 2;
-              while (seg < points.length - 2 && cumDist[seg + 1] < targetS) seg++;
-              while (seg > 0 && cumDist[seg] > targetS) seg--;
-              track.segIdx = seg;
-              const pA = points[seg];
-              const pB = points[seg + 1] || pA;
-              const segLen = cumDist[seg + 1] - cumDist[seg];
-              const ptT = segLen > 0 ? Math.max(0, Math.min(1, (targetS - cumDist[seg]) / segLen)) : 0;
-              nextLat = pA[0] + ptT * (pB[0] - pA[0]);
-              nextLng = pA[1] + ptT * (pB[1] - pA[1]);
-              if (haversineMeters(prevLat, prevLng, nextLat, nextLng) > 25) {
-                // Polyline s mismatch with f0.lat/lng -> disable polyline for this segment to prevent snap jump
-                f0.isSnapped = false;
-                nextLat = f0.lat + u * (f1.lat - f0.lat);
-                nextLng = f0.lng + u * (f1.lng - f0.lng);
-                targetV = haversineMeters(f0.lat, f0.lng, f1.lat, f1.lng) / (durMs / 1000);
-              } else {
-                targetV = (f1.s - f0.s) / (durMs / 1000);
-              }
-            } else {
-              nextLat = f0.lat + u * (f1.lat - f0.lat);
-              nextLng = f0.lng + u * (f1.lng - f0.lng);
-              targetV = haversineMeters(f0.lat, f0.lng, f1.lat, f1.lng) / (durMs / 1000);
-            }
-          }
-        } else {
-          // Cold start (1st fix): move immediately if speedMs > 1.39 m/s and < 120s old
+        // F4: Latest-fix dead reckoning for up to 120s along matched road/corridor
+        const elapsedSec = track.fixTs ? Math.max(0, (srvNow - track.fixTs) / 1000) : (track.ageSec || 0);
+        const activeElapsed = Math.min(120, elapsedSec);
+        const drSpd = track.drSpeedMs || 0;
+        if (!track.isParkedAge && !track.isStopped && drSpd > 0.2 && elapsedSec <= 120) {
+          const drPos = this.computeDeadReckonPos(track, corridor, activeElapsed, track.isSnapped ? track.s : null);
+          track.s = drPos.s;
+          track.segIdx = drPos.segIdx;
+          nextLat = drPos.lat;
+          nextLng = drPos.lng;
+          targetV = drSpd;
           track.isWaitingUpdate = false;
-          track.renderLagSec = track.interpFixMonoT ? Math.max(0, (now - track.interpFixMonoT) / 1000) : (track.ageSec || 0);
-          const extrapSec = track.extrapStartAt ? (now - track.extrapStartAt) / 1000 : 0;
-          const lastSpd = track.lastMovingSpeedMs || 0;
-          const decayMult = totalAge >= 120
-            ? Math.max(0, 1 - (totalAge - 120) / 20)
-            : Math.max(0.2, 1 - extrapSec / 90);
-          if (!track.isStopped && !track.isParkedAge && !track.lowConfidence && lastSpd > 1.39 && extrapSec <= 90 && decayMult > 0.01) {
-            const vExtrap = Math.min(MAX_SPEED_MS, lastSpd * decayMult);
-            const stepExtrapM = vExtrap * Math.max(0.001, dt);
-            if (track.isSnapped && corridor && corridor.points?.length >= 2 && Number.isFinite(track.s)) {
-              const nextS = Math.min(corridor.totalDist || track.s, track.s + stepExtrapM);
-              track.s = nextS;
-              const pts = corridor.points;
-              const cum = corridor.cumDist;
-              let seg = track.segIdx || 0;
-              if (seg >= pts.length - 1) seg = pts.length - 2;
-              while (seg < pts.length - 2 && cum[seg + 1] < nextS) seg++;
-              const pA = pts[seg];
-              const pB = pts[seg + 1] || pA;
-              const segLen = cum[seg + 1] - cum[seg];
-              const ptT = segLen > 0 ? Math.max(0, Math.min(1, (nextS - cum[seg]) / segLen)) : 0;
-              nextLat = pA[0] + ptT * (pB[0] - pA[0]);
-              nextLng = pA[1] + ptT * (pB[1] - pA[1]);
-            } else {
-              const rad = (track.heading || 0) * Math.PI / 180;
-              nextLat = prevLat + (stepExtrapM * Math.cos(rad)) / METERS_PER_LAT;
-              nextLng = prevLng + (stepExtrapM * Math.sin(rad)) / METERS_PER_LNG;
-            }
-            targetV = vExtrap;
+        } else {
+          nextLat = prevLat;
+          nextLng = prevLng;
+          targetV = 0;
+          track.isWaitingUpdate = elapsedSec > 120;
+        }
+
+        // Critically-damped <=1.5s correction offset when a new fix arrives
+        if (track.corrOffsetLat || track.corrOffsetLng) {
+          const corrAgeSec = Math.max(0, (now - (track.corrStartAt || now)) / 1000);
+          const damp = corrAgeSec >= 1.5 ? 0 : Math.exp(-corrAgeSec / 0.35);
+          if (damp === 0) {
+            track.corrOffsetLat = 0;
+            track.corrOffsetLng = 0;
+          } else {
+            nextLat += track.corrOffsetLat * damp;
+            nextLng += track.corrOffsetLng * damp;
           }
         }
+        track.renderLagSec = Math.max(0, elapsedSec - activeElapsed);
 
         track.v = Math.max(0, Math.min(MAX_SPEED_MS, track.maxAllowedSpeedMs || MAX_SPEED_MS, targetV));
         // Frame jump guard: never jump > 15 m between consecutive continuous frames
