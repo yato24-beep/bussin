@@ -215,17 +215,17 @@ export class MinHeapScheduler {
 
     if (!this.shedViewerTier && this.viewerRoutes.has(routeId)) {
       if (hadBuses || busState.hasFreshBusForRoute(routeId, 300)) {
-        // Poll viewport routes as fast as 5s (scaled to <= ~4-5 req/s so no route starves)
-        const viewerMs = Math.max(5000, Math.min(25000, this.viewerRoutes.size * 200));
+        // Poll viewport routes every 5-15s under higher cap
+        const viewerMs = Math.max(5000, Math.min(15000, this.viewerRoutes.size * 80));
         return { ms: viewerMs, tier: 'viewer' };
       }
       // Empty route in viewport: check every 90s instead of wasting viewer slots
       return { ms: 90000, tier: 'live' };
     }
     if (hadBuses) {
-      const obsIv = this.routeFixIntervalSec.get(routeId) || 32;
-      const maxIv = isPriorityOutskirts ? 36 : 42;
-      const clamped = Math.max(20, Math.min(maxIv, Math.round(obsIv * 0.85)));
+      const obsIv = this.routeFixIntervalSec.get(routeId) || 20;
+      const maxIv = isPriorityOutskirts ? 18 : 22;
+      const clamped = Math.max(10, Math.min(maxIv, Math.round(obsIv * 0.65)));
       return { ms: clamped * 1000, tier: 'live' };
     }
     // Keep polling brisk while any bus on this route has a fix < 15 min old

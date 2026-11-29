@@ -30,9 +30,9 @@ export const CONFIG = {
   PORT: parseInt(process.env.PORT || '3001', 10),
   FRONTEND_ORIGIN: process.env.FRONTEND_ORIGIN || '*',
   BMTC_BASE_URL: process.env.BMTC_BASE_URL || 'https://bmtcmobileapi.karnataka.gov.in/WebAPI',
-  POLLER_CONCURRENCY: parseInt(process.env.POLLER_CONCURRENCY || '8', 10),
-  POLLER_MAX_REQ_PER_SEC: parseInt(process.env.POLLER_MAX_REQ_PER_SEC || '8', 10),
-  OVERNIGHT_MAX_REQ_PER_SEC: parseInt(process.env.OVERNIGHT_MAX_REQ_PER_SEC || '4', 10),
+  POLLER_CONCURRENCY: parseInt(process.env.POLLER_CONCURRENCY || '24', 10),
+  POLLER_MAX_REQ_PER_SEC: parseInt(process.env.POLLER_MAX_REQ_PER_SEC || '40', 10),
+  OVERNIGHT_MAX_REQ_PER_SEC: parseInt(process.env.OVERNIGHT_MAX_REQ_PER_SEC || '12', 10),
 
   // Single source of truth for bus freshness states (30 min window includes stopped/terminus buses)
   LIVE_MAX_AGE_SEC: 300,
