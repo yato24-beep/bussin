@@ -31,27 +31,10 @@ export function classifyBusType(serviceType = '', routeNo = '', vehicleNumber = 
   const st = String(serviceType || '').toUpperCase().trim();
   const stId = Number(serviceTypeId || 0);
 
-  // 1. Feeder: any token starting with 'MF'
-  const isFeederToken = tokens.some(tok =>
-    CLASSIFICATION_CONFIG.FEEDER_TOKEN_PREFIXES.some(p => tok.startsWith(p))
-  );
-  if (isFeederToken) {
-    return {
-      typeCode: 'feeder',
-      subFamily: 'mf',
-      name: 'Feeder',
-      code: 3,
-      isExpress: false,
-      isAC: false,
-      isFeeder: true,
-      isStandard: false,
-      source: 'prefix'
-    };
-  }
-
-  // 2. Express (EXP token): any token starting with 'EX'
-  const hasExpressToken = CLASSIFICATION_CONFIG.EXPRESS_FAMILIES.EXP && tokens.some(tok =>
-    CLASSIFICATION_CONFIG.EXPRESS_TOKEN_PREFIXES.some(p => tok.startsWith(p))
+  // 1. Express (EXP token or VVEXP): any token starting with 'EX' or 'VVEXP'
+  const hasExpressToken = CLASSIFICATION_CONFIG.EXPRESS_FAMILIES.EXP && (
+    tokens.some(tok => CLASSIFICATION_CONFIG.EXPRESS_TOKEN_PREFIXES.some(p => tok.startsWith(p))) ||
+    /VVEXP/i.test(rawUpper)
   );
   if (hasExpressToken) {
     return {
@@ -67,7 +50,7 @@ export function classifyBusType(serviceType = '', routeNo = '', vehicleNumber = 
     };
   }
 
-  // 3. AC: upstream servicetypeid 73, V- / KIA- prefixes, or -AC suffix
+  // 2. AC: upstream servicetypeid 73 first, then V- / KIA- prefixes or -AC suffix
   const isUpstreamAC = CLASSIFICATION_CONFIG.AC_SERVICE_TYPE_IDS.includes(stId) ||
     (st.includes('AC') && !st.includes('NON AC') && !st.includes('NON-AC') && !st.includes('NONAC'));
   const isAcPrefix = CLASSIFICATION_CONFIG.AC_ROUTE_PREFIXES.some(p => rawUpper.startsWith(p)) || /-AC\b/.test(rawUpper);
@@ -85,14 +68,33 @@ export function classifyBusType(serviceType = '', routeNo = '', vehicleNumber = 
     };
   }
 
-  // 4. Express & Ring Road families (when EXPRESS_STRICT is false)
+  // 3. Feeder: non-AC routes with any token starting with 'MF'
+  const isFeederToken = tokens.some(tok =>
+    CLASSIFICATION_CONFIG.FEEDER_TOKEN_PREFIXES.some(p => tok.startsWith(p))
+  );
+  if (isFeederToken) {
+    return {
+      typeCode: 'feeder',
+      subFamily: 'mf',
+      name: 'Feeder',
+      code: 3,
+      isExpress: false,
+      isAC: false,
+      isFeeder: true,
+      isStandard: false,
+      source: 'prefix'
+    };
+  }
+
+  // 4. Express & Ring Road families (when EXPRESS_STRICT is false): 500-x, G-, KBS, NICE-
   if (!CLASSIFICATION_CONFIG.EXPRESS_STRICT) {
     const isRingRoad = CLASSIFICATION_CONFIG.EXPRESS_FAMILIES.RING_ROAD && /^500(\b|[-/\s])/.test(rawUpper);
     const isG = CLASSIFICATION_CONFIG.EXPRESS_FAMILIES.G_SERIES && (/^G-/.test(rawUpper) || /^G\s/.test(rawUpper));
     const isKbs = CLASSIFICATION_CONFIG.EXPRESS_FAMILIES.KBS && rawUpper.includes('KBS');
+    const isNice = /^NICE[-\s]/.test(rawUpper);
 
-    if (isRingRoad || isG || isKbs) {
-      const subFamily = isRingRoad ? 'ring' : (isG ? 'g' : 'kbs');
+    if (isRingRoad || isG || isKbs || isNice) {
+      const subFamily = isRingRoad ? 'ring' : (isG ? 'g' : (isKbs ? 'kbs' : 'exp'));
       return {
         typeCode: 'express',
         subFamily,

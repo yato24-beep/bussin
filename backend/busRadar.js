@@ -162,7 +162,7 @@ class BusRadar {
           for (const b of data.buses) {
             const fixTs = Number(b[18]) || data.timestamp;
             const ageMs = now - fixTs;
-            if (ageMs > 86400000) { // Keep vehicles seen in last 24 hours
+            if (ageMs > 7200000) { // Cut parked retention to 2 hours
               skippedOld++;
               continue;
             }
@@ -190,6 +190,7 @@ class BusRadar {
               typeClass: b[20] || 'standard',
               isOnDuty: b[21] !== undefined ? b[21] === 1 : true,
               isDetour: b[22] === 1,
+              subFamily: b[23] || 'std',
               isCachedFallback: true,
               lastSeen: fixTs
             });
@@ -218,14 +219,15 @@ class BusRadar {
         const now = Date.now();
         for (const b of this.buses.values()) {
           const fixTs = b.fixTs || b.lastSeen || now;
-          if (now - fixTs > 86400000) continue; // Keep <= 24h in snapshot
+          if (now - fixTs > 7200000) continue; // Keep <= 2h in snapshot
           liveBuses.push([
             b.id, b.plate, b.route, b.lat, b.lng, b.heading, b.speed || 0, b.typeCode,
             b.nextStop, b.eta, Math.max(0, Math.floor((now - fixTs) / 1000)),
             b.isOffRoute ? 1 : 0, [], b.isExpress ? 1 : 0, b.routeParentId || 0,
             b.direction || 'UP', b.s || 0, b.speedMs || 0, fixTs,
             b.isSnapped ? 1 : 0, b.typeClass || 'standard',
-            b.isOnDuty !== false ? 1 : 0, b.isDetour ? 1 : 0
+            b.isOnDuty !== false ? 1 : 0, b.isDetour ? 1 : 0,
+            b.subFamily || 'std'
           ]);
         }
         if (liveBuses.length > 0) {
@@ -1199,9 +1201,9 @@ class BusRadar {
     let removed = 0;
 
     for (const [id, bus] of this.buses.entries()) {
-      // Retain up to 24 hours (86400s) in store
+      // Retain up to 2 hours (7200s) in store
       const seenAgeMs = now - (bus.lastSeen || bus.fixTs);
-      if (seenAgeMs > 86400000) {
+      if (seenAgeMs > 7200000) {
         this.buses.delete(id);
         this.droppedBusIds.add(id);
         this.funnel.cleanupDropped++;

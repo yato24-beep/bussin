@@ -183,6 +183,10 @@ class BussinApp {
             <span>${this.t('Feeder', 'ಫೀಡರ್')}</span>
             <span class="filter-count tabular-nums" id="count-feeder">0</span>
           </button>
+          <button class="filter-chip" id="btn-show-delayed" title="Show delayed buses (5-30 min old)">
+            <span>Show delayed</span>
+            <span class="filter-count tabular-nums" id="count-delayed">0</span>
+          </button>
           <button class="filter-chip" id="btn-show-parked" title="Show parked (>30 min old, never counted or moved)">
             <span>Show parked</span>
             <span class="filter-count tabular-nums" id="count-parked">0</span>
@@ -250,6 +254,7 @@ class BussinApp {
           <span>poll: <span class="debug-val" id="dbg-pollbytes">0KB</span></span>
           <span>&bull;</span>
           <span>last fix age p50/p95: <span class="debug-val" id="dbg-fixp50">0s</span> / <span class="debug-val" id="dbg-fixp95">0s</span></span>
+          <button id="dbg-export-csv" style="margin-left:8px;padding:2px 8px;border-radius:4px;border:1px solid #555;background:#222;color:#fff;font-size:11px;cursor:pointer;">Export Viewport CSV</button>
         </div>
       ` : ''}
     `;
@@ -401,6 +406,16 @@ class BussinApp {
       this.syncUnifiedCounts(false);
     });
 
+    const showDelayedBtn = document.getElementById('btn-show-delayed');
+    if (showDelayedBtn) {
+      showDelayedBtn.addEventListener('click', () => {
+        if (this.map?.interpolator) {
+          this.map.interpolator.showDelayed = !this.map.interpolator.showDelayed;
+          showDelayedBtn.classList.toggle('active', this.map.interpolator.showDelayed);
+        }
+      });
+    }
+
     const showParkedBtn = document.getElementById('btn-show-parked');
     if (showParkedBtn) {
       showParkedBtn.addEventListener('click', () => {
@@ -409,6 +424,11 @@ class BussinApp {
           showParkedBtn.classList.toggle('active', this.map.interpolator.showParked);
         }
       });
+    }
+
+    const exportCsvBtn = document.getElementById('dbg-export-csv');
+    if (exportCsvBtn) {
+      exportCsvBtn.addEventListener('click', () => this.exportViewportCsv());
     }
 
     document.getElementById('btn-banner-clear').addEventListener('click', () => {
@@ -1468,15 +1488,14 @@ class BussinApp {
 
     const liveN = counts.live ?? counts.live5m ?? counts.all;
     const delayedN = counts.delayed ?? 0;
-    document.getElementById('count-all').innerText = `${liveN} live +${delayedN} delayed`;
-    const fmtCat = (cat) => {
-      const d = counts.delayedByType?.[cat] || 0;
-      return d > 0 ? `${counts[cat]} +${d}` : String(counts[cat]);
-    };
-    document.getElementById('count-standard').innerText = fmtCat('standard');
-    document.getElementById('count-ac').innerText = fmtCat('ac');
-    document.getElementById('count-express').innerText = fmtCat('express');
-    document.getElementById('count-feeder').innerText = fmtCat('feeder');
+    this.totalBusCount = liveN;
+    document.getElementById('count-all').innerText = String(liveN);
+    document.getElementById('count-standard').innerText = String(counts.standard);
+    document.getElementById('count-ac').innerText = String(counts.ac);
+    document.getElementById('count-express').innerText = String(counts.express);
+    document.getElementById('count-feeder').innerText = String(counts.feeder);
+    const delayedEl = document.getElementById('count-delayed');
+    if (delayedEl) delayedEl.innerText = String(delayedN);
     const parkedEl = document.getElementById('count-parked');
     if (parkedEl) parkedEl.innerText = String(counts.parked ?? 0);
 
@@ -1531,6 +1550,36 @@ class BussinApp {
     this.updateStatusDisplay();
   }
 
+  exportViewportCsv() {
+    if (!this.map?.map || !this.map?.interpolator) return;
+    const b = this.map.map.getBounds();
+    const rows = ['route,vehicle_id,plate,fix_age_sec,state,category,sub_family,hidden_reason'];
+    for (const tr of this.map.interpolator.busTracks.values()) {
+      if (tr.lng < b.getWest() || tr.lng > b.getEast() || tr.lat < b.getSouth() || tr.lat > b.getNorth()) continue;
+      const age = Math.round(tr.ageSec || 0);
+      const state = tr.isParkedAge ? 'parked' : (tr.isStopped ? 'stopped' : (tr.lowConfidence ? 'lowConfidence' : (tr.isDetour ? 'detour' : (age > 300 ? 'delayed' : 'live'))));
+      let hiddenReason = 'visible';
+      if (tr.isParkedAge && !this.map.interpolator.showParked) hiddenReason = 'parked_toggle_off';
+      else if (age > 300 && !tr.isParkedAge && !this.map.interpolator.showDelayed) hiddenReason = 'delayed_toggle_off';
+      else if (this.activeFilter !== 'all' && tr.typeClass !== this.activeFilter) hiddenReason = `filtered_${this.activeFilter}`;
+      rows.push([
+        JSON.stringify(tr.route || ''),
+        tr.id,
+        JSON.stringify(tr.plate || ''),
+        age,
+        state,
+        tr.typeClass || 'standard',
+        tr.subFamily || 'std',
+        hiddenReason
+      ].join(','));
+    }
+    const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `bussin_viewport_${Date.now()}.csv`;
+    a.click();
+  }
+
   updateFilterNotice() {
     const notice = document.getElementById('filter-notice');
     const txt = document.getElementById('filter-notice-text');
@@ -1540,8 +1589,10 @@ class BussinApp {
       return;
     }
     const labels = { standard: 'Standard bus', ac: 'Vajra / Vayu Vajra (AC)', express: 'Express / Ring Road', feeder: 'Metro Feeder (MF)' };
-    const shown = this.lastUnifiedCounts?.filteredLiveTotal ?? this.lastCounts?.[this.activeFilter] ?? 0;
-    txt.innerText = `Showing ${labels[this.activeFilter] || this.activeFilter} only (${shown.toLocaleString()} of ${this.totalBusCount.toLocaleString()})`;
+    const shown = this.activeFilter === 'all'
+      ? (this.lastCounts?.live ?? this.totalBusCount)
+      : (this.lastCounts?.[this.activeFilter] ?? this.lastUnifiedCounts?.filteredLiveTotal ?? 0);
+    txt.innerText = `${labels[this.activeFilter] || this.activeFilter}: ${shown.toLocaleString()} of ${this.totalBusCount.toLocaleString()}`;
     notice.style.display = 'inline-flex';
   }
 

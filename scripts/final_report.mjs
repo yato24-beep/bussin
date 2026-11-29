@@ -58,7 +58,7 @@ for (const [label, fromQ, toQ] of [
               type: l.type,
               routeNo: l.routeNo,
               waitMin: l.waitMin ?? 0,
-              rideMin: l.durationMin ?? l.walkMin ?? 0,
+              rideMin: l.rideMin ?? l.durationMin ?? l.walkMin ?? 0,
               distanceKm: l.distanceKm ?? null,
               scheduleType: l.scheduleType || 'walk'
             }))

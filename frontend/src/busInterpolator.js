@@ -521,6 +521,12 @@ export class BusInterpolator {
         track.isDetour = isDetour;
         track.lowConfidence = lowConfidence;
         track.isParkedAge = isParkedAge;
+        if (realSpeedMs > 1.39) track.lastMovingSpeedMs = Math.min(MAX_SPEED_MS, realSpeedMs);
+        if (realGapMs >= 5000 && realGapMs <= 90000) {
+          track.expectedCadenceMs = track.expectedCadenceMs
+            ? Math.round(track.expectedCadenceMs * 0.7 + realGapMs * 0.3)
+            : realGapMs;
+        }
 
         if (isParkedAge) {
           // Parked (>30 min old): never move
@@ -532,16 +538,26 @@ export class BusInterpolator {
         }
 
         if (lowConfidence) {
-          // Gap > 60s or ambiguous road match: hold at newest fix instead of guessing a path
-          track.lat = newLat;
-          track.lng = newLng;
-          track.s = packetS;
-          track.interpFixMonoT = fixMonoT;
-          track.glideFrom = null;
-          track.glideTo = null;
-          track.isWaitingUpdate = true;
-          track.isRespawnFrame = true;
-          track.segT = 1.0;
+          if (dispFromDisplayed > 100) {
+            // >100m correction: short cross-fade instead of direct jump
+            track.respawnFadeAt = now;
+            track.isRespawnFrame = true;
+            track.lat = newLat;
+            track.lng = newLng;
+            track.s = packetS;
+            track.interpFixMonoT = fixMonoT;
+            track.glideFrom = null;
+            track.glideTo = null;
+            track.isWaitingUpdate = true;
+            track.segT = 1.0;
+          } else {
+            // <=100m correction: eased speed-capped glide (no jump > 15m)
+            track.glideFrom = prevDisplayed;
+            track.glideTo = { lat: newLat, lng: newLng, s: packetS, monoT: fixMonoT, direction, isSnapped, matchedPath: null };
+            track.glideStartAt = now;
+            track.glideDurMs = Math.max(2000, Math.round((dispFromDisplayed / 8) * 1000));
+            track.isWaitingUpdate = false;
+          }
           continue;
         }
 
@@ -556,7 +572,8 @@ export class BusInterpolator {
           matchedPath
         };
         track.glideStartAt = now;
-        track.glideDurMs = Math.round(Math.max(realGapMs, minDurForRealSpeedMs));
+        const targetCadenceMs = track.expectedCadenceMs || realGapMs;
+        track.glideDurMs = Math.round(Math.max(realGapMs, minDurForRealSpeedMs, Math.min(60000, targetCadenceMs)));
         track.isWaitingUpdate = false;
 
         const expectedInterval = Math.max(4, Math.min(45, dtFixSec));
@@ -622,6 +639,10 @@ export class BusInterpolator {
         hidden.stale++;
         continue;
       }
+      if (!track.isParkedAge && totalAge > 300 && !this.showDelayed && !isSelected && !isRouteMatch) {
+        hidden.stale++;
+        continue;
+      }
 
       const isSelected = track.id === this.selectedBusId;
       const isRouteMatch = (this.selectedRouteNo && track.route === this.selectedRouteNo) ||
@@ -671,10 +692,39 @@ export class BusInterpolator {
           track.renderLagSec = Math.max(0, (now - track.interpFixMonoT) / 1000);
 
           if (u >= 1) {
-            nextLat = f1.lat;
-            nextLng = f1.lng;
-            track.s = f1.s;
-            targetV = 0;
+            const extrapSec = (now - (track.glideStartAt + durMs)) / 1000;
+            const lastSpd = track.lastMovingSpeedMs || 0;
+            if (!track.isStopped && !track.isParkedAge && !track.lowConfidence && totalAge < 120 && lastSpd > 1.39 && extrapSec > 0 && extrapSec <= 60) {
+              // Bounded extrapolation <=60s along matched road/corridor at decaying last speed
+              const decay = Math.max(0.25, 1 - extrapSec / 60);
+              const vExtrap = Math.min(MAX_SPEED_MS, lastSpd * decay);
+              const stepExtrapM = vExtrap * Math.max(0.001, dt);
+              if (track.isSnapped && corridor && corridor.points?.length >= 2 && Number.isFinite(track.s)) {
+                const nextS = Math.min(corridor.totalDist || track.s, track.s + stepExtrapM);
+                track.s = nextS;
+                const pts = corridor.points;
+                const cum = corridor.cumDist;
+                let seg = track.segIdx || 0;
+                if (seg >= pts.length - 1) seg = pts.length - 2;
+                while (seg < pts.length - 2 && cum[seg + 1] < nextS) seg++;
+                const pA = pts[seg];
+                const pB = pts[seg + 1] || pA;
+                const segLen = cum[seg + 1] - cum[seg];
+                const ptT = segLen > 0 ? Math.max(0, Math.min(1, (nextS - cum[seg]) / segLen)) : 0;
+                nextLat = pA[0] + ptT * (pB[0] - pA[0]);
+                nextLng = pA[1] + ptT * (pB[1] - pA[1]);
+              } else {
+                const rad = (track.heading || 0) * Math.PI / 180;
+                nextLat = prevLat + (stepExtrapM * Math.cos(rad)) / METERS_PER_LAT;
+                nextLng = prevLng + (stepExtrapM * Math.sin(rad)) / METERS_PER_LNG;
+              }
+              targetV = vExtrap;
+            } else {
+              nextLat = f1.lat;
+              nextLng = f1.lng;
+              track.s = f1.s;
+              targetV = 0;
+            }
           } else {
             const directM = haversineMeters(f0.lat, f0.lng, f1.lat, f1.lng);
             const hasMatchedRoad = Array.isArray(f1.matchedPath) && f1.matchedPath.length >= 2;

@@ -18,7 +18,7 @@ const browser = await puppeteer.launch({ executablePath: findChrome(), headless:
 try {
   const page = await browser.newPage();
   await page.goto('http://127.0.0.1:5173', { waitUntil: 'domcontentloaded', timeout: 30000 });
-  await page.waitForFunction(() => (window.radarMap?.interpolator?.busTracks?.size || 0) > 100, { timeout: 30000 });
+  await page.waitForFunction(() => (window.radarMap?.interpolator?.busTracks?.size || 0) > 50, { timeout: 45000 });
 
   const samples = [];
   for (let t = 0; t < 5; t++) {

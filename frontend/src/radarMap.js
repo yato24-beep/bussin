@@ -974,102 +974,15 @@ export class RadarMap {
         }
       }
 
-      if (placedIdx === -1 && isForceDrawn) {
-        // Selected route / bus ALWAYS draws, bypassing declutter clustering
-        const u = computeUnionRect(pt, 18, 0, pillW, pillH);
+      if (placedIdx === -1) {
+        // Draw every stacked/overlapping bus individually with a deterministic staggered offset (never merge into +N)
         const idx = placed.length;
-        placed.push({ f, pt, baseLabel, sc, count: 1, members: [f.properties.id], ox: 18, oy: 0, ...u });
+        const ox = 18 + ((idx % 4) - 1.5) * 16;
+        const oy = ((idx % 5) - 2) * 18;
+        const u = computeUnionRect(pt, ox, oy, pillW, pillH);
+        placed.push({ f, pt, baseLabel, sc, count: 1, members: [f.properties.id], ox, oy, ...u });
         addToGrid(idx, u.ux, u.uy, u.uw, u.uh);
         continue;
-      }
-
-      // >=3.5s dwell hysteresis: keep individual pill until collision persists > 3.5s
-      const busId = f.properties.id;
-      let dwell = this.dwellMap.get(busId);
-      if (!dwell) {
-        dwell = { clustered: placedIdx === -1, pendingCluster: placedIdx === -1, pendingSince: nowMs, fadeStart: nowMs };
-        this.dwellMap.set(busId, dwell);
-      } else if (placedIdx !== -1) {
-        if (dwell.clustered) {
-          if (dwell.pendingCluster) {
-            dwell.pendingCluster = false;
-            dwell.pendingSince = nowMs;
-          } else if (nowMs - dwell.pendingSince >= 8000) {
-            dwell.clustered = false;
-            dwell.fadeStart = nowMs;
-          }
-        }
-      }
-
-      // If all offset slots collide, merge into the highest-priority colliding pill's +N cluster
-      if (placedIdx === -1 && firstColliderIdx !== -1) {
-        if (!dwell.clustered) {
-          if (!dwell.pendingCluster) {
-            dwell.pendingCluster = true;
-            dwell.pendingSince = nowMs;
-          } else if (nowMs - dwell.pendingSince >= 8000) {
-            dwell.clustered = true;
-            dwell.fadeStart = nowMs;
-          }
-        }
-
-        const winner = placed[firstColliderIdx];
-        if (!winner) continue;
-        winner.count++;
-        if (winner.members && !winner.members.includes(busId)) winner.members.push(busId);
-        const newLabel = `${winner.baseLabel} +${winner.count - 1}`;
-        const newDims = measurePillSize(newLabel, winner.sc);
-
-        let newOx = winner.ox < 0 ? -(newDims.widthCss + 18) : winner.ox;
-        let newOy = winner.oy;
-        let u = computeUnionRect(winner.pt, newOx, newOy, newDims.widthCss, newDims.heightCss);
-
-        let overlapIdx = collidesWithAny(u.ux, u.uy, u.uw, u.uh, firstColliderIdx);
-        if (overlapIdx !== -1) {
-          const shiftCandidates = getCandidateOffsets(newDims.widthCss);
-          let foundFree = false;
-          for (const [sox, soy] of shiftCandidates) {
-            const su = computeUnionRect(winner.pt, sox, soy, newDims.widthCss, newDims.heightCss);
-            if (collidesWithAny(su.ux, su.uy, su.uw, su.uh, firstColliderIdx) === -1) {
-              newOx = sox;
-              newOy = soy;
-              u = su;
-              foundFree = true;
-              break;
-            }
-          }
-          if (!foundFree) {
-            let guard = 0;
-            let hitIdx = collidesWithAny(u.ux, u.uy, u.uw, u.uh, firstColliderIdx);
-            while (hitIdx !== -1 && guard++ < 12) {
-              const targetP = placed[hitIdx];
-              if (!targetP || targetP.f.properties.isSelected === 1 || targetP.f.properties.isRouteMatch === 1) break;
-              placed[hitIdx] = null; // Mark absorbed in-place so grid indices stay valid!
-              winner.count += targetP.count;
-              if (winner.members && targetP.members) {
-                for (const mid of targetP.members) {
-                  if (!winner.members.includes(mid)) winner.members.push(mid);
-                }
-              }
-              const finalLabel = `${winner.baseLabel} +${winner.count - 1}`;
-              const finalDims = measurePillSize(finalLabel, winner.sc);
-              newOx = newOx < 0 ? -(finalDims.widthCss + 18) : newOx;
-              u = computeUnionRect(winner.pt, newOx, newOy, finalDims.widthCss, finalDims.heightCss);
-              hitIdx = collidesWithAny(u.ux, u.uy, u.uw, u.uh, firstColliderIdx);
-            }
-          }
-        }
-        winner.ox = newOx;
-        winner.oy = newOy;
-        winner.ux = u.ux;
-        winner.uy = u.uy;
-        winner.uw = u.uw;
-        winner.uh = u.uh;
-        winner.rx = u.rx;
-        winner.ry = u.ry;
-        winner.rw = u.rw;
-        winner.rh = u.rh;
-        addToGrid(firstColliderIdx, u.ux, u.uy, u.uw, u.uh);
       }
     }
 
