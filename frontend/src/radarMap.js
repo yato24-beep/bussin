@@ -788,7 +788,8 @@ export class RadarMap {
       const heading = live.properties.heading ?? p.heading ?? 0;
 
       // 1. Draw rotated 28px heading badge
-      const badgeCanvas = getBadgeCanvas(sc, this.theme, suffix);
+      const badgeEntry = getBadgeCanvas(sc, this.theme, suffix);
+      const badgeCanvas = badgeEntry?.canvas || badgeEntry;
       const isWaiting = Boolean(live.properties.isWaitingUpdate ?? p.isWaitingUpdate);
       ctx.save();
       ctx.globalAlpha = live.properties.opacity ?? p.opacity ?? 1;

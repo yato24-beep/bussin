@@ -13,3 +13,8 @@
 ## Phase 2
 7. **Google Maps Primary + MapLibre Automatic Fallback**: `GoogleMapAdapter` uses `@googlemaps/js-api-loader` + `@deck.gl/google-maps` (`GoogleMapsOverlay`) with `IconLayer`, `TextLayer` + `CollisionFilterExtension`, and `PathLayer`. Missing `VITE_GOOGLE_MAP_ID` uses Google raster mode with a console warning; missing key, `gm_authFailure`, quota error, or `> 8 s` load timeout falls back to `MapLibreAdapter` for the session with a `"using backup map"` notice.
 8. **Latest-Fix Dead Reckoning**: `s(t) = s_fix + v_est * (serverNow - fixTs)` bounded to `120 s`, monotone along route corridor (never backwards), `<= 1.5 s` critically-damped correction (`> 150 m` cross-fade).
+
+## Item 1 Root Cause & Fix (Missing Bus Icons on Google Maps)
+9. **Root Cause**: Reproduction at zooms 11–17 showed (a) `zoom < 13.5` rendered only `ScatterplotLayer` dots, (b) `bus-arrows` used `mask: true` on an SVG triangle (rendering solid blue triangles without the white circular badge), and (c) `TextLayer` + `CollisionFilterExtension` failed luma.gl WebGL uniform block reflection (`collisionUniforms.sort` layout mismatch), dropping all route pills.
+10. **Fix**: Pre-render 2x DPR white circular heading/stopped badges and rounded route pills onto `<canvas>` sprites in `busIcons.js` (LRU capped at `2,000` pills), and render both via `IconLayer` (`sizeUnits: 'pixels'`) from `zoom >= 11` (`ScatterplotLayer` dots below `zoom 11`).
+

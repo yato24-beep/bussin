@@ -1,15 +1,8 @@
 import { setOptions, importLibrary } from '@googlemaps/js-api-loader';
 import { GoogleMapsOverlay } from '@deck.gl/google-maps';
-import { IconLayer, PathLayer, ScatterplotLayer, TextLayer } from '@deck.gl/layers';
-import { CollisionFilterExtension } from '@deck.gl/extensions';
+import { IconLayer, PathLayer, ScatterplotLayer } from '@deck.gl/layers';
 import { BusInterpolator, deriveShortRoute } from '../busInterpolator.js';
-
-const ARROW_SVG = encodeURIComponent(
-  '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">' +
-  '<path d="M16 3 L26 27 L16 21 L6 27 Z" fill="#ffffff" stroke="#111827" stroke-width="2"/>' +
-  '</svg>'
-);
-const ARROW_ICON_URL = `data:image/svg+xml;charset=utf-8,${ARROW_SVG}`;
+import { SpriteAtlas } from '../spriteAtlas.js';
 
 const TYPE_COLORS = {
   standard: [47, 95, 208],
@@ -37,6 +30,7 @@ export class GoogleMapAdapter {
     this.routePathCoords = null;
     this.routePathColor = [47, 95, 208];
     this.routeStops = [];
+    this.atlas = new SpriteAtlas(2048);
 
     this.interpolator = new BusInterpolator((frame) => this.renderFrame(frame));
     // Compatibility shim so scripts reading window.radarMap.map.getZoom()/jumpTo() work identically
@@ -168,7 +162,7 @@ export class GoogleMapAdapter {
       }));
     }
 
-    if (zoom < 13.5) {
+    if (zoom < 11) {
       layers.push(new ScatterplotLayer({
         id: 'bus-dots',
         data: inView,
@@ -189,18 +183,86 @@ export class GoogleMapAdapter {
         }
       }));
     } else {
+      const getSuffix = (p) => {
+        if (p.isSelected) return '_selected';
+        if ((p.opacity ?? 1) < 0.7) return '_dimmed';
+        if (p.isStopped) return '_stopped';
+        return '';
+      };
+
+      // Pre-populate atlas synchronously for all in-view buses
+      const scale = 256 * Math.pow(2, zoom);
+      const pillCandidates = [];
+      for (let i = 0; i < inView.length; i++) {
+        const feat = inView[i];
+        const p = feat.properties;
+        const suf = getSuffix(p);
+        const sc = p.typeClass || 'standard';
+        p._badgeKey = this.atlas.ensureBadge(sc, this.theme, suf);
+        p._pillKey = this.atlas.ensurePill(deriveShortRoute(p.route || ''), sc, this.theme, suf);
+        const [lng, lat] = feat.geometry.coordinates;
+        const px = ((lng + 180) / 360) * scale;
+        const sinLat = Math.sin(lat * Math.PI / 180);
+        const py = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * scale;
+        const m = this.atlas.mapping[p._pillKey];
+        const pillW = m ? (m.width / (m.height || 44)) * 22 : 44;
+        const priority = p.isSelected ? 2 : (p.isStopped ? 0 : 1);
+        pillCandidates.push({ feat, px, py, pillW, priority });
+      }
+
+      // Fast JS screen-space decluttering for pills (selected > moving > stopped, no +N merging)
+      pillCandidates.sort((a, b) => b.priority - a.priority);
+      const pillsInView = [];
+      const grid = new Map();
+      const CELL = 32;
+      for (let i = 0; i < pillCandidates.length; i++) {
+        const c = pillCandidates[i];
+        const x1 = c.px + 16;
+        const x2 = x1 + c.pillW + 4;
+        const y1 = c.py - 12;
+        const y2 = c.py + 12;
+        const gx1 = Math.floor(x1 / CELL), gx2 = Math.floor(x2 / CELL);
+        const gy1 = Math.floor(y1 / CELL), gy2 = Math.floor(y2 / CELL);
+        let collides = false;
+        if (!c.feat.properties.isSelected) {
+          for (let gx = gx1; gx <= gx2 && !collides; gx++) {
+            for (let gy = gy1; gy <= gy2 && !collides; gy++) {
+              const bucket = grid.get((gx << 16) ^ gy);
+              if (!bucket) continue;
+              for (let k = 0; k < bucket.length; k++) {
+                const b = bucket[k];
+                if (x1 < b[2] && x2 > b[0] && y1 < b[3] && y2 > b[1]) {
+                  collides = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (collides) continue;
+        pillsInView.push(c.feat);
+        const box = [x1, y1, x2, y2];
+        for (let gx = gx1; gx <= gx2; gx++) {
+          for (let gy = gy1; gy <= gy2; gy++) {
+            const key = (gx << 16) ^ gy;
+            let bucket = grid.get(key);
+            if (!bucket) { bucket = []; grid.set(key, bucket); }
+            bucket.push(box);
+          }
+        }
+      }
+
       layers.push(new IconLayer({
-        id: 'bus-arrows',
+        id: 'bus-badges',
         data: inView,
+        iconAtlas: this.atlas.canvas,
+        iconMapping: this.atlas.mapping,
         getPosition: d => d.geometry.coordinates,
-        getIcon: () => ({ url: ARROW_ICON_URL, width: 32, height: 32, anchorX: 16, anchorY: 16, mask: true }),
-        getAngle: d => -(d.properties.heading || 0),
-        getSize: 22,
-        getColor: d => {
-          const rgb = TYPE_COLORS[d.properties.typeClass] || TYPE_COLORS.standard;
-          const alpha = Math.round((d.properties.opacity ?? 1) * 255);
-          return [rgb[0], rgb[1], rgb[2], alpha];
-        },
+        getIcon: d => d.properties._badgeKey,
+        sizeUnits: 'pixels',
+        getSize: d => d.properties.isSelected ? 34 : 28,
+        getAngle: d => d.properties.isStopped ? 0 : -(d.properties.heading || 0),
+        updateTriggers: { iconAtlas: this.atlas.version },
         pickable: true,
         onClick: info => {
           const id = info.object?.properties?.id;
@@ -209,24 +271,17 @@ export class GoogleMapAdapter {
         }
       }));
 
-      layers.push(new TextLayer({
+      layers.push(new IconLayer({
         id: 'bus-pills',
-        data: inView,
+        data: pillsInView,
+        iconAtlas: this.atlas.canvas,
+        iconMapping: this.atlas.mapping,
         getPosition: d => d.geometry.coordinates,
-        getText: d => deriveShortRoute(d.properties.route || ''),
-        getSize: 11,
-        getColor: [255, 255, 255, 255],
-        getBackgroundColor: d => {
-          const rgb = TYPE_COLORS[d.properties.typeClass] || TYPE_COLORS.standard;
-          const alpha = Math.round((d.properties.opacity ?? 1) * 240);
-          return [rgb[0], rgb[1], rgb[2], alpha];
-        },
-        background: true,
-        backgroundPadding: [4, 2],
-        getPixelOffset: [0, -18],
-        extensions: [new CollisionFilterExtension()],
-        collisionGroup: 'bus-pills',
-        collisionTestProps: { sizeScale: 1.2 },
+        getIcon: d => d.properties._pillKey,
+        sizeUnits: 'pixels',
+        getSize: 22,
+        getPixelOffset: [18, 0],
+        updateTriggers: { iconAtlas: this.atlas.version },
         pickable: true,
         onClick: info => {
           const id = info.object?.properties?.id;

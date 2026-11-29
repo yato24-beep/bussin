@@ -45,7 +45,7 @@ function createCanvas(w, h) {
   return canvas;
 }
 
-function drawHeadingBadge(serviceClass = 'standard', theme = 'light', isSelected = false, isDimmed = false, isUnverified = false) {
+function drawHeadingBadge(serviceClass = 'standard', theme = 'light', isSelected = false, isDimmed = false, isUnverified = false, isStopped = false) {
   // 28px CSS (56px @ 2x) normal, 34px CSS (68px @ 2x) selected
   const size = isSelected ? 68 : 56;
   const canvas = createCanvas(size, size);
@@ -84,46 +84,61 @@ function drawHeadingBadge(serviceClass = 'standard', theme = 'light', isSelected
   ctx.lineWidth = serviceClass === 'express' ? 3.5 : 2.2;
   ctx.stroke();
 
-  // Bold >= 18px CSS (36px @ 2x) directional arrow
-  const arrowScale = isSelected ? 1.1 : 1.0;
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.scale(arrowScale, arrowScale);
-  ctx.beginPath();
-  ctx.moveTo(0, -19);
-  ctx.lineTo(14, 17);
-  ctx.lineTo(0, 9);
-  ctx.lineTo(-14, 17);
-  ctx.closePath();
-  ctx.fillStyle = cfg.fill;
-  ctx.fill();
-  ctx.restore();
+  if (isStopped) {
+    // Distinct stop marker (rounded square) instead of heading arrow
+    ctx.beginPath();
+    ctx.roundRect(cx - 10, cy - 10, 20, 20, 4);
+    ctx.fillStyle = cfg.fill;
+    ctx.fill();
+  } else {
+    // Bold >= 18px CSS (36px @ 2x) directional arrow
+    const arrowScale = isSelected ? 1.1 : 1.0;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(arrowScale, arrowScale);
+    ctx.beginPath();
+    ctx.moveTo(0, -19);
+    ctx.lineTo(14, 17);
+    ctx.lineTo(0, 9);
+    ctx.lineTo(-14, 17);
+    ctx.closePath();
+    ctx.fillStyle = cfg.fill;
+    ctx.fill();
+    ctx.restore();
+  }
 
   return ctx.getImageData(0, 0, size, size);
 }
 
-function drawHeadingBadgeCanvas(serviceClass = 'standard', theme = 'light', isSelected = false, isDimmed = false, isUnverified = false) {
+function drawHeadingBadgeCanvas(serviceClass = 'standard', theme = 'light', isSelected = false, isDimmed = false, isUnverified = false, isStopped = false) {
   const size = isSelected ? 68 : 56;
   const canvas = createCanvas(size, size);
   const ctx = canvas.getContext('2d');
-  ctx.putImageData(drawHeadingBadge(serviceClass, theme, isSelected, isDimmed, isUnverified), 0, 0);
+  ctx.putImageData(drawHeadingBadge(serviceClass, theme, isSelected, isDimmed, isUnverified, isStopped), 0, 0);
   return canvas;
 }
 
 export function getBadgeCanvas(serviceClass = 'standard', theme = 'light', suffix = '') {
   const key = `badge_${serviceClass}_${theme}${suffix}`;
-  let c = badgeCanvasCache.get(key);
-  if (!c) {
-    c = drawHeadingBadgeCanvas(
+  let entry = badgeCanvasCache.get(key);
+  if (!entry) {
+    const canvas = drawHeadingBadgeCanvas(
       serviceClass,
       theme,
       suffix === '_selected',
       suffix === '_dimmed',
-      suffix === '_unverified'
+      suffix === '_unverified',
+      suffix === '_stopped'
     );
-    badgeCanvasCache.set(key, c);
+    entry = { key, canvas, size: canvas.width, dataUrl: canvas.toDataURL('image/png') };
+    badgeCanvasCache.set(key, entry);
   }
-  return c;
+  return entry;
+}
+
+export function clearSpriteCaches() {
+  badgeCanvasCache.clear();
+  pillCanvasCache.clear();
 }
 
 /**
@@ -167,7 +182,11 @@ export function getPillCanvas(label, serviceClass = 'standard', theme = 'light',
   const text = String(label || '?');
   const key = `pill_${serviceClass}_${theme}${suffix}_${text}`;
   const cached = pillCanvasCache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    pillCanvasCache.delete(key);
+    pillCanvasCache.set(key, cached);
+    return cached;
+  }
 
   const isSelected = suffix === '_selected';
   const isDimmed = suffix === '_dimmed';
@@ -228,7 +247,11 @@ export function getPillCanvas(label, serviceClass = 'standard', theme = 'light',
   ctx.textBaseline = 'middle';
   ctx.fillText(text, padLeft2x, h2x / 2 + 1);
 
-  const entry = { key, canvas, widthCss, heightCss };
+  const entry = { key, canvas, w2x, h2x, widthCss, heightCss, dataUrl: canvas.toDataURL('image/png') };
+  if (pillCanvasCache.size >= 2000) {
+    const oldest = pillCanvasCache.keys().next().value;
+    if (oldest) pillCanvasCache.delete(oldest);
+  }
   pillCanvasCache.set(key, entry);
   return entry;
 }
