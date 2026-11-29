@@ -706,7 +706,8 @@ class BussinApp {
       const b = this.selectedBus || bus;
       const origin = busData?.origin || routeData?.origin || 'Bengaluru';
       const dest = busData?.destination || routeData?.destination || b.route || 'Terminus';
-      const stops = (b.direction === 'DOWN' && routeData?.downStops?.length) ? routeData.downStops : (routeData?.upStops || []);
+      const routeStops = (b.direction === 'DOWN' && routeData?.downStops?.length) ? routeData.downStops : (routeData?.upStops || []);
+      const stops = routeStops.length ? routeStops : (busData?.stops?.length ? busData.stops : (busData?.upcomingStops || []));
       const otherDir = b.direction === 'DOWN' ? 'UP' : 'DOWN';
       const otherStops = otherDir === 'DOWN' ? (routeData?.downStops || []) : (routeData?.upStops || []);
       const otherDest = otherStops[otherStops.length - 1]?.name || '';
@@ -1065,7 +1066,7 @@ class BussinApp {
       }
     };
 
-    this.routeDetailsCache = new Map();
+    if (!this._routeDetailsCache) this._routeDetailsCache = new Map();
     const cachedRouteData = (this._selectedBusRouteData && this._selectedBusRouteDataParentId === bus.routeParentId)
       ? this._selectedBusRouteData
       : (this._routeDetailsCache?.get(bus.routeParentId) || null);
@@ -1098,6 +1099,16 @@ class BussinApp {
         this._routeDetailsCache.set(bus.routeParentId, routeData);
       }
       if (this.selectedBus?.id === bus.id && this.currentTab === 'bus') {
+        const hasRouteLine = Array.isArray(routeData?.points) && routeData.points.length >= 2;
+        if (!hasRouteLine && (busData?.points?.length >= 2 || busData?.stops?.length >= 2)) {
+          const fallbackPts = (busData.points && busData.points.length >= 2)
+            ? busData.points
+            : busData.stops.map(s => [s.lat, s.lng]).filter(p => Number.isFinite(p[0]) && Number.isFinite(p[1]));
+          if (fallbackPts.length >= 2) {
+            const catColor = bus.typeClass === 'express' ? '#EA580C' : (bus.typeClass === 'ac' ? '#15803D' : (bus.typeClass === 'feeder' ? '#7C3AED' : '#2563EB'));
+            this.map.showRoutePath(bus.route || busData.routeNo, fallbackPts, busData.stops || [], catColor);
+          }
+        }
         patchCard(busData, routeData, false);
       }
     } catch {}

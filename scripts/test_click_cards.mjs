@@ -89,16 +89,28 @@ async function testMode(browser, { blockGoogle, mobile, screenshotPath }) {
   else await page.mouse.click(target.sx, target.sy);
 
   await page.waitForFunction(() => Boolean(document.getElementById('bus-card-root')) && document.getElementById('drawer-panel')?.classList.contains('open'), { timeout: 6000 });
-  await sleep(800);
+  await page.waitForFunction(() => {
+    const ns = document.getElementById('bus-card-next-stop')?.textContent?.trim() || '';
+    return ns.length > 0 && !ns.includes('Loading');
+  }, { timeout: 8000 }).catch(() => {});
+  await sleep(1200);
   await page.screenshot({ path: screenshotPath });
 
   const cardInfo = await page.evaluate(() => ({
     open: document.getElementById('drawer-panel')?.classList.contains('open'),
     routeBadge: document.querySelector('#bus-card-root .route-badge')?.textContent?.trim() || '',
     nextStop: document.getElementById('bus-card-next-stop')?.textContent?.trim() || '',
-    speed: document.getElementById('bus-card-speed-main')?.textContent?.trim() || ''
+    nextEta: document.getElementById('bus-card-next-eta')?.textContent?.trim() || '',
+    speed: document.getElementById('bus-card-speed-main')?.textContent?.trim() || '',
+    stopsCount: document.querySelectorAll('#bus-stop-timeline .stop-tl-item').length,
+    hasRouteLine: window.mapProvider === 'google'
+      ? (window.radarMap?.routePathCoords?.length || 0) >= 2
+      : Boolean(window.radarMap?.lastRouteData?.points?.length >= 2 || window.radarMap?.map?.getLayer('selected-route-line'))
   }));
   assert(cardInfo.open && cardInfo.routeBadge.length > 0, `Bus card failed to open: ${JSON.stringify(cardInfo)}`);
+  assert(cardInfo.speed.length > 0, `Speed missing: ${JSON.stringify(cardInfo)}`);
+  assert(cardInfo.nextStop.length > 0 && !cardInfo.nextStop.includes('Loading'), `Next stop stuck loading: ${JSON.stringify(cardInfo)}`);
+  assert(cardInfo.nextEta.length > 0, `ETA missing: ${JSON.stringify(cardInfo)}`);
 
   // Assert non-selected buses keep opacity >= 0.6 (no blur/dimming of map)
   const minNonSelectedOpacity = await page.evaluate(() => {

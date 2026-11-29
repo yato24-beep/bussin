@@ -186,18 +186,84 @@ app.get('/api/stop/:id/arrivals', (req) => {
   return { serverTs: Date.now(), stopId: id, arrivals };
 });
 
+function ensureRouteStops(parentId: number, routeNo: string, dir: 'UP' | 'DOWN', pts: [number, number][]) {
+  const rs = parentId ? routeStore.routeStops.get(parentId) : null;
+  let stops: any[] = (dir === 'DOWN' && rs?.down?.length) ? rs.down : (rs?.up || []);
+  if (stops.length > 0) return stops;
+
+  // Check sibling parentIds with the same routeNo
+  if (routeNo) {
+    const siblings = routeStore.routesByNo?.get(String(routeNo).toUpperCase());
+    if (siblings) {
+      for (const sibId of siblings) {
+        const srs = routeStore.routeStops.get(Number(sibId));
+        const cand = (dir === 'DOWN' && srs?.down?.length) ? srs.down : (srs?.up || []);
+        if (cand.length > 0) return cand;
+      }
+    }
+  }
+
+  // Fallback: match stops near the route polyline ordered along the polyline
+  if (Array.isArray(pts) && pts.length >= 2 && routeStore.stops?.size > 0) {
+    const matched: { stopid: number; name: string; lat: number; lng: number; idx: number }[] = [];
+    const seenNames = new Set<string>();
+    const step = Math.max(1, Math.floor(pts.length / 40));
+    for (let i = 0; i < pts.length; i += step) {
+      const [plat, plng] = pts[i];
+      let bestStop: any = null;
+      let bestD = 0.0014; // ~150m in deg
+      for (const st of routeStore.stops.values()) {
+        const d = Math.abs(st.lat - plat) + Math.abs(st.lng - plng);
+        if (d < bestD) { bestD = d; bestStop = st; }
+      }
+      if (bestStop && !seenNames.has(bestStop.name)) {
+        seenNames.add(bestStop.name);
+        matched.push({ stopid: Number(bestStop.id), name: bestStop.name, lat: bestStop.lat, lng: bestStop.lng, idx: i });
+      }
+    }
+    if (matched.length > 0) return matched;
+  }
+  return [];
+}
+
 // 4. Bus details + upcoming stops ETA
 app.get('/api/bus/:id', async (req) => {
   const id = Number((req.params as any).id);
   const slot = busState.idToSlot.get(id);
+  const routeParentId = slot !== undefined ? busState.routeParentId[slot] : 0;
+  const routeNo = slot !== undefined ? busState.routeNos[slot] : '';
+  const dir = slot !== undefined && busState.direction[slot] === 1 ? 'DOWN' : 'UP';
   let tripStops: any[] = [];
   try {
     tripStops = await bmtcAdapter.getVehicleTrip(id);
   } catch {}
+
+  const g = routeParentId ? await ensureRouteGeometry(routeParentId) : { up: [], down: [] };
+  const pts = (dir === 'DOWN' && Array.isArray(g.down) && g.down.length >= 2) ? g.down : (g.up || []);
+  let stops: any[] = ensureRouteStops(routeParentId, routeNo, dir, pts);
+
+  if ((!stops || stops.length === 0) && Array.isArray(tripStops) && tripStops.length > 0) {
+    stops = tripStops
+      .map((s: any, idx: number) => ({
+        stopid: Number(s.stationid || s.stopid || idx + 1),
+        name: String(s.stationname || s.stopname || s.name || `Stop ${idx + 1}`),
+        lat: Number(s.latitude || s.lat || 0),
+        lng: Number(s.longitude || s.lng || 0),
+        eta: s.eta || s.arrivaltime || ''
+      }))
+      .filter(s => Number.isFinite(s.lat) && Number.isFinite(s.lng) && s.lat !== 0);
+  }
+  const gtfsMeta = gtfsLookup.getRouteOriginDest(routeNo);
+
   return {
     serverTs: Date.now(),
     busId: id,
-    routeNo: slot !== undefined ? busState.routeNos[slot] : '',
+    routeNo,
+    routeParentId,
+    origin: stops[0]?.name || gtfsMeta?.origin || '',
+    destination: stops[stops.length - 1]?.name || gtfsMeta?.destination || '',
+    stops,
+    points: pts,
     upcomingStops: getBusUpcomingStops(id),
     tripStops
   };
@@ -267,16 +333,18 @@ app.get('/api/route/:id', async (req) => {
   const g = await ensureRouteGeometry(id);
   const route = routeStore.getRoute(id);
   const rs = routeStore.routeStops.get(id);
+  const upStops = (rs?.up?.length) ? rs.up : ensureRouteStops(id, route?.routeNo || '', 'UP', g.up || []);
+  const downStops = (rs?.down?.length) ? rs.down : ensureRouteStops(id, route?.routeNo || '', 'DOWN', g.down || []);
   const gtfsMeta = gtfsLookup.getRouteOriginDest(route?.routeNo || '');
   return {
     routeId: id,
     routeNo: route?.routeNo || `Route ${id}`,
-    origin: rs?.up?.[0]?.name || gtfsMeta?.origin || '',
-    destination: rs?.up?.[rs?.up?.length - 1]?.name || gtfsMeta?.destination || '',
+    origin: upStops?.[0]?.name || gtfsMeta?.origin || '',
+    destination: upStops?.[upStops.length - 1]?.name || gtfsMeta?.destination || '',
     points: g.up || [],
     downPoints: g.down || [],
-    upStops: rs?.up || [],
-    downStops: rs?.down || []
+    upStops,
+    downStops
   };
 });
 
