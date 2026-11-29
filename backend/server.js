@@ -241,7 +241,8 @@ app.get('/api/stops', async (req, res) => {
   res.json({ query: q, total: stops.length, stops: stops.slice(0, 25) });
 });
 
-// 5. GET /api/bus/:id (10s cache + request coalescing)
+// 5. GET /api/bus/:id (15s cache + max 1 vehicle per 15s rate gate)
+let lastVehicleTripReqAt = 0;
 app.get('/api/bus/:id', async (req, res) => {
   const busId = Number(req.params.id);
   const live = busRadar.getBusById(busId);
@@ -249,11 +250,12 @@ app.get('/api/bus/:id', async (req, res) => {
 
   let tripDetails = null;
   const cached = busTripCache.get(busId);
-  if (cached && now - cached.ts < 10000) {
+  if (cached && now - cached.ts < 15000) {
     tripDetails = cached.data;
   } else if (busTripInFlight.has(busId)) {
     tripDetails = await busTripInFlight.get(busId);
-  } else {
+  } else if (now - lastVehicleTripReqAt >= 15000) {
+    lastVehicleTripReqAt = now;
     const p = bmtc.getVehicleTrip(busId)
       .then(data => {
         busTripCache.set(busId, { data, ts: Date.now() });
@@ -263,6 +265,8 @@ app.get('/api/bus/:id', async (req, res) => {
       .finally(() => busTripInFlight.delete(busId));
     busTripInFlight.set(busId, p);
     tripDetails = await p;
+  } else {
+    tripDetails = cached?.data || null;
   }
 
   if (!live && (!tripDetails || tripDetails.length === 0)) {
@@ -382,7 +386,7 @@ app.get('/api/directions', async (req, res) => {
   }
 
   try {
-    const plan = journeyPlanner.plan(from, to, time || null);
+    const plan = await journeyPlanner.plan(from, to, time || null);
     let directRoutes = [];
     if (!plan.error && (!plan.options || plan.options.length === 0)) {
       directRoutes = await findDirectBuses(from, to);

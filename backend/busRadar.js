@@ -1016,11 +1016,11 @@ class BusRadar {
           }
         }
 
-        // Noise rule: reject fix implying > 90 km/h (25 m/s) or jump > 500 m without plausible interval
+        // Noise rule: reject impossible teleport (> 108 km/h = 30 m/s, or > 800 m in < 25 s)
         if (existing && !existing.isCachedFallback && fixTs > existing.fixTs) {
           const dtFixSec = (fixTs - existing.fixTs) / 1000;
           const jumpM = haversineMeters(existing.rawLat, existing.rawLng, rawLat, rawLng);
-          if ((dtFixSec > 0 && jumpM / dtFixSec > 25) || (jumpM > 500 && dtFixSec < 25)) {
+          if ((dtFixSec > 0 && jumpM / dtFixSec > 30) || (jumpM > 800 && dtFixSec < 25)) {
             this.funnel.drops.noiseJump++;
             continue;
           }
@@ -1304,37 +1304,43 @@ class BusRadar {
     const LIVE_AGE_SEC = 300;
     let live5mCount = 0;
     let delayedCount = 0;
+    let parkedCount = 0;
+    const delayedByType = { standard: 0, ac: 0, express: 0, feeder: 0 };
 
     for (const b of this.buses.values()) {
-      const seenSec = Math.max(0, Math.floor((now - (b.lastSeen || b.fixTs)) / 1000));
-      if (seenSec > 600) {
-        continue; // Headline "All" = every distinct vehicle BMTC returned in the last 10 minutes of polling
-      }
       const ageSec = Math.max(0, Math.floor((now - (b.fixTs || b.lastSeen)) / 1000));
-
       const plateKey = String(b.plate || b.id).toUpperCase().trim();
       if (seenPlates.has(plateKey)) continue; // Deduplicated by plate & vehicleId
       seenPlates.add(plateKey);
 
-      const isDelayed = ageSec > LIVE_AGE_SEC || b.isOnDuty === false;
-      if (isDelayed) delayedCount++;
-      else live5mCount++;
+      const isParkedAge = ageSec > 1800;
+      const isDelayed = !isParkedAge && (ageSec > LIVE_AGE_SEC);
+      const tc = b.typeClass || 'standard';
 
-      // All distinct vehicles returned in the last 10m are counted in the headline
-      if (b.typeClass === 'express') {
-        expressCount++;
-        subCounts.all++;
-        const sf = b.subFamily || 'exp';
-        if (subCounts[sf] !== undefined) subCounts[sf]++;
-      } else if (b.typeClass === 'feeder') feederCount++;
-      else if (b.typeClass === 'ac') acCount++;
-      else standardCount++;
+      if (isParkedAge) {
+        parkedCount++;
+      } else if (isDelayed) {
+        delayedCount++;
+        if (delayedByType[tc] !== undefined) delayedByType[tc]++;
+        else delayedByType.standard++;
+      } else {
+        live5mCount++;
+        if (tc === 'express') {
+          expressCount++;
+          subCounts.all++;
+          const sf = b.subFamily || 'exp';
+          if (subCounts[sf] !== undefined) subCounts[sf]++;
+        } else if (tc === 'feeder') feederCount++;
+        else if (tc === 'ac') acCount++;
+        else standardCount++;
+      }
 
-      if (b.isCachedFallback) cachedCount++;
-      else liveCount++;
-
-      if (hasBbox && b.lng >= minLng && b.lng <= maxLng && b.lat >= minLat && b.lat <= maxLat) {
-        inViewCount++;
+      if (!isParkedAge) {
+        if (b.isCachedFallback) cachedCount++;
+        else liveCount++;
+        if (hasBbox && b.lng >= minLng && b.lng <= maxLng && b.lat >= minLat && b.lat <= maxLat) {
+          inViewCount++;
+        }
       }
 
       if (b.isVerified === false || b.isOffRoute) unverifiedCount++;
@@ -1371,7 +1377,8 @@ class BusRadar {
         b.isDetour ? 1 : 0,
         b.lowConfidence ? 1 : 0,
         b.matchedPath || null,
-        b.roadDistM ?? 999
+        b.roadDistM ?? 999,
+        ageSec > 1800 ? 1 : 0
       ]);
     }
 
@@ -1390,8 +1397,7 @@ class BusRadar {
       status = 'cached';
     }
 
-    const liveTotal = standardCount + acCount + expressCount + feederCount;
-    const displayTotal = liveTotal > 0 ? liveTotal : busesArray.length;
+    const displayTotal = live5mCount + delayedCount;
     const payload = {
       serverTs: now,
       ts: now,
@@ -1408,14 +1414,17 @@ class BusRadar {
       inViewCount: hasBbox ? inViewCount : displayTotal,
       counts: {
         all: displayTotal,
+        live: live5mCount,
         live5m: live5mCount,
-        stale: status !== 'live' && status !== 'warming',
         delayed: delayedCount,
+        parked: parkedCount,
+        stale: status !== 'live' && status !== 'warming',
         liveThresholdSec: LIVE_AGE_SEC,
         standard: standardCount,
         ac: acCount,
         express: expressCount,
         feeder: feederCount,
+        delayedByType,
         regular: standardCount + acCount + feederCount,
         subCounts
       },
@@ -1680,8 +1689,10 @@ class BusRadar {
     const unifiedAll = compact.counts?.all || liveAll;
     return {
       activeBuses: unifiedAll,
+      liveBuses: compact.counts?.live ?? liveAll,
       live5mBuses: compact.counts?.live5m ?? liveAll,
       delayedBuses: compact.counts?.delayed ?? 0,
+      parkedBuses: compact.counts?.parked ?? 0,
       busesFixLt20s,
       circuitState: this.circuitState,
       currentRate: this.currentRate,

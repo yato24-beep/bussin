@@ -331,6 +331,7 @@ export class BusInterpolator {
           fixHistory: [{ ts: packetFixTs, lat: newLat, lng: newLng, s: packetS, direction, speedKmH }],
           fixBuffer: [{ t: now - ageSec * 1000, ts: packetFixTs, lat: newLat, lng: newLng, s: packetS, direction, speedKmH, isSnapped }],
           isParked: false,
+          isParkedAge: b[27] === 1,
           isStopped: false,
           stoppedSince: null,
           isWaitingUpdate: false,
@@ -513,11 +514,22 @@ export class BusInterpolator {
         const isDetour = b[23] === 1;
         const lowConfidence = b[24] === 1;
         const matchedPath = Array.isArray(b[25]) && b[25].length >= 2 ? b[25] : null;
+        const isParkedAge = b[27] === 1;
         const maxAllowedMs = Math.max(0.5, realSpeedMs * 1.15);
         const minDurForRealSpeedMs = (dispDistM / maxAllowedMs) * 1000;
         track.maxAllowedSpeedMs = Math.min(MAX_SPEED_MS, maxAllowedMs);
         track.isDetour = isDetour;
         track.lowConfidence = lowConfidence;
+        track.isParkedAge = isParkedAge;
+
+        if (isParkedAge) {
+          // Parked (>30 min old): never move
+          track.glideFrom = null;
+          track.glideTo = null;
+          track.v = 0;
+          track.isWaitingUpdate = true;
+          continue;
+        }
 
         if (lowConfidence) {
           // Gap > 60s or ambiguous road match: hold at newest fix instead of guessing a path
@@ -606,10 +618,8 @@ export class BusInterpolator {
       const timeSinceFix = (now - track.lastFixReceivedTime) / 1000;
       const totalAge = track.ageSec + timeSinceFix;
 
-      // Live threshold = 150s (p95 gap 20s + sweep); 150-300s shown dimmed; >300s deleted
-      if (totalAge > 300) {
+      if (track.isParkedAge && !this.showParked) {
         hidden.stale++;
-        this.busTracks.delete(id);
         continue;
       }
 

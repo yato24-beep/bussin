@@ -1,6 +1,7 @@
 import { routeStore } from './routeStore.js';
 import { gtfsLookup } from './gtfsLookup.js';
 import { busRadar } from './busRadar.js';
+import { bmtc } from './bmtcClient.js';
 import { distanceMeters } from './routePathService.js';
 
 function normStopName(s = '') {
@@ -34,6 +35,46 @@ class JourneyPlanner {
     this.routeToStops = new Map(); // pid -> Set<stopId>
     this.transfers = new Map(); // stopId -> [{ toId, walkM, walkMin }]
     this.lastStopsCount = 0;
+    this.stationTimetableCache = new Map(); // `${from}:${to}:${hour}` -> { ts, data }
+    this.fareRoutesCache = new Map(); // `${from}:${to}` -> { ts, data }
+  }
+
+  async getStationTimetableCached(fromId, toId, hour) {
+    const key = `${fromId}:${toId}:${hour}`;
+    const now = Date.now();
+    const hit = this.stationTimetableCache.get(key);
+    if (hit && now - hit.ts < 6 * 3600 * 1000) return hit.data;
+    try {
+      const todayIst = new Date(now + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+      const res = await bmtc.post('GetTimetableByStation_v4', {
+        fromStationId: Number(fromId),
+        toStationId: Number(toId),
+        p_startdate: `${todayIst} ${String(hour).padStart(2, '0')}:00`,
+        p_enddate: `${todayIst} 23:59`,
+        p_isshortesttime: 2,
+        p_routeid: '',
+        p_date: `${todayIst} ${String(hour).padStart(2, '0')}:00`
+      }, 6000, 0);
+      const list = Array.isArray(res?.data) ? res.data : [];
+      this.stationTimetableCache.set(key, { ts: now, data: list });
+      return list;
+    } catch {
+      return [];
+    }
+  }
+
+  async getFareRoutesCached(fromId, toId) {
+    const key = `${fromId}:${toId}`;
+    const now = Date.now();
+    const hit = this.fareRoutesCache.get(key);
+    if (hit && now - hit.ts < 6 * 3600 * 1000) return hit.data;
+    try {
+      const list = await bmtc.getFareRoutes(fromId, toId);
+      this.fareRoutesCache.set(key, { ts: now, data: Array.isArray(list) ? list : [] });
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
   }
 
   ensureIndex() {
@@ -167,7 +208,7 @@ class JourneyPlanner {
     };
   }
 
-  plan(fromStopId, toStopId, depTimeStr = null) {
+  async plan(fromStopId, toStopId, depTimeStr = null) {
     this.ensureIndex();
     const fromId = Number(fromStopId);
     const toId = Number(toStopId);
@@ -312,7 +353,27 @@ class JourneyPlanner {
     solutions.sort((a, b) => a.arrMin - b.arrMin || a.transfers - b.transfers || a.walkM - b.walkM);
     const top = solutions.slice(0, 5);
 
+    const hour = Math.floor(startMin / 60) % 24;
     for (const opt of top) {
+      for (const leg of opt.legs) {
+        if (leg.type !== 'ride') continue;
+        const [ttList, fareList] = await Promise.all([
+          this.getStationTimetableCached(leg.fromStopId, leg.toStopId, hour),
+          this.getFareRoutesCached(leg.fromStopId, leg.toStopId)
+        ]);
+        const rNoNorm = String(leg.routeNo || '').toUpperCase().replace(/\s+(UP|DOWN)$/i, '').trim();
+        const ttHit = ttList.find(t => String(t.routeno || '').toUpperCase().replace(/\s+(UP|DOWN)$/i, '').trim() === rNoNorm);
+        if (ttHit) {
+          const secs = Number(ttHit.apptimesecs);
+          if (secs > 60) leg.durationMin = Math.max(2, Math.round(secs / 60));
+          if (Number(ttHit.distance) > 0) leg.distanceKm = Number(Number(ttHit.distance).toFixed(1));
+          if (leg.scheduleType !== 'live') leg.scheduleType = 'timetable';
+        }
+        const fHit = fareList.find(f => String(f.routeno || '').toUpperCase().replace(/\s+(UP|DOWN)$/i, '').trim() === rNoNorm);
+        if (fHit && Number(fHit.todistance) > 0 && !ttHit) {
+          leg.distanceKm = Number(Math.max(0.5, Number(fHit.todistance) - Number(fHit.fromdistance || 0)).toFixed(1));
+        }
+      }
       const leg0 = opt.legs[0];
       if (!leg0) continue;
       const liveBuses = busRadar.getBusesForRoute(leg0.routeId)

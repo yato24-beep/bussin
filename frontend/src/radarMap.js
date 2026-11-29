@@ -1168,7 +1168,8 @@ export class RadarMap {
           isDetour: b[23] === 1,
           lowConfidence: b[24] === 1,
           matchedPath: Array.isArray(b[25]) ? b[25] : null,
-          roadDistM: b[26] ?? 999
+          roadDistM: b[26] ?? 999,
+          isParkedAge: b[27] === 1
         });
       }
     }

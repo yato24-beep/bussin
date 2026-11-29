@@ -183,6 +183,10 @@ class BussinApp {
             <span>${this.t('Feeder', 'ಫೀಡರ್')}</span>
             <span class="filter-count tabular-nums" id="count-feeder">0</span>
           </button>
+          <button class="filter-chip" id="btn-show-parked" title="Show parked (>30 min old, never counted or moved)">
+            <span>Show parked</span>
+            <span class="filter-count tabular-nums" id="count-parked">0</span>
+          </button>
         </div>
 
         <div class="filter-row" id="express-sub-row" style="display:${this.activeFilter === 'express' ? 'flex' : 'none'}; margin-top:4px; gap:6px;" role="tablist" aria-label="Express sub-families">
@@ -396,6 +400,16 @@ class BussinApp {
       this.map.updateBuses(this.currentBuses, 'all', [], null, this.radarStatus === 'cached');
       this.syncUnifiedCounts(false);
     });
+
+    const showParkedBtn = document.getElementById('btn-show-parked');
+    if (showParkedBtn) {
+      showParkedBtn.addEventListener('click', () => {
+        if (this.map?.interpolator) {
+          this.map.interpolator.showParked = !this.map.interpolator.showParked;
+          showParkedBtn.classList.toggle('active', this.map.interpolator.showParked);
+        }
+      });
+    }
 
     document.getElementById('btn-banner-clear').addEventListener('click', () => {
       this.clearRouteSelection();
@@ -1452,14 +1466,19 @@ class BussinApp {
     this.inViewCount = Math.min(filteredLiveTotal, inViewLiveCount);
     this.lastCounts = counts;
 
-    const allText = (counts.live5m !== undefined && counts.delayed !== undefined)
-      ? `${counts.all} (${counts.live5m} live <=5 min, ${counts.delayed} delayed)`
-      : String(counts.all);
-    document.getElementById('count-all').innerText = allText;
-    document.getElementById('count-standard').innerText = counts.standard;
-    document.getElementById('count-ac').innerText = counts.ac;
-    document.getElementById('count-express').innerText = counts.express;
-    document.getElementById('count-feeder').innerText = counts.feeder;
+    const liveN = counts.live ?? counts.live5m ?? counts.all;
+    const delayedN = counts.delayed ?? 0;
+    document.getElementById('count-all').innerText = `${liveN} live +${delayedN} delayed`;
+    const fmtCat = (cat) => {
+      const d = counts.delayedByType?.[cat] || 0;
+      return d > 0 ? `${counts[cat]} +${d}` : String(counts[cat]);
+    };
+    document.getElementById('count-standard').innerText = fmtCat('standard');
+    document.getElementById('count-ac').innerText = fmtCat('ac');
+    document.getElementById('count-express').innerText = fmtCat('express');
+    document.getElementById('count-feeder').innerText = fmtCat('feeder');
+    const parkedEl = document.getElementById('count-parked');
+    if (parkedEl) parkedEl.innerText = String(counts.parked ?? 0);
 
     if (typeof window !== 'undefined') {
       const ds = this.map?.declutterStats || {};
@@ -1575,7 +1594,7 @@ class BussinApp {
       dotEl.className = 'status-dot stale';
     } else {
       const labels = { standard: 'Standard bus', ac: 'Vajra / Vayu Vajra (AC)', express: 'Express / Ring Road', feeder: 'Metro Feeder (MF)' };
-      labelEl.innerText = this.activeFilter === 'all' ? 'buses live' : `${labels[this.activeFilter] || this.activeFilter} buses live`;
+      labelEl.innerText = this.activeFilter === 'all' ? `Live + delayed = ${this.totalBusCount}` : `${labels[this.activeFilter] || this.activeFilter} buses live`;
       timerEl.innerText = `updated ${formatAge(diffSec)}`;
       dotEl.className = 'status-dot';
     }

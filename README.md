@@ -1,10 +1,10 @@
 # bussin // where's my bus?
 
-A futuristic, high-performance full-stack live BMTC bus radar, route telemetry engine, and transit corridor planner for Bengaluru, India.
+Live BMTC bus radar, in-process OSM road matcher, and transit journey planner for Bengaluru, India.
 
-Built with a modular, host-agnostic two-folder architecture:
-- `/backend`: Node.js 20, Express, memory-safe in-memory cache, zero database, running under Render's free tier (< 300 MB RAM).
-- `/frontend`: Vanilla JS + Vite + MapLibre GL JS with modern pill markers and 60fps continuous dead-reckoning, deployable statically to any host (**Netlify**, **Cloudflare Pages**, **Vercel**).
+- **Data Source Policy**: Chalo/zophop live feed (`Source A`) is **not used** because `https://chalo.com/terms-of-use` expressly prohibits using/posting Chalo Content on any other website or networked computer environment and prohibits reverse engineering. All live telemetry, stops, shapes, fares, and timetables use the BMTC web API (`Source B`: `https://bmtcmobileapi.karnataka.gov.in/WebAPI`) with a circuit breaker and `12–16 req/s` adaptive rate controller.
+- `/backend`: Node.js Express + `RoadMatcher` (binary CSR OSM Bengaluru road graph, `39.9 MB` buffer, total `RSS <= 400 MB`), 24-hour persisted bus store (`30 s` + exit flush), and `GetTimetableByStation_v4` / `GetFareRoutes` journey planner (`6 h` cache).
+- `/frontend`: Vanilla JS + Vite + MapLibre GL JS with `live (<=5 min)`, `delayed (5–30 min)`, and `parked (>30 min, Show parked toggle)` counts.
 
 ---
 
