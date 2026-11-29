@@ -1672,14 +1672,17 @@ class BussinApp {
     this.inViewCount = Math.min(filteredLiveTotal, inViewLiveCount);
     this.lastCounts = counts;
 
-    const headlineCount = counts.all ?? (counts.standard + counts.ac + counts.express + counts.feeder);
+    const drawnTotal = counts.all ?? (counts.standard + counts.ac + counts.express + counts.feeder);
+    const liveN = counts.live ?? drawnTotal;
     if (this.map?.interpolator && counts.liveMaxAgeSec) {
       this.map.interpolator.liveMaxAgeSec = counts.liveMaxAgeSec;
       this.map.interpolator.delayedMaxAgeSec = counts.delayedMaxAgeSec || 1800;
       this.map.interpolator.parkedAfterSec = counts.parkedAfterSec || 1800;
     }
-    this.totalBusCount = headlineCount;
-    document.getElementById('count-all').innerText = String(headlineCount);
+    this.totalBusCount = liveN;
+    document.getElementById('count-all').innerText = liveN < drawnTotal
+      ? `${drawnTotal.toLocaleString()} · ${liveN.toLocaleString()} live`
+      : String(drawnTotal);
     document.getElementById('count-standard').innerText = String(counts.standard);
     document.getElementById('count-ac').innerText = String(counts.ac);
     document.getElementById('count-express').innerText = String(counts.express);
@@ -1719,7 +1722,7 @@ class BussinApp {
     const inViewWrap = document.getElementById('in-view-wrap');
     const inViewEl = document.getElementById('in-view-count');
     if (busCountEl) {
-      busCountEl.innerText = (this.activeFilter === 'all' ? counts.all : filteredLiveTotal).toLocaleString();
+      busCountEl.innerText = (this.activeFilter === 'all' ? liveN : filteredLiveTotal).toLocaleString();
     }
     if (inViewWrap && inViewEl && bounds) {
       inViewEl.innerText = inViewLiveCount.toLocaleString();
