@@ -528,6 +528,7 @@ export class BusInterpolator {
         track.fixTs = packetFixTs;
         track.lastFixReceivedTime = now;
         track.predStartAt = now;
+        track.interpFixMonoT = fixMonoT;
 
         // Track real fix interval without artificial clamp
         if (dtFixSec >= 2 && dtFixSec <= 180) {
