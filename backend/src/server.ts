@@ -527,6 +527,96 @@ function buildDiagnostics() {
 app.get('/health', () => buildDiagnostics());
 app.get('/debug', () => buildDiagnostics());
 
+app.get('/debug/region', (req) => {
+  const q = req.query as any;
+  const bbox = parseBbox(q.bbox) || [77.20, 12.55, 77.95, 13.00];
+  const clsFilter = String(q.class || 'all').toLowerCase();
+  const now = Date.now();
+  const byAgeBucket = { le60: 0, le300: 0, le1800: 0, gt1800: 0 };
+  const routeMap = new Map<number, { routeId: number; routeNo: string; busCount: number; liveCount: number; delayedCount: number; source: string }>();
+  const perClass: Record<string, { total: number; gt5m: number; sumPollAge: number }> = {
+    standard: { total: 0, gt5m: 0, sumPollAge: 0 },
+    ac: { total: 0, gt5m: 0, sumPollAge: 0 },
+    express: { total: 0, gt5m: 0, sumPollAge: 0 },
+    feeder: { total: 0, gt5m: 0, sumPollAge: 0 }
+  };
+  const NUM_TO_TC = ['standard', 'ac', 'express', 'feeder'];
+
+  for (const slot of busState.getDeduplicatedSlots()) {
+    if (busState.isCached[slot] === 1) continue;
+    const ageSec = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
+    const tc = NUM_TO_TC[busState.typeClass[slot]] || 'standard';
+    if (ageSec <= 1800) {
+      perClass[tc].total++;
+      perClass[tc].sumPollAge += ageSec;
+      if (ageSec > 300) perClass[tc].gt5m++;
+    }
+
+    const lng = busState.lng[slot], lat = busState.lat[slot];
+    if (lng < bbox[0] || lng > bbox[2] || lat < bbox[1] || lat > bbox[3]) continue;
+    if (clsFilter !== 'all' && tc !== clsFilter) continue;
+
+    if (ageSec <= 60) byAgeBucket.le60++;
+    else if (ageSec <= 300) byAgeBucket.le300++;
+    else if (ageSec <= 1800) byAgeBucket.le1800++;
+    else byAgeBucket.gt1800++;
+
+    const rid = busState.routeParentId[slot] || 0;
+    const rNo = busState.routeNos[slot] || String(rid);
+    const src = busState.sourceId[slot] === 2 ? 'chalo' : 'bmtc';
+    let entry = routeMap.get(rid);
+    if (!entry) {
+      entry = { routeId: rid, routeNo: rNo, busCount: 0, liveCount: 0, delayedCount: 0, source: src };
+      routeMap.set(rid, entry);
+    }
+    if (ageSec <= 1800) {
+      entry.busCount++;
+      if (ageSec <= 300) entry.liveCount++;
+      else entry.delayedCount++;
+    }
+  }
+
+  const routes = Array.from(routeMap.values()).map(r => ({
+    ...r,
+    ...scheduler.getRouteSchedulerInfo(r.routeId)
+  })).sort((a, b) => b.busCount - a.busCount);
+
+  const neverReturnedSample: { routeId: number; routeNo: string }[] = [];
+  let neverReturnedCount = 0;
+  for (const [rid, r] of routeStore.routes.entries()) {
+    const info = scheduler.getRouteSchedulerInfo(Number(rid));
+    if (info.neverReturnedBus) {
+      neverReturnedCount++;
+      if (neverReturnedSample.length < 25) {
+        neverReturnedSample.push({ routeId: Number(rid), routeNo: r.routeNo });
+      }
+    }
+  }
+
+  const perClassStaleOver5m: Record<string, any> = {};
+  for (const [k, v] of Object.entries(perClass)) {
+    const rc = busState.receiptAgeCountByClass[k] || 0;
+    perClassStaleOver5m[k] = {
+      total: v.total,
+      gt5m: v.gt5m,
+      shareGt5m: v.total > 0 ? Number((v.gt5m / v.total).toFixed(3)) : 0,
+      avgReceiptAgeSec: rc > 0 ? Math.round((busState.receiptAgeSumByClass[k] || 0) / rc) : 0,
+      avgPollAgeSec: v.total > 0 ? Math.round(v.sumPollAge / v.total) : 0
+    };
+  }
+
+  return {
+    bbox,
+    classFilter: clsFilter,
+    totalInBbox: byAgeBucket.le60 + byAgeBucket.le300 + byAgeBucket.le1800,
+    byAgeBucket,
+    routesCount: routes.length,
+    routes: routes.slice(0, 100),
+    routesNeverReturnedBus: { count: neverReturnedCount, sample: neverReturnedSample },
+    perClassStaleOver5m
+  };
+});
+
 app.get('/debug/coverage', () => {
   const now = Date.now();
   let seenLast5m = 0;
@@ -592,6 +682,10 @@ async function boot() {
   await routeStore.init();
   busState.loadSnapshot();
   refreshPreSerializedSnapshot();
+  busState.onRouteDiscovered = (routeId, routeNo) => scheduler.ensureRouteInLiveTier(routeId, routeNo);
+  setInterval(() => {
+    routeStore.buildRouteCatalog().catch(() => {});
+  }, 86400000);
   if (!chaloAdapter.isConfigured()) {
     console.warn('[Feed] WARNING: CHALO_ACCESS_TOKEN or CHALO_USER_ID missing in backend/.env — coverage is limited to BMTC per-route polling (<=8 req/s cap).');
   } else {

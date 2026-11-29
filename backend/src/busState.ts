@@ -84,6 +84,20 @@ export class BusStateStore {
     }
   }
 
+  public readonly receiptAgeSumByClass: Record<string, number> = { standard: 0, ac: 0, express: 0, feeder: 0 };
+  public readonly receiptAgeCountByClass: Record<string, number> = { standard: 0, ac: 0, express: 0, feeder: 0 };
+  public onRouteDiscovered?: (routeId: number, routeNo: string) => void;
+
+  hasFreshBusForRoute(routeId: number, maxAgeSec = 1800): boolean {
+    const now = Date.now();
+    for (const slot of this.idToSlot.values()) {
+      if (this.isCached[slot] === 0 && this.routeParentId[slot] === routeId) {
+        if ((now - this.fixTs[slot]) <= maxAgeSec * 1000) return true;
+      }
+    }
+    return false;
+  }
+
   get size(): number {
     return this.activeCount;
   }
@@ -276,6 +290,18 @@ export class BusStateStore {
     this.typeClass[slot] = TYPE_TO_NUM[cls.typeCode] ?? 0;
     this.subFamily[slot] = SUB_TO_NUM[cls.subFamily] ?? 0;
     this.isExpress[slot] = cls.isExpress ? 1 : 0;
+
+    if (isNewFix && fixTs > 0) {
+      const receiptAgeSec = Math.max(0, Math.floor((now - fixTs) / 1000));
+      const tcKey = cls.typeCode || 'standard';
+      if (this.receiptAgeSumByClass[tcKey] !== undefined) {
+        this.receiptAgeSumByClass[tcKey] += receiptAgeSec;
+        this.receiptAgeCountByClass[tcKey]++;
+      }
+    }
+    if (rec.routeId && this.onRouteDiscovered) {
+      this.onRouteDiscovered(rec.routeId, routeNo);
+    }
     this.isDetour[slot] = detour ? 1 : 0;
     this.isSnapped[slot] = !detour && proj.isSnapped ? 1 : 0;
     this.isCached[slot] = 0;

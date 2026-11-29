@@ -74,18 +74,7 @@ export function deriveShortRoute(routeNo = '') {
     .trim()
     .replace(/\s+(UP|DOWN)$/i, '')
     .trim();
-  if (!cleaned) return '?';
-  const tokens = cleaned.split(/\s+/).filter(Boolean);
-  let idx = 0;
-  while (idx < tokens.length - 1 && /^[A-Za-z]$/.test(tokens[idx])) {
-    idx++;
-  }
-  const first = tokens[idx] || tokens[0];
-  if (!first) return cleaned;
-  if (/^(EXP|EXPRESS|VV-EXP|BUS)$/i.test(first) && tokens[idx + 1]) {
-    return `${first} ${tokens[idx + 1]}`;
-  }
-  return first;
+  return cleaned || '?';
 }
 
 export class BusInterpolator {

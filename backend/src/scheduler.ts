@@ -190,26 +190,58 @@ export class MinHeapScheduler {
   private computeNextIntervalMs(routeId: number, hadBuses: boolean): { ms: number; tier: HeapItem['tier'] } {
     const now = Date.now();
     const hour = getIstHour(now);
+    const rNo = (this.routeMeta.get(routeId)?.routeNo || '').toUpperCase();
+    const isPriorityOutskirts = /\b(EXP|VV-EXP|NICE|KIA|TMK|CPT|KNP|DBP|HSK|ANK|DLP)\b|^O\s|^500|^G-/i.test(rNo);
+
     if (!this.shedViewerTier && this.viewerRoutes.has(routeId) && hadBuses) {
       return { ms: 20000, tier: 'viewer' };
     }
     if (hadBuses) {
       const obsIv = this.routeFixIntervalSec.get(routeId) || 40;
-      const clamped = Math.max(25, Math.min(55, Math.round(obsIv * 0.9)));
+      const maxIv = isPriorityOutskirts ? 50 : 55;
+      const clamped = Math.max(25, Math.min(maxIv, Math.round(obsIv * 0.9)));
       return { ms: clamped * 1000, tier: 'live' };
     }
-    const hitLast2h = (this.routeLastHit.get(routeId) || 0) >= now - 7200000;
-    if (hitLast2h) {
-      return { ms: 90000, tier: 'live' };
+    // Never drop to 5-20 min tier while any bus on this route has a fix < 30 min old
+    if (busState.hasFreshBusForRoute(routeId, 1800)) {
+      return { ms: isPriorityOutskirts ? 50000 : 60000, tier: 'live' };
+    }
+    // Any route that returned a bus in the last 24h stays in live tier during service hours (05:00-23:30 IST)
+    const hitLast24h = (this.routeLastHit.get(routeId) || 0) >= now - 86400000;
+    const inServiceHours = hour >= 5 && hour <= 23;
+    if (hitLast24h && inServiceHours) {
+      return { ms: isPriorityOutskirts ? 55000 : 90000, tier: 'live' };
     }
     const hs = this.routeHourlyStats.get(routeId)?.[hour];
-    const rNo = this.routeMeta.get(routeId)?.routeNo || '';
     const deps = rNo ? (this.gtfsDepartures[rNo] || this.gtfsDepartures[rNo.split(' ')[0]] || []) : [];
     const hasScheduled = deps.length === 0 || deps.some(d => Math.abs(parseInt(d.split(':')[0], 10) - hour) <= 1);
     if (hasScheduled && (!hs || hs.p < 4 || hs.h > 0)) {
-      return { ms: 300000, tier: 'scheduled' }; // ~5 min
+      return { ms: isPriorityOutskirts ? 60000 : 300000, tier: isPriorityOutskirts ? 'live' : 'scheduled' };
     }
     return { ms: 1200000, tier: 'dead' }; // 20 min
+  }
+
+  ensureRouteInLiveTier(routeId: number, routeNo = ''): void {
+    if (!routeId) return;
+    if (!this.routeMeta.has(routeId)) {
+      this.routeMeta.set(routeId, { routeNo: routeNo || String(routeId) });
+    }
+    if (!this.indexByRoute.has(routeId)) {
+      this.upsert(routeId, Date.now() + 5000, 'live');
+    }
+  }
+
+  getRouteSchedulerInfo(routeId: number) {
+    const idx = this.indexByRoute.get(routeId);
+    const item = idx !== undefined ? this.heap[idx] : null;
+    const lastPolledAt = this.routeLastPolled.get(routeId) || 0;
+    const lastHitAt = this.routeLastHit.get(routeId) || 0;
+    return {
+      tier: item?.tier || 'unscheduled',
+      intervalSec: item ? Math.max(0, Math.round((item.dueAt - (lastPolledAt || Date.now())) / 1000)) : null,
+      lastPolledAgeSec: lastPolledAt ? Math.max(0, Math.round((Date.now() - lastPolledAt) / 1000)) : null,
+      neverReturnedBus: !lastHitAt
+    };
   }
 
   private adjustConcurrency(): void {
