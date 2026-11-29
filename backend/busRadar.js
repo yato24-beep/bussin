@@ -1407,32 +1407,30 @@ class BusRadar {
   /**
    * Generates compact wire format supporting ?since= and ?bbox=
    */
-  getCompactBuses(since = null, bbox = null) {
+  getCompactBuses(since = null, bbox = null, selectedRoute = null) {
     const now = Date.now();
     this.lastViewerPollAt = now;
     const uptimeSec = Math.floor((now - this.bootTime) / 1000);
     const sinceTs = since ? parseInt(since, 10) : 0;
+    const selRouteStr = selectedRoute ? String(selectedRoute).trim() : '';
 
     let minLng = -180, minLat = -90, maxLng = 180, maxLat = 90;
     let hasBbox = false;
+    let marginLng = 0, marginLat = 0;
     if (bbox && typeof bbox === 'string') {
       const parts = bbox.split(',').map(Number);
       if (parts.length === 4 && !parts.some(isNaN)) {
         [minLng, minLat, maxLng, maxLat] = parts;
         hasBbox = true;
+        marginLng = Math.max(0.015, (maxLng - minLng) * 0.12);
+        marginLat = Math.max(0.015, (maxLat - minLat) * 0.12);
         this.recordViewerBbox(minLng, minLat, maxLng, maxLat);
       }
     }
 
-    // Cached response check when no since (3s cache matching 3s client poll)
-    if (!sinceTs && this.cachedCompactResponse && (now - this.cachedResponseTime < 3000)) {
-      if (!hasBbox) return this.cachedCompactResponse;
-      // Compute inViewCount for this viewer's bbox on cached fleet
-      let inViewCount = 0;
-      for (const b of this.cachedCompactResponse.buses) {
-        if (b[4] >= minLng && b[4] <= maxLng && b[3] >= minLat && b[3] <= maxLat) inViewCount++;
-      }
-      return { ...this.cachedCompactResponse, inViewCount };
+    // Cached response check only for full-fleet (no since, no bbox, no selectedRoute)
+    if (!sinceTs && !hasBbox && !selRouteStr && this.cachedCompactResponse && (now - this.cachedResponseTime < 3000)) {
+      return this.cachedCompactResponse;
     }
 
     const busesArray = [];
@@ -1503,9 +1501,18 @@ class BusRadar {
       if (b.isVerified === false || b.isOffRoute) unverifiedCount++;
       if (b.lastSeen > maxBusLastSeen) maxBusLastSeen = b.lastSeen;
 
-      if (sinceTs > 0 && b.lastSeen < sinceTs) {
+      if (sinceTs > 0 && (b.lastSeen || 0) <= sinceTs) {
         continue;
       }
+
+      const isSelRoute = selRouteStr && (String(b.routeParentId) === selRouteStr || String(b.route) === selRouteStr);
+      if (hasBbox && !isSelRoute) {
+        if (b.lng < minLng - marginLng || b.lng > maxLng + marginLng || b.lat < minLat - marginLat || b.lat > maxLat + marginLat) {
+          continue;
+        }
+      }
+
+      const includeMatchedPath = (ageSec <= 60 || isSelRoute) ? (b.matchedPath || null) : null;
 
       busesArray.push([
         b.id,
@@ -1533,7 +1540,7 @@ class BusRadar {
         b.dirUnclear ? 1 : 0,
         b.isDetour ? 1 : 0,
         b.lowConfidence ? 1 : 0,
-        b.matchedPath || null,
+        includeMatchedPath,
         b.roadDistM ?? 999,
         ageSec > PARKED_AFTER_SEC ? 1 : 0
       ]);
@@ -1594,13 +1601,11 @@ class BusRadar {
         'routeParentId', 'direction', 's', 'speedMs', 'fixTs', 'isSnapped', 'typeClass'
       ],
       buses: busesArray,
-      dropped: sinceTs > 0 ? Array.from(this.droppedBusIds) : []
+      dropped: Array.from(this.droppedBusIds),
+      isPartial: Boolean(hasBbox || sinceTs > 0)
     };
 
-    const hash = crypto.createHash('md5').update(`${maxBusLastSeen}-${busesArray.length}-${status}`).digest('hex').slice(0, 12);
-    payload.etag = `W/"${hash}"`;
-
-    if (!sinceTs) {
+    if (!sinceTs && !hasBbox && !selRouteStr) {
       this.cachedCompactResponse = payload;
       this.cachedResponseTime = now;
     }
@@ -1608,21 +1613,20 @@ class BusRadar {
     return payload;
   }
 
-  getCompactBusesSerialized(since = null, bbox = null) {
+  getCompactBusesSerialized(since = null, bbox = null, selectedRoute = null) {
     const now = Date.now();
-    const data = this.getCompactBuses(since, bbox);
-    if (!since && !bbox && this.cachedGzipBuffer && this.cachedGzipEtag === data.etag && (now - this.cachedGzipTime < 3000)) {
-      return { etag: this.cachedGzipEtag, jsonBuf: this.cachedJsonBuffer, gzipBuf: this.cachedGzipBuffer };
+    const data = this.getCompactBuses(since, bbox, selectedRoute);
+    if (!since && !bbox && !selectedRoute && this.cachedGzipBuffer && (now - this.cachedGzipTime < 3000)) {
+      return { jsonBuf: this.cachedJsonBuffer, gzipBuf: this.cachedGzipBuffer };
     }
     const jsonBuf = Buffer.from(JSON.stringify(data));
     const gzipBuf = zlib.gzipSync(jsonBuf, { level: 1 });
-    if (!since && !bbox) {
+    if (!since && !bbox && !selectedRoute) {
       this.cachedJsonBuffer = jsonBuf;
       this.cachedGzipBuffer = gzipBuf;
-      this.cachedGzipEtag = data.etag;
       this.cachedGzipTime = now;
     }
-    return { etag: data.etag, jsonBuf, gzipBuf };
+    return { jsonBuf, gzipBuf };
   }
 
   getWaterfallAudit() {

@@ -66,20 +66,14 @@ app.use('/api/map', mapRateLimiter, createMapProxyRouter(express));
 app.use('/api', rateLimiter);
 
 // 1. GET /api/buses
-// Returns compact array-of-arrays representation, pre-serialised & pre-gzipped with ETag/304
+// Returns compact array-of-arrays representation, pre-serialised & pre-gzipped
 app.get('/api/buses', (req, res) => {
   const bbox = req.query.bbox || null;
   const since = req.query.since || null;
-  const { etag, jsonBuf, gzipBuf } = busRadar.getCompactBusesSerialized(since, bbox);
+  const selectedRoute = req.query.selectedRoute || null;
+  const { jsonBuf, gzipBuf } = busRadar.getCompactBusesSerialized(since, bbox, selectedRoute);
 
-  if (etag) {
-    res.setHeader('ETag', etag);
-    if (req.headers['if-none-match'] === etag) {
-      return res.status(304).end();
-    }
-  }
-
-  res.setHeader('Cache-Control', 'public, max-age=1');
+  res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   const acceptEnc = String(req.headers['accept-encoding'] || '');
   if (acceptEnc.includes('gzip')) {
