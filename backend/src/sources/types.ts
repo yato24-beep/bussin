@@ -14,6 +14,7 @@ export interface NormalizedVehicleRecord {
   serviceType: string;
   serviceTypeId?: number;
   tripState?: number;
+  staleFlag?: number;
   nextStop?: string;
   eta?: string;
   direction?: 'UP' | 'DOWN';

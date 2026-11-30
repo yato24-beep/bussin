@@ -14,6 +14,7 @@ import { routeStore } from '../routeStore.js';
 import { journeyPlanner } from '../journeyPlanner.js';
 import { findDirectBuses } from '../directBusFinder.js';
 import { calculateFare, haversineDistance } from '../fareCalculator.js';
+import { parseBmtcTimestamp } from '../timeUtils.js';
 import { gtfsLookup } from '../gtfsLookup.js';
 import { mapProxyService } from '../mapProxy.js';
 
@@ -80,8 +81,17 @@ let preSerializedFullJson = '';
 let preSerializedFullGzip: Buffer | null = null;
 let preSerializedFullBr: Buffer | null = null;
 
+function attachWarmupStatus(payload: any) {
+  const w = scheduler.warmup();
+  payload.warmup = w;
+  if (w.warming && payload.status !== 'cached' && payload.status !== 'upstream_offline') {
+    payload.status = 'warming';
+  }
+  return payload;
+}
+
 function refreshPreSerializedSnapshot() {
-  const full = busState.getCompactPayload(null, 0, '', false);
+  const full = attachWarmupStatus(busState.getCompactPayload(null, 0, '', false));
   const json = JSON.stringify(full);
   preSerializedFullJson = json;
   const buf = Buffer.from(json);
@@ -103,7 +113,7 @@ setInterval(() => {
       // Drop oldest delta frame on slow client backpressure
       client.queue.shift();
     }
-    const delta = busState.getCompactPayload(client.bbox, 0, client.selectedRoute, true);
+    const delta = attachWarmupStatus(busState.getCompactPayload(client.bbox, 0, client.selectedRoute, true));
     if (delta.buses.length === 0 && delta.dropped.length === 0) continue;
     const msg = `event: delta\ndata: ${JSON.stringify(delta)}\n\n`;
     client.queue.push(msg);
@@ -145,7 +155,7 @@ app.get('/api/stream', (req, reply) => {
 
   const snapData = (!bbox && !selectedRoute && preSerializedFullJson)
     ? preSerializedFullJson
-    : JSON.stringify(busState.getCompactPayload(bbox, 0, selectedRoute, false));
+    : JSON.stringify(attachWarmupStatus(busState.getCompactPayload(bbox, 0, selectedRoute, false)));
   client.queue.push(`event: snapshot\ndata: ${snapData}\n\n`);
   flushSseClient(client);
 
@@ -176,7 +186,7 @@ app.get('/api/buses', (req, reply) => {
     return reply.send(preSerializedFullJson);
   }
 
-  return busState.getCompactPayload(bbox, sinceTs, selectedRoute, false);
+  return attachWarmupStatus(busState.getCompactPayload(bbox, sinceTs, selectedRoute, false));
 });
 
 // 3. Stop arrivals ETA
@@ -547,19 +557,57 @@ function buildDiagnostics() {
   const mem = process.memoryUsage();
   const now = Date.now();
   const countsByState = { live: 0, delayed: 0, parked: 0, moving: 0, stopped: 0, detour: 0, cached: 0, total: busState.size };
-  const fixAgeHistogram = { le60: 0, le120: 0, le300: 0, le1800: 0, gt1800: 0 };
+  const fixAgeHistogram = { le60: 0, le120: 0, le180: 0, le240: 0, le300: 0, le1800: 0, gt1800: 0 };
   const staleOver5mBreakdown = { total: 0, cached: 0, liveBmtc: 0, liveChalo: 0 };
+  const mkLiveNode = () => ({ moving: { onRoute: 0, detour: 0 }, stopped: { onRoute: 0, detour: 0 } });
+  const liveBreakdown = {
+    total: 0,
+    standard: mkLiveNode(),
+    ac: mkLiveNode(),
+    express: mkLiveNode(),
+    feeder: mkLiveNode()
+  };
+  const mkFlagBuckets = () => ({ le60: 0, le120: 0, le180: 0, le300: 0, le600: 0, le1800: 0, gt1800: 0, total: 0 });
+  const flagCrossTab = {
+    flag0: mkFlagBuckets(),
+    flag1: mkFlagBuckets(),
+    unknown: mkFlagBuckets(),
+    oldestAgeWithFlag0Sec: null as number | null,
+    youngestAgeWithFlag1Sec: null as number | null
+  };
+  const typeNames = ['standard', 'ac', 'express', 'feeder'] as const;
 
   for (const slot of busState.idToSlot.values()) {
     const age = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
     if (age <= 60) fixAgeHistogram.le60++;
-    else if (age <= 120) fixAgeHistogram.le120++;
-    else if (age <= 300) fixAgeHistogram.le300++;
-    else if (age <= 1800) fixAgeHistogram.le1800++;
+    if (age <= 120) fixAgeHistogram.le120++;
+    if (age <= 180) fixAgeHistogram.le180++;
+    if (age <= 240) fixAgeHistogram.le240++;
+    if (age <= 300) fixAgeHistogram.le300++;
+    if (age <= 1800) fixAgeHistogram.le1800++;
     else fixAgeHistogram.gt1800++;
 
-    if (busState.isCached[slot] === 1) countsByState.cached++;
-    if (age > 300 && age <= 1800) {
+    if (busState.isCached[slot] === 1) {
+      countsByState.cached++;
+    } else {
+      const sf = busState.staleFlag[slot];
+      const row = sf === 0 ? flagCrossTab.flag0 : (sf === 1 ? flagCrossTab.flag1 : flagCrossTab.unknown);
+      row.total++;
+      if (age <= 60) row.le60++;
+      else if (age <= 120) row.le120++;
+      else if (age <= 180) row.le180++;
+      else if (age <= 300) row.le300++;
+      else if (age <= 600) row.le600++;
+      else if (age <= 1800) row.le1800++;
+      else row.gt1800++;
+      if (sf === 0 && (flagCrossTab.oldestAgeWithFlag0Sec === null || age > flagCrossTab.oldestAgeWithFlag0Sec)) {
+        flagCrossTab.oldestAgeWithFlag0Sec = age;
+      }
+      if (sf === 1 && (flagCrossTab.youngestAgeWithFlag1Sec === null || age < flagCrossTab.youngestAgeWithFlag1Sec)) {
+        flagCrossTab.youngestAgeWithFlag1Sec = age;
+      }
+    }
+    if (age > CONFIG.LIVE_MAX_AGE_SEC && age <= CONFIG.DELAYED_MAX_AGE_SEC) {
       staleOver5mBreakdown.total++;
       if (busState.isCached[slot] === 1) staleOver5mBreakdown.cached++;
       else if (busState.sourceId[slot] === 2) staleOver5mBreakdown.liveChalo++;
@@ -569,7 +617,16 @@ function buildDiagnostics() {
     const st = busState.state[slot];
     if (st === STATE_PARKED) countsByState.parked++;
     else if (st === STATE_DELAYED) countsByState.delayed++;
-    else countsByState.live++;
+    else {
+      countsByState.live++;
+      if (busState.isCached[slot] === 0) {
+        const tc = typeNames[busState.typeClass[slot]] || 'standard';
+        const motionKey = (st === STATE_STOPPED || busState.stationaryCount[slot] >= 2) ? 'stopped' : 'moving';
+        const routeKey = busState.isDetour[slot] ? 'detour' : 'onRoute';
+        liveBreakdown[tc][motionKey][routeKey]++;
+        liveBreakdown.total++;
+      }
+    }
 
     if (st === STATE_STOPPED) countsByState.stopped++;
     else if (st === STATE_MOVING) countsByState.moving++;
@@ -606,6 +663,8 @@ function buildDiagnostics() {
     sseClients: sseClients.size,
     sseBytesPerClientPerMin,
     countsByState,
+    liveBreakdown,
+    flagCrossTab,
     activeConcurrency: scheduler.activeConcurrency,
     requestsPerSec: scheduler.getReqPerSec(),
     currentRate: scheduler.getEffectiveCap(),
@@ -749,6 +808,19 @@ app.get('/debug/coverage', () => {
     }
   }
 
+  let delayedTotal = 0;
+  let delayedOnUnpolled5m = 0;
+  for (const slot of busState.idToSlot.values()) {
+    if (busState.isCached[slot] === 1) continue;
+    const ageSec = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
+    if (ageSec > 300 && ageSec <= 1800) {
+      delayedTotal++;
+      const rid = busState.routeParentId[slot];
+      const lp = scheduler.getRouteLastPolledMs(rid);
+      if (!lp || (now - lp) > 300000) delayedOnUnpolled5m++;
+    }
+  }
+
   return {
     timestamp: new Date().toISOString(),
     fleetRegistryEstimate: 6976,
@@ -757,6 +829,18 @@ app.get('/debug/coverage', () => {
     parkedGt30m,
     cachedSnapshotOnly,
     routes: scheduler.getCoverageStats(),
+    delayedPollingGap: {
+      delayedTotal,
+      delayedOnRouteUnpolled5m: delayedOnUnpolled5m,
+      sharePct: delayedTotal > 0 ? Number(((delayedOnUnpolled5m / delayedTotal) * 100).toFixed(2)) : 0
+    },
+    ghostAudit: {
+      ...busState.ghostStats,
+      falseRetirementRatePct: busState.ghostStats.totalRetirements > 0
+        ? Number(((busState.ghostStats.falseRetirements / busState.ghostStats.totalRetirements) * 100).toFixed(2))
+        : 0,
+      recentLog: busState.retirementLog.slice(-30)
+    },
     perSource: {
       bmtcOnly,
       chaloOnly,
@@ -769,6 +853,111 @@ app.get('/debug/coverage', () => {
     },
     classificationCounts: classCounts,
     chaloConfigured: chaloAdapter.isConfigured()
+  };
+});
+
+app.post('/debug/poller/rate', (req) => {
+  const body = (req.body as any) || {};
+  const rps = Number(body.rps || (req.query as any)?.rps || 15);
+  bmtcAdapter.setTargetRate(rps);
+  scheduler.recomputeAdmissionControl();
+  return { ok: true, targetMaxRps: bmtcAdapter.targetMaxCap, admissionControl: scheduler.admitted };
+});
+
+app.post('/debug/poller/kill', () => {
+  bmtcAdapter.setKilled(true);
+  return { ok: true, killed: true };
+});
+
+app.post('/debug/poller/resume', () => {
+  bmtcAdapter.setKilled(false);
+  return { ok: true, killed: false };
+});
+
+app.get('/debug/find', async (req) => {
+  const q = req.query as any;
+  const rawRoutes = Array.isArray(q.route) ? q.route : (q.route ? [q.route] : []);
+  const routes = rawRoutes.map((r: any) => String(r).trim()).filter(Boolean);
+  const now = Date.now();
+  const hideAgeThresh = CONFIG.LIVE_MAX_AGE_SEC + 60;
+  const results: any[] = [];
+
+  for (const routeNo of routes) {
+    const upper = routeNo.toUpperCase();
+    const byNo = routeStore.routesByNo?.get(upper);
+    const parentIds: number[] = byNo ? Array.from(byNo).map(Number).filter(Boolean) : [];
+    if (parentIds.length === 0 && routeStore.routes) {
+      for (const [id, r] of routeStore.routes.entries()) {
+        if (String(r.routeNo || '').trim().toUpperCase() === upper) {
+          parentIds.push(Number(id));
+        }
+      }
+    }
+
+    const parentIdSet = new Set(parentIds);
+    const inBusState: any[] = [];
+    for (const slot of busState.idToSlot.values()) {
+      const rNo = String(busState.routeNos[slot] || '').trim().toUpperCase();
+      const pid = busState.routeParentId[slot];
+      if (rNo === upper || parentIdSet.has(pid)) {
+        const ageSec = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
+        const st = busState.state[slot];
+        const stateStr = st === STATE_PARKED ? 'parked' : (st === STATE_DELAYED ? 'delayed' : (st === STATE_STOPPED ? 'stopped' : 'moving'));
+        inBusState.push({
+          id: busState.ids[slot],
+          plate: busState.plates[slot],
+          routeNo: busState.routeNos[slot],
+          routeParentId: pid,
+          lat: Number(busState.lat[slot].toFixed(6)),
+          lng: Number(busState.lng[slot].toFixed(6)),
+          ageSec,
+          state: stateStr,
+          isCached: busState.isCached[slot] === 1,
+          staleFlag: busState.staleFlag[slot],
+          isDetour: busState.isDetour[slot] === 1,
+          direction: busState.direction[slot] === 1 ? 'DOWN' : 'UP',
+          hiddenByFrontendAge: ageSec > hideAgeThresh
+        });
+      }
+    }
+
+    const upstream: any[] = [];
+    for (const pid of parentIds) {
+      try {
+        const res = await bmtcAdapter.fetchRoute(pid, 0);
+        const rawList = [
+          ...(Array.isArray(res.raw?.up?.mapData) ? res.raw.up.mapData.map((v: any) => ({ ...v, _dir: 'UP' })) : []),
+          ...(Array.isArray(res.raw?.down?.mapData) ? res.raw.down.mapData.map((v: any) => ({ ...v, _dir: 'DOWN' })) : [])
+        ];
+        const vehicles = rawList.map((v: any) => {
+          const rawTs = v.lastrefreshon || v.gpstime || v.packet_time || '';
+          const parsed = rawTs ? parseBmtcTimestamp(rawTs) : NaN;
+          const ageSec = !isNaN(parsed) && parsed > 0 ? Math.max(0, Math.floor((Date.now() - parsed) / 1000)) : null;
+          return {
+            id: Number(v.vehicleid || 0),
+            plate: String(v.vehiclenumber || '').trim().toUpperCase(),
+            direction: v._dir,
+            lat: parseFloat(v.centerlat ?? v.currlatitude ?? v.latitude),
+            lng: parseFloat(v.centerlong ?? v.currlongitude ?? v.longitude),
+            lastrefreshon: String(rawTs),
+            ageSec,
+            staleFlag: v.lastreceiveddatetimeflag !== undefined ? Number(v.lastreceiveddatetimeflag) : null
+          };
+        });
+        upstream.push({ parentId: pid, count: vehicles.length, vehicles });
+      } catch (err: any) {
+        upstream.push({ parentId: pid, error: err?.message || 'fetch failed', vehicles: [] });
+      }
+    }
+
+    results.push({ routeNo, parentIds, inBusState, upstream });
+  }
+
+  return {
+    timestamp: new Date().toISOString(),
+    liveWindowSec: CONFIG.LIVE_MAX_AGE_SEC,
+    hideAfterSec: hideAgeThresh,
+    results
   };
 });
 

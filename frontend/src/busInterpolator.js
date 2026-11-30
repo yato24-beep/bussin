@@ -93,9 +93,11 @@ export class BusInterpolator {
     this.filter = 'all';
     this.subFilter = 'all';
     this.serverTimeOffsetMs = 0;
-    this.liveMaxAgeSec = 300;
+    this.liveMaxAgeSec = 120;
     this.delayedMaxAgeSec = 1800;
     this.parkedAfterSec = 1800;
+    this.showOlderBuses = false;
+    this.maxRetainSec = 43200;
     this._tabResumeFadeUntil = 0;
     this.respawnCount = 0;
     this.segGt500Polyline = 0;
@@ -387,7 +389,7 @@ export class BusInterpolator {
           vTarget: Math.min(MAX_SPEED_MS, speedMs),
           fixTs: packetFixTs,
           lastFixReceivedTime: now,
-          predStartAt: ageSec <= 300 ? (now - Math.min(45000, ageSec * 150)) : (now - 125000),
+          predStartAt: ageSec <= (this.liveMaxAgeSec || 120) ? (now - Math.min(45000, ageSec * 150)) : (now - 125000),
           firstSeenAt: now,
           segIdx: 0,
           opacity: 1.0,
@@ -402,6 +404,8 @@ export class BusInterpolator {
           fixBuffer: [{ t: now - ageSec * 1000, ts: packetFixTs, lat: newLat, lng: newLng, s: packetS, direction, speedKmH, isSnapped }],
           isParked: false,
           isParkedAge: b[27] === 1,
+          apiState: b[29] || (b[27] === 1 ? 'parked' : 'live'),
+          hasRouteGeom: b[30] !== 0,
           isStopped: false,
           stoppedSince: null,
           isWaitingUpdate: false,
@@ -654,6 +658,8 @@ export class BusInterpolator {
         track.isDetour = isDetour;
         track.lowConfidence = lowConfidence;
         track.isParkedAge = isParkedAge;
+        track.apiState = b[29] || (isParkedAge ? 'parked' : 'live');
+        track.hasRouteGeom = b[30] !== 0;
         track.lastMovingSpeedMs = trueArcSpeedMs;
         track.realSpeedMs = trueArcSpeedMs;
         track.isEstimatedSpeed = false;
@@ -752,8 +758,8 @@ export class BusInterpolator {
       }
     }
 
-    // F2: prune ghosts not in full snapshot and tracks older than PARKED_AFTER_SEC (5 min)
-    const maxRetainSec = (this.parkedAfterSec || 300) + 10;
+    // Retain live, delayed, and parked buses up to 12 h
+    const maxRetainSec = (this.maxRetainSec || 43200) + 60;
     for (const [tid, tr] of this.busTracks.entries()) {
       if (!isPartial && !seenIds.has(tid)) {
         this.busTracks.delete(tid);
@@ -823,9 +829,21 @@ export class BusInterpolator {
         (this.selectedRouteParentId && track.routeParentId === this.selectedRouteParentId) ||
         this.selectedRouteBusIds.has(track.id);
 
-      const liveMax = this.liveMaxAgeSec || 300;
+      const liveMax = this.liveMaxAgeSec || 120;
+      const hideMax = liveMax + 60;
       const delayedMax = this.delayedMaxAgeSec || 1800;
-      if ((track.isParkedAge || totalAge > delayedMax) && !isSelected) {
+      const isParkedBus = track.isParkedAge || totalAge > delayedMax;
+
+      // Hysteresis: hide only when fix age passes liveMaxAgeSec + 60s, show again when <= liveMaxAgeSec
+      const prevHidden = !!track.olderHidden;
+      if (totalAge > hideMax) track.olderHidden = true;
+      else if (totalAge <= liveMax) track.olderHidden = false;
+
+      if (prevHidden && !track.olderHidden) {
+        track.fadeInStartAt = now;
+      }
+
+      if (!this.showOlderBuses && track.olderHidden && !isSelected) {
         hidden.stale++;
         continue;
       }
@@ -840,9 +858,18 @@ export class BusInterpolator {
         continue;
       }
 
-      // Stale (5-30 min) keeps >= 0.85 opacity; live & waiting-for-update identical at 1.0
-      track.isStale5m = totalAge > liveMax;
-      track.opacity = track.isStale5m ? 0.88 : 1.0;
+      track.isParkedDisplay = isParkedBus;
+      track.isStale5m = !isParkedBus && totalAge > liveMax;
+      if (this.showOlderBuses) {
+        track.opacity = isParkedBus ? 0.45 : (track.isStale5m ? 0.65 : 1.0);
+      } else if (totalAge > liveMax && totalAge <= hideMax) {
+        // Smooth fade out between liveMaxAgeSec and liveMaxAgeSec + 60s before hiding
+        track.opacity = Math.max(0.05, 1.0 - (totalAge - liveMax) / 60);
+      } else if (track.fadeInStartAt && (now - track.fadeInStartAt) < 1000) {
+        track.opacity = Math.min(1.0, 0.1 + 0.9 * ((now - track.fadeInStartAt) / 1000));
+      } else {
+        track.opacity = 1.0;
+      }
 
       if (now < this._tabResumeFadeUntil) {
         track.isRespawnFrame = true;
@@ -1035,6 +1062,8 @@ export class BusInterpolator {
           isRouteMatch: isRouteMatch ? 1 : 0,
           isDimmed: 0,
           isStale5m: track.isStale5m ? 1 : 0,
+          isParkedDisplay: track.isParkedDisplay ? 1 : 0,
+          hasRouteGeom: track.hasRouteGeom ? 1 : 0,
           ageMin: track.ageSec ? Math.round(track.ageSec / 60) : 0,
           opacity: track.opacity,
           isWaitingUpdate: track.isWaitingUpdate ? 1 : 0,

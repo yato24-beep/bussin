@@ -15,4 +15,9 @@ backend/data/recorded_replay.jsonl
 Thumbs.db
 backend/data/*.log
 backend/data/gtfs_lookup.json
+backend/data/ground_truth.json
+backend/data/ground_truth_*.json
+backend/data/one_hour_log.jsonl
+backend/data/rate_ramp_results.json
+backend/data/active_parity.json
 scratch/gtfs_tmp/

@@ -48,6 +48,7 @@ export class BusStateStore {
   public readonly isSnapped = new Uint8Array(MAX_BUS_SLOTS);
   public readonly isExpress = new Uint8Array(MAX_BUS_SLOTS);
   public readonly isCached = new Uint8Array(MAX_BUS_SLOTS);
+  public readonly staleFlag = new Int8Array(MAX_BUS_SLOTS).fill(-1);
   public readonly sourceId = new Uint8Array(MAX_BUS_SLOTS); // 0=bmtc,1=chalo
   public readonly dirty = new Uint8Array(MAX_BUS_SLOTS);
 
@@ -60,8 +61,15 @@ export class BusStateStore {
   public readonly gridCellKeys: number[] = new Array(MAX_BUS_SLOTS).fill(0);
   public readonly stationaryCount: Uint8Array = new Uint8Array(MAX_BUS_SLOTS);
   public readonly offRouteCount: Uint8Array = new Uint8Array(MAX_BUS_SLOTS);
+  public readonly consecutiveMisses: Uint8Array = new Uint8Array(MAX_BUS_SLOTS);
+  public readonly firstMissAt: Float64Array = new Float64Array(MAX_BUS_SLOTS);
+  private lastSeenRouteHistory = new Map<number, { routeId: number; ts: number }[]>();
+  private recentlyRetired = new Map<number, { routeId: number; retiredAt: number }>();
+  public retirementLog: { vehicleId: number; plate: string; routeId: number; routeNo: string; retiredAt: string; lastUpstreamTs: string; seenOnOtherRoute10m: boolean; missSpanSec: number }[] = [];
+  public ghostStats = { totalRetirements: 0, falseRetirements: 0, deferredBy3MinRule: 0, deferredByOtherRouteRule: 0 };
 
   public idToSlot = new Map<number, number>();
+  public livePolledRoutes = new Set<number>();
   private freeSlots: number[] = [];
   private activeCount = 0;
 
@@ -74,7 +82,7 @@ export class BusStateStore {
   public readonly arbiter = new SourceArbiter();
   public droppedIds = new Set<number>();
   public newFixTimestamps: number[] = [];
-  public decisionCounts = { accepted: 0, notNewer: 0, invalidCoords: 0, noiseJump: 0 };
+  public decisionCounts = { accepted: 0, notNewer: 0, invalidCoords: 0, noiseJump: 0, retiredAfter3Misses: 0 };
   public snapshotTimestamp = 0;
   private pendingJump = new Map<number, { lat: number; lng: number; ts: number }>();
 
@@ -307,6 +315,23 @@ export class BusStateStore {
     this.isDetour[slot] = detour ? 1 : 0;
     this.isSnapped[slot] = !detour && proj.isSnapped ? 1 : 0;
     this.isCached[slot] = 0;
+    this.staleFlag[slot] = rec.staleFlag !== undefined && !isNaN(rec.staleFlag) ? (rec.staleFlag ? 1 : 0) : -1;
+    this.consecutiveMisses[slot] = 0;
+    this.firstMissAt[slot] = 0;
+    // Track per-vehicle route history (last 10 min) and check false-retirement audit
+    const ret = this.recentlyRetired.get(rec.vehicleId);
+    if (ret) {
+      if (now - ret.retiredAt <= 1800000) {
+        this.ghostStats.falseRetirements++;
+      }
+      this.recentlyRetired.delete(rec.vehicleId);
+    }
+    let rhist = this.lastSeenRouteHistory.get(rec.vehicleId);
+    if (!rhist) { rhist = []; this.lastSeenRouteHistory.set(rec.vehicleId, rhist); }
+    const existingEntry = rhist.find(x => x.routeId === rec.routeId);
+    if (existingEntry) existingEntry.ts = now;
+    else rhist.push({ routeId: rec.routeId, ts: now });
+    if (rhist.length > 6) rhist.shift();
     this.sourceId[slot] = rec.sourceId === 'chalo' ? 1 : 0;
     this.dirty[slot] = 1;
 
@@ -347,6 +372,60 @@ export class BusStateStore {
     while (this.newFixTimestamps.length > 0 && this.newFixTimestamps[0] < cut60) {
       this.newFixTimestamps.shift();
     }
+  }
+
+  /**
+   * Retire only if (a) its last route succeeded in 3 polls spanning >= 3 min without returning it
+   * AND (b) it has not been seen on any other route in the last 10 min.
+   */
+  markRoutePolled(routeId: number, returnedVehicleIds: Set<number>): number {
+    this.livePolledRoutes.add(routeId);
+    const now = Date.now();
+    let retired = 0;
+    for (const slot of Array.from(this.idToSlot.values())) {
+      if (this.isCached[slot] === 1 || this.routeParentId[slot] !== routeId) continue;
+      const vid = this.ids[slot];
+      if (returnedVehicleIds.has(vid)) {
+        this.consecutiveMisses[slot] = 0;
+        this.firstMissAt[slot] = 0;
+      } else {
+        if (this.consecutiveMisses[slot] === 0) this.firstMissAt[slot] = now;
+        this.consecutiveMisses[slot] = Math.min(255, this.consecutiveMisses[slot] + 1);
+        if (this.consecutiveMisses[slot] >= 3) {
+          const missSpanMs = now - (this.firstMissAt[slot] || now);
+          if (missSpanMs < 180000) {
+            this.ghostStats.deferredBy3MinRule++;
+            continue;
+          }
+          const rhist = this.lastSeenRouteHistory.get(vid) || [];
+          const seenOther10m = rhist.some(x => x.routeId !== routeId && (now - x.ts) <= 600000);
+          if (seenOther10m) {
+            this.ghostStats.deferredByOtherRouteRule++;
+            continue;
+          }
+          const plate = this.plates[slot];
+          const routeNo = this.routeNos[slot];
+          const lastUpTs = this.fixTs[slot] ? new Date(this.fixTs[slot]).toISOString() : '';
+          this.deleteSlot(slot);
+          this.decisionCounts.retiredAfter3Misses++;
+          this.ghostStats.totalRetirements++;
+          this.recentlyRetired.set(vid, { routeId, retiredAt: now });
+          this.retirementLog.push({
+            vehicleId: vid,
+            plate,
+            routeId,
+            routeNo,
+            retiredAt: new Date(now).toISOString(),
+            lastUpstreamTs: lastUpTs,
+            seenOnOtherRoute10m: seenOther10m,
+            missSpanSec: Math.round(missSpanMs / 1000)
+          });
+          if (this.retirementLog.length > 1000) this.retirementLog.shift();
+          retired++;
+        }
+      }
+    }
+    return retired;
   }
 
   public lastDedupedByPlateCount = 0;
@@ -410,39 +489,37 @@ export class BusStateStore {
     const buses: any[] = [];
     let cachedCount = 0;
     let liveSourceCount = 0;
-    let hasLiveSource = false;
-    for (let i = 0; i < slots.length; i++) {
-      if (this.isCached[slots[i]] === 0) { hasLiveSource = true; break; }
-    }
 
     for (let i = 0; i < slots.length; i++) {
       const slot = slots[i];
       if (this.isCached[slot]) cachedCount++;
       else liveSourceCount++;
 
-      // Snapshot-restored buses stay cached and do not count as live once live polling begins
-      if (hasLiveSource && this.isCached[slot] === 1) continue;
+      // Skip a cached bus only if its route has been polled live this session
+      if (this.isCached[slot] === 1 && this.livePolledRoutes.has(this.routeParentId[slot])) continue;
 
       const ageSec = Math.max(0, Math.floor((now - this.fixTs[slot]) / 1000));
       const st = ageSec > CONFIG.PARKED_AFTER_SEC ? STATE_PARKED : (ageSec > CONFIG.LIVE_MAX_AGE_SEC ? STATE_DELAYED : this.state[slot]);
       const tc = NUM_TO_TYPE[this.typeClass[slot]] || 'standard';
       const sf = NUM_TO_SUB[this.subFamily[slot]] || 'std';
 
-      if (st === STATE_PARKED) {
-        counts.parked++;
-      } else if (this.isCached[slot] === 0) {
-        if (st === STATE_DELAYED) counts.delayed++;
-        else counts.live++;
-        if (tc === 'express') {
-          counts.express++;
-          counts.subCounts.all++;
-          if ((counts.subCounts as any)[sf] !== undefined) (counts.subCounts as any)[sf]++;
-        } else if (tc === 'ac') counts.ac++;
-        else if (tc === 'feeder') counts.feeder++;
-        else counts.standard++;
+      if (this.isCached[slot] === 0) {
+        if (st === STATE_PARKED) {
+          counts.parked++;
+        } else if (st === STATE_DELAYED) {
+          counts.delayed++;
+        } else {
+          counts.live++;
+          if (tc === 'express') {
+            counts.express++;
+            counts.subCounts.all++;
+            if ((counts.subCounts as any)[sf] !== undefined) (counts.subCounts as any)[sf]++;
+          } else if (tc === 'ac') counts.ac++;
+          else if (tc === 'feeder') counts.feeder++;
+          else counts.standard++;
+        }
       }
 
-      if (st === STATE_PARKED && !onlyDirty) continue;
       if (onlyDirty && !this.dirty[slot]) continue;
       if (sinceTs > 0 && this.lastSeen[slot] <= sinceTs) continue;
 
@@ -453,6 +530,10 @@ export class BusStateStore {
           continue;
         }
       }
+
+      const dirStr: 'UP' | 'DOWN' = this.direction[slot] === 1 ? 'DOWN' : 'UP';
+      const stateStr = st === STATE_PARKED ? 'parked' : (st === STATE_DELAYED ? 'delayed' : 'live');
+      const hasGeom = geometryStore.getCorridor(this.routeParentId[slot], dirStr) ? 1 : 0;
 
       buses.push([
         this.ids[slot],
@@ -470,7 +551,7 @@ export class BusStateStore {
         [],
         this.isExpress[slot],
         this.routeParentId[slot],
-        this.direction[slot] === 1 ? 'DOWN' : 'UP',
+        dirStr,
         Math.round(this.s[slot]),
         Number((this.obsSpeedMs[slot] || 0).toFixed(2)),
         this.fixTs[slot],
@@ -483,7 +564,9 @@ export class BusStateStore {
         null,
         Math.round(this.perpDist[slot]),
         st === STATE_PARKED ? 1 : 0,
-        st === STATE_STOPPED ? 1 : 0
+        st === STATE_STOPPED ? 1 : 0,
+        stateStr,
+        hasGeom
       ]);
     }
 

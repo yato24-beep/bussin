@@ -820,7 +820,7 @@ export class RadarMap {
       const suffix = p.isSelected ? '_selected' : (p.isStale5m ? '_stale' : (p.isStopped ? '_stopped' : ''));
       const sc = p.serviceClass || 'standard';
       const baseLabel = p.routeLabel || p.shortRoute || p.route || '?';
-      const label = p.isStale5m && p.ageMin >= 5 ? `${baseLabel} · ${p.ageMin}m` : baseLabel;
+      const label = (this.interpolator?.showOlderBuses && (p.isParkedDisplay || (p.isStale5m && p.ageMin >= 5))) ? `${baseLabel} · last seen ${p.ageMin}m ago` : baseLabel;
       const pillEntry = getPillCanvas(label, sc, this.theme, suffix);
       const [ox, oy] = p.pillOffset || [18, 0];
       const x1 = pt.x + ox;
@@ -868,7 +868,7 @@ export class RadarMap {
       const suffix = p.isSelected ? '_selected' : (p.isStale5m ? '_stale' : (p.isStopped ? '_stopped' : ''));
       const sc = p.serviceClass || 'standard';
       const baseLabel = p.routeLabel || p.shortRoute || p.route || '?';
-      const label = p.isStale5m && p.ageMin >= 5 ? `${baseLabel} · ${p.ageMin}m` : baseLabel;
+      const label = (this.interpolator?.showOlderBuses && (p.isParkedDisplay || (p.isStale5m && p.ageMin >= 5))) ? `${baseLabel} · last seen ${p.ageMin}m ago` : baseLabel;
       const heading = live.properties.heading ?? p.heading ?? 0;
 
       // 1. Draw rotated 28px heading badge

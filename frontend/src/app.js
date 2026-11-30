@@ -53,6 +53,7 @@ class BussinApp {
     this.clockIntervalId = null;
     this.lastUpdateTime = Date.now();
     this.radarStatus = 'warming'; // 'warming' | 'live' | 'cached' | 'upstream_offline'
+    this.showOlderBuses = false;
     this.cachedAgeSec = 0;
     this.inViewCount = 0;
     this.totalBusCount = 0;
@@ -211,6 +212,10 @@ class BussinApp {
             <span class="chip-icon">${ICONS.chipFeeder}</span>
             <span>${this.t('Small/Feeder', 'ಫೀಡರ್')}</span>
             <span class="filter-count tabular-nums" id="count-feeder">0</span>
+          </button>
+          <button class="filter-chip parked-toggle-chip" id="btn-toggle-older" title="Show delayed (5-30 min) and parked (&gt;30 min) buses" aria-pressed="false">
+            <span>Show older buses</span>
+            <span class="filter-count tabular-nums" id="count-older">0</span>
           </button>
         </div>
 
@@ -424,9 +429,23 @@ class BussinApp {
       });
     });
 
-    document.querySelectorAll('.filter-chip:not(.sub-filter-chip)').forEach(chip => {
+    const olderBtn = document.getElementById('btn-toggle-older');
+    if (olderBtn) {
+      olderBtn.addEventListener('click', () => {
+        this.showOlderBuses = !this.showOlderBuses;
+        olderBtn.classList.toggle('active', this.showOlderBuses);
+        olderBtn.setAttribute('aria-pressed', String(this.showOlderBuses));
+        if (this.map?.interpolator) {
+          this.map.interpolator.showOlderBuses = this.showOlderBuses;
+          this.map.cachedDeclutteredGeoJson = null;
+        }
+        this.syncUnifiedCounts();
+      });
+    }
+
+    document.querySelectorAll('.filter-chip:not(.sub-filter-chip):not(.parked-toggle-chip)').forEach(chip => {
       chip.addEventListener('click', (e) => {
-        document.querySelectorAll('.filter-chip:not(.sub-filter-chip)').forEach(c => c.classList.remove('active'));
+        document.querySelectorAll('.filter-chip:not(.sub-filter-chip):not(.parked-toggle-chip)').forEach(c => c.classList.remove('active'));
         e.currentTarget.classList.add('active');
         this.saveFilter(e.currentTarget.dataset.filter);
         if (this.activeFilter !== 'express') {
@@ -590,7 +609,7 @@ class BussinApp {
       const counts = new Map();
       const seenLivePlates = new Set();
       let liveTotalInRoutes = 0;
-      const liveMaxAge = this.lastBackendCounts?.liveMaxAgeSec || this.lastBackendCounts?.liveThresholdSec || 300;
+      const liveMaxAge = this.lastBackendCounts?.liveMaxAgeSec || this.lastBackendCounts?.liveThresholdSec || 120;
       for (const b of this.currentBuses) {
         const ageSec = b[10] || 0;
         if (ageSec > liveMaxAge) continue;
@@ -754,7 +773,7 @@ class BussinApp {
       const vMs = speedUnavailable ? 0 : (speedKmh / 3.6);
       const speedState = speedKmh >= 15 ? 'in transit' : (speedKmh >= 3 ? 'slow' : 'stopped');
       const compass = headingToCompass(track?.heading ?? b.heading ?? 0);
-      const liveMaxAge = this.lastBackendCounts?.liveMaxAgeSec || this.lastBackendCounts?.liveThresholdSec || 300;
+      const liveMaxAge = this.lastBackendCounts?.liveMaxAgeSec || this.lastBackendCounts?.liveThresholdSec || 120;
       const isDelayed = fixAgeSec > liveMaxAge;
       const isStaleGps = fixAgeSec > liveMaxAge;
       const isStopped = !isStaleGps && (track?.isStopped || false);
@@ -825,7 +844,8 @@ class BussinApp {
 
       setText('bus-card-towards', (st.b.dirUnclear && !st.b.isDetour) ? 'Direction unclear' : `Towards ${st.dirDest}${st.b.isDetour ? ' · Detour' : ''}`);
       setText('bus-card-origin', `From ${st.origin}`);
-      setText('bus-card-stops-live', `${st.stops.length || '--'} stops · ${st.dirBuses} live towards ${st.dirDest}`);
+      const noGeomFlag = track && track.hasRouteGeom === false ? ' · no route line' : '';
+      setText('bus-card-stops-live', `${st.stops.length || '--'} stops · ${st.dirBuses} live towards ${st.dirDest}${noGeomFlag}`);
       setText('bus-card-next-stop', st.nextStopName);
       setText('bus-card-next-eta', st.etaDisplay);
       setText('bus-card-heading', `${Math.round(this.map?.interpolator?.busTracks?.get(st.b.id)?.heading ?? st.b.heading ?? 0)}° ${st.compass}`);
@@ -851,11 +871,11 @@ class BussinApp {
             if (mainEl && mainEl.style.fontSize !== '12px') mainEl.style.fontSize = '12px';
           } else if (st.isStopped) {
             setText('bus-card-speed-main', st.stopStateLabel);
-            setText('bus-card-speed-sub', st.fixAgeSec > 300 ? ` · Last seen ${Math.max(1, Math.round(st.fixAgeSec / 60))} min ago` : '');
+            setText('bus-card-speed-sub', st.fixAgeSec > (this.lastBackendCounts?.liveMaxAgeSec || 120) ? ` · Last seen ${Math.max(1, Math.round(st.fixAgeSec / 60))} min ago` : '');
             const mainEl = document.getElementById('bus-card-speed-main');
             if (mainEl && mainEl.style.fontSize !== '12px') mainEl.style.fontSize = '12px';
           } else {
-            const subTxt = st.fixAgeSec > 300
+            const subTxt = st.fixAgeSec > (this.lastBackendCounts?.liveMaxAgeSec || 120)
               ? ` · Last seen ${Math.max(1, Math.round(st.fixAgeSec / 60))} min ago`
               : (st.isWaiting ? ` waiting (${st.fixAgeSec}s old)` : (st.isEstimatedSpeed ? ' est.' : ` ${st.speedState}`));
             setText('bus-card-speed-main', `${st.speedKmh} km/h`);
@@ -1347,7 +1367,7 @@ class BussinApp {
       const firstBus = this.currentBuses.find(b => b[14] === Number(routeId));
       const tc = firstBus ? firstBus[20] : 'standard';
       const catColor = tc === 'express' ? '#C94605' : (tc === 'ac' ? '#157A4B' : (tc === 'feeder' ? '#7A4FD6' : '#2F5FD0'));
-      const usableBuses = Array.isArray(data.liveBuses) ? data.liveBuses.filter(b => b.lat && b.lng && b.ageSec <= 300) : [];
+      const usableBuses = Array.isArray(data.liveBuses) ? data.liveBuses.filter(b => b.lat && b.lng && b.ageSec <= (this.lastBackendCounts?.liveMaxAgeSec || 120)) : [];
       const routeBusIds = usableBuses.map(b => b.id);
       this.map.selectRoute(data.routeNo, Number(routeId), routeBusIds);
       // Immediately ingest any liveBuses from /api/route/:id so all buses on the selected route draw immediately
@@ -1521,6 +1541,7 @@ class BussinApp {
         this.lastBackendCounts = data.counts || null;
         this.lastUpdateTime = Date.now();
         this.radarStatus = data.status || (data.isCached ? 'cached' : (data.upstreamOffline ? 'upstream_offline' : 'live'));
+        this.warmupInfo = data.warmup || null;
         this.cachedAgeSec = data.cachedAgeSec || 0;
 
         const isCached = this.radarStatus === 'cached' || this.radarStatus === 'upstream_offline';
@@ -1666,6 +1687,7 @@ class BussinApp {
       this.lastBackendCounts = data.counts || this.lastBackendCounts;
       this.lastUpdateTime = Date.now();
       this.radarStatus = data.status || 'live';
+      this.warmupInfo = data.warmup || this.warmupInfo;
       const isCached = this.radarStatus === 'cached' || this.radarStatus === 'upstream_offline';
       this.map?.updateBuses(data.buses, this.activeFilter, data.dropped || [], data.serverTs || data.ts, isCached, Boolean(data.isPartial));
       this.syncUnifiedCounts(false);
@@ -1763,13 +1785,14 @@ class BussinApp {
       this.map.interpolator.parkedAfterSec = counts.parkedAfterSec || 1800;
     }
     this.totalBusCount = liveN;
-    document.getElementById('count-all').innerText = liveN < drawnTotal
-      ? `${drawnTotal.toLocaleString()} · ${liveN.toLocaleString()} live`
-      : String(drawnTotal);
-    document.getElementById('count-standard').innerText = String(counts.standard);
-    document.getElementById('count-ac').innerText = String(counts.ac);
-    document.getElementById('count-express').innerText = String(counts.express);
-    document.getElementById('count-feeder').innerText = String(counts.feeder);
+    const suffix = this.radarStatus === 'warming' ? '+' : '';
+    document.getElementById('count-all').innerText = `${liveN}${suffix}`;
+    document.getElementById('count-standard').innerText = `${counts.standard}${suffix}`;
+    document.getElementById('count-ac').innerText = `${counts.ac}${suffix}`;
+    document.getElementById('count-express').innerText = `${counts.express}${suffix}`;
+    document.getElementById('count-feeder').innerText = `${counts.feeder}${suffix}`;
+    const olderCountEl = document.getElementById('count-older');
+    if (olderCountEl) olderCountEl.innerText = String((counts.delayed ?? 0) + (counts.parked ?? 0));
 
     if (typeof window !== 'undefined') {
       const ds = this.map?.declutterStats || {};
@@ -1824,7 +1847,8 @@ class BussinApp {
     for (const tr of this.map.interpolator.busTracks.values()) {
       if (tr.lng < b.getWest() || tr.lng > b.getEast() || tr.lat < b.getSouth() || tr.lat > b.getNorth()) continue;
       const age = Math.round(tr.ageSec || 0);
-      const state = tr.isParkedAge ? 'parked' : (tr.isStopped ? 'stopped' : (tr.lowConfidence ? 'lowConfidence' : (tr.isDetour ? 'detour' : (age > 300 ? 'delayed' : 'live'))));
+      const liveMax = this.lastBackendCounts?.liveMaxAgeSec || 120;
+      const state = tr.isParkedAge ? 'parked' : (tr.isStopped ? 'stopped' : (tr.lowConfidence ? 'lowConfidence' : (tr.isDetour ? 'detour' : (age > liveMax ? 'delayed' : 'live'))));
       let hiddenReason = 'visible';
       if (tr.isParkedAge || age > 1800) hiddenReason = 'stale_over_30m';
       else if (this.activeFilter !== 'all' && tr.typeClass !== this.activeFilter) hiddenReason = `filtered_${this.activeFilter}`;
@@ -1862,10 +1886,10 @@ class BussinApp {
     const label = labels[this.activeFilter] || this.activeFilter;
     const zoomBtn = document.getElementById('btn-filter-zoom-out');
     if (inView === 0 && shown > 0) {
-      txt.innerText = `No ${label} buses in view — ${shown.toLocaleString()} elsewhere`;
+      txt.innerText = `0 ${label} in view - ${shown.toLocaleString()} total`;
       if (zoomBtn) zoomBtn.style.display = 'inline-block';
     } else {
-      txt.innerText = `${label}: ${shown.toLocaleString()} of ${this.totalBusCount.toLocaleString()}`;
+      txt.innerText = `${inView.toLocaleString()} ${label} in view - ${shown.toLocaleString()} total`;
       if (zoomBtn) zoomBtn.style.display = 'none';
     }
     notice.style.display = 'inline-flex';
@@ -1917,12 +1941,16 @@ class BussinApp {
       timerEl.innerText = 'reconnecting';
       dotEl.className = 'status-dot stale';
     } else if (this.radarStatus === 'warming') {
-      labelEl.innerText = 'buses warming';
-      timerEl.innerText = 'warming up...';
+      const w = this.warmupInfo;
+      labelEl.innerText = w && w.total ? `warming up · ${w.scanned}/${w.total} routes` : 'warming up';
+      timerEl.innerText = 'discovering routes...';
       dotEl.className = 'status-dot stale';
     } else {
       const labels = { standard: 'Standard', ac: 'AC', express: 'Deluxe/Exp', feeder: 'Small/Feeder' };
-      labelEl.innerText = this.activeFilter === 'all' ? 'Buses Live' : `${labels[this.activeFilter] || this.activeFilter} Buses Live`;
+      const delayedN = (this.lastBackendCounts?.delayed ?? 0).toLocaleString();
+      const parkedN = (this.lastBackendCounts?.parked ?? 0).toLocaleString();
+      const prefix = this.activeFilter === 'all' ? 'live' : `${labels[this.activeFilter] || this.activeFilter} live`;
+      labelEl.innerHTML = `${prefix} <span style="font-size:11px; opacity:0.72; font-weight:500;">· ${delayedN} delayed, ${parkedN} parked</span>`;
       timerEl.innerText = `Updated ${formatAge(diffSec)}`;
       dotEl.className = 'status-dot';
     }

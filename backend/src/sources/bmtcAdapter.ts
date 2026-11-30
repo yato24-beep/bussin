@@ -13,19 +13,62 @@ export class BmtcAdapter implements SourceAdapter {
   private pool: Pool;
   private readonly bucket: TokenBucket;
   private isPausedFn: () => boolean = () => false;
+  public dynamicCap = CONFIG.POLLER_MAX_REQ_PER_SEC;
+  public targetMaxCap = CONFIG.POLLER_MAX_REQ_PER_SEC;
+  public killed = CONFIG.POLLER_KILL_SWITCH;
+  public non200Count = 0;
+  public count429 = 0;
+  public count403 = 0;
+  public count5xx = 0;
+  public backoffEvents = 0;
+  private cooldownUntil = 0;
+  private lastThrottleAt = 0;
+  private lastRecoverAt = Date.now();
 
   constructor(bucket?: TokenBucket) {
     this.pool = new Pool(BMTC_ORIGIN, {
-      connections: Math.max(12, CONFIG.POLLER_CONCURRENCY * 2),
+      connections: Math.max(12, CONFIG.POLLER_CONCURRENCY),
       pipelining: 1,
       keepAliveTimeout: 30000,
       keepAliveMaxTimeout: 60000
     });
     this.bucket = bucket || new TokenBucket(() => {
-      const h = getIstHour();
+      if (this.killed) return 0.5;
+      const now = Date.now();
+      if (this.dynamicCap < this.targetMaxCap && now - this.lastThrottleAt > 60000 && now - this.lastRecoverAt > 60000) {
+        this.dynamicCap = Math.min(this.targetMaxCap, this.dynamicCap + 1);
+        this.lastRecoverAt = now;
+      }
+      const h = getIstHour(now);
       const overnight = h >= 23 || h < 5;
-      return overnight ? Math.min(CONFIG.OVERNIGHT_MAX_REQ_PER_SEC, CONFIG.POLLER_MAX_REQ_PER_SEC) : CONFIG.POLLER_MAX_REQ_PER_SEC;
+      const base = overnight ? Math.min(CONFIG.OVERNIGHT_MAX_REQ_PER_SEC, this.dynamicCap) : this.dynamicCap;
+      return Math.min(25, Math.max(1, base));
     }, 1);
+  }
+
+  setTargetRate(rps: number): void {
+    const clamped = Math.max(1, Math.min(25, Math.round(rps)));
+    this.targetMaxCap = clamped;
+    this.dynamicCap = clamped;
+  }
+
+  setKilled(killed: boolean): void {
+    this.killed = killed;
+  }
+
+  private onThrottleStatus(statusCode: number): void {
+    const now = Date.now();
+    this.lastThrottleAt = now;
+    this.cooldownUntil = Math.max(this.cooldownUntil, now + 2000);
+    this.backoffEvents++;
+    if (now - this.lastRecoverAt > 1000 || this.dynamicCap > 2) {
+      const prev = this.dynamicCap;
+      this.dynamicCap = Math.max(1, Math.floor(this.dynamicCap / 2));
+      this.lastRecoverAt = now;
+      if (this.dynamicCap < prev) {
+        console.warn(`[BMTC] HTTP ${statusCode}: halving rate cap ${prev} -> ${this.dynamicCap} req/s`);
+      }
+    }
   }
 
   setPauseCheck(fn: () => boolean): void {
@@ -43,7 +86,12 @@ export class BmtcAdapter implements SourceAdapter {
   async post<T = any>(endpoint: string, body: Record<string, any> = {}, timeoutMs = 10000, retries = 1): Promise<T> {
     let lastError: any = null;
     for (let attempt = 0; attempt <= retries; attempt++) {
-      await this.bucket.acquire(this.isPausedFn);
+      if (this.killed) throw new Error('BMTC poller kill switch active');
+      const now = Date.now();
+      if (now < this.cooldownUntil) {
+        await new Promise(r => setTimeout(r, Math.min(2000, this.cooldownUntil - now)));
+      }
+      await this.bucket.acquire(() => this.killed || this.isPausedFn());
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
@@ -62,6 +110,13 @@ export class BmtcAdapter implements SourceAdapter {
         clearTimeout(timer);
         if (statusCode < 200 || statusCode >= 300) {
           await resBody.dump().catch(() => {});
+          this.non200Count++;
+          if (statusCode === 429) this.count429++;
+          if (statusCode === 403) this.count403++;
+          if (statusCode >= 500) this.count5xx++;
+          if (statusCode === 429 || statusCode === 403 || statusCode >= 500) {
+            this.onThrottleStatus(statusCode);
+          }
           throw new Error(`HTTP ${statusCode} from ${endpoint}`);
         }
         const text = await resBody.text();
@@ -118,6 +173,7 @@ export class BmtcAdapter implements SourceAdapter {
           serviceType: String(item.servicetype || item.serviceType || item.webservicetype || ''),
           serviceTypeId: Number(item.servicetypeid || item.serviceTypeId || 0),
           tripState: item.tripposition !== undefined ? Number(item.tripposition) : undefined,
+          staleFlag: item.lastreceiveddatetimeflag !== undefined ? Number(item.lastreceiveddatetimeflag) : undefined,
           nextStop: item.nextstop || item.nextStop || item.currentstop || '',
           eta: item.eta || item.sch_arrivaltime || '',
           direction: dir,

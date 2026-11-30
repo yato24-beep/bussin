@@ -30,15 +30,17 @@ export const CONFIG = {
   PORT: parseInt(process.env.PORT || '3001', 10),
   FRONTEND_ORIGIN: process.env.FRONTEND_ORIGIN || '*',
   BMTC_BASE_URL: process.env.BMTC_BASE_URL || 'https://bmtcmobileapi.karnataka.gov.in/WebAPI',
-  POLLER_CONCURRENCY: parseInt(process.env.POLLER_CONCURRENCY || '24', 10),
-  POLLER_MAX_REQ_PER_SEC: parseInt(process.env.POLLER_MAX_REQ_PER_SEC || '40', 10),
-  OVERNIGHT_MAX_REQ_PER_SEC: parseInt(process.env.OVERNIGHT_MAX_REQ_PER_SEC || '12', 10),
+  POLLER_CONCURRENCY: parseInt(process.env.POLLER_CONCURRENCY || '16', 10),
+  POLLER_MAX_REQ_PER_SEC: Math.min(25, parseInt(process.env.POLLER_MAX_REQ_PER_SEC || '15', 10)),
+  OVERNIGHT_MAX_REQ_PER_SEC: parseInt(process.env.OVERNIGHT_MAX_REQ_PER_SEC || '10', 10),
+  POLLER_KILL_SWITCH: process.env.POLLER_KILL_SWITCH === '1' || process.env.POLLER_KILL_SWITCH === 'true',
 
-  // Single source of truth for bus freshness states (30 min window includes stopped/terminus buses)
-  LIVE_MAX_AGE_SEC: 300,
+  // Single source of truth for bus freshness states
+  // Live <= 2 min (120 s), Delayed 2-30 min, Parked > 30 min (retained up to 12 h while upstream returns them)
+  LIVE_MAX_AGE_SEC: 120,
   DELAYED_MAX_AGE_SEC: 1800,
   PARKED_AFTER_SEC: 1800,
-  STORE_RETENTION_SEC: 2400,
+  STORE_RETENTION_SEC: 43200,
 
   // Render memory & SSE limits
   MAX_RSS_MB: parseInt(process.env.MAX_RSS_MB || '380', 10),
