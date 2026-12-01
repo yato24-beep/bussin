@@ -37,8 +37,25 @@ const viewportRefresher = new ViewportVehicleRefresher({
   bmtcIsEnabled: () => CONFIG.BMTC_ENABLED && CONFIG.BMTC_VEHICLE_POLL_ENABLED && !bmtcManager.isKilled() && bmtcManager.client.circuitState === 'CLOSED',
 });
 
+const allowedOrigins = String(CONFIG.FRONTEND_ORIGIN || '*')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+const allowAllOrigins = allowedOrigins.length === 0 || allowedOrigins.includes('*');
+
+function resolveCorsOrigin(reqOrigin?: string): string | false {
+  if (allowAllOrigins) return reqOrigin || '*';
+  if (!reqOrigin) return false;
+  return allowedOrigins.includes(reqOrigin) ? reqOrigin : false;
+}
+
 const app = Fastify({ logger: false });
-await app.register(cors, { origin: true });
+await app.register(cors, {
+  origin: (origin, cb) => {
+    if (allowAllOrigins || !origin) return cb(null, true);
+    cb(null, allowedOrigins.includes(origin));
+  },
+});
 await app.register(compress, { threshold: 1024 });
 
 // SSE client registry with backpressure & cap
@@ -176,13 +193,18 @@ app.get('/api/stream', (req, reply) => {
   const bbox = parseBbox(q.bbox, `sse:${cid}`, followedBusId);
   const selectedRoute = q.selectedRoute ? String(q.selectedRoute) : '';
 
-  reply.raw.writeHead(200, {
+  const corsOrigin = resolveCorsOrigin(req.headers.origin);
+  const sseHeaders: Record<string, string> = {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no',
-    'Access-Control-Allow-Origin': '*'
-  });
+  };
+  if (corsOrigin) {
+    sseHeaders['Access-Control-Allow-Origin'] = corsOrigin;
+    if (!allowAllOrigins) sseHeaders['Vary'] = 'Origin';
+  }
+  reply.raw.writeHead(200, sseHeaders);
 
   const client: SseClient = {
     id: cid,
