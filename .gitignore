@@ -8,9 +8,11 @@ backend/.env
 backend/.env.local
 backend/.env.*
 !backend/.env.example
+!backend/.env.render.example
 frontend/.env
 frontend/.env.*
 !frontend/.env.example
+!frontend/.env.vercel.example
 backend/dist/
 backend/data/recorded_replay.jsonl
 *.png
