@@ -1,16 +1,10 @@
 import { RadarMap } from '../radarMap.js';
 
-export function updateBasemapBadge(label, detail = '') {
-  if (typeof document === 'undefined') return;
-  let el = document.getElementById('basemap-badge');
-  if (!el) {
-    el = document.createElement('div');
-    el.id = 'basemap-badge';
-    el.className = 'basemap-badge';
-    document.body.appendChild(el);
+export function updateBasemapBadge() {
+  // Decorative basemap provider badge intentionally disabled; legally required MapLibre AttributionControl remains active.
+  if (typeof document !== 'undefined') {
+    document.getElementById('basemap-badge')?.remove();
   }
-  el.textContent = label;
-  el.title = detail || `Active basemap: ${label}`;
 }
 
 export async function createMapWithFallback(containerId, options = {}) {

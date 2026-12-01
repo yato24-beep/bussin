@@ -214,11 +214,6 @@ class BussinApp {
           <button class="status-refresh-btn" id="btn-manual-refresh" title="${this.tr('refreshNow')}" aria-label="${this.tr('refreshNow')}">${ICONS.refresh}</button>
         </div>
 
-        <button type="button" class="mobile-search-pill" id="mobile-search-trigger" aria-label="${this.tr('routesSearchTitle')}">
-          ${ICONS.search}
-          <span id="mobile-search-placeholder">${this.tr('searchPlaceholder')}</span>
-        </button>
-
         <div class="filter-row" id="main-filter-row" role="tablist" aria-label="${this.tr('catAria')}">
           <button class="filter-chip ${this.activeFilter === 'all' ? 'active' : ''}" data-filter="all" title="${this.tr('allTitle')}">
             <span class="chip-icon">${ICONS.chipAll}</span>
@@ -400,11 +395,6 @@ class BussinApp {
       else this.openDrawer('routes');
     });
 
-    document.getElementById('mobile-search-trigger')?.addEventListener('click', () => {
-      this.openDrawer('routes');
-      setTimeout(() => document.getElementById('drawer-search-input')?.focus(), 120);
-    });
-
     document.getElementById('rail-directions').addEventListener('click', () => {
       if (this.drawerOpen && this.currentTab === 'directions') this.closeDrawer();
       else this.openDrawer('directions');
@@ -544,8 +534,6 @@ class BussinApp {
     setAttr('btn-manual-refresh', 'aria-label', this.tr('refreshNow'));
     setAttr('main-filter-row', 'aria-label', this.tr('catAria'));
     setTxt('in-view-label', this.tr('inView'));
-    setTxt('mobile-search-placeholder', this.tr('searchPlaceholder'));
-    setAttr('mobile-search-trigger', 'aria-label', this.tr('routesSearchTitle'));
     setTxt('btn-filter-zoom-out', this.tr('zoomOutAction'));
     setTxt('btn-filter-show-all', this.tr('showAllAction'));
     setAttr('btn-close-drawer', 'title', this.tr('close'));
