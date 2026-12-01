@@ -292,14 +292,11 @@ export class BusInterpolator {
     }
     if (batch.length === 0) return;
     try {
-      const res = await fetch(`/api/route-geoms?ids=${batch.join(',')}`);
-      if (res.ok) {
-        const data = await res.json();
-        for (const [idStr, g] of Object.entries(data?.geoms || {})) {
-          const rid = Number(idStr);
-          if (Array.isArray(g?.up) && g.up.length >= 2) {
-            this.setRouteGeom(rid, g.up, g.down || []);
-          }
+      const data = await api.fetchRouteGeoms(batch);
+      for (const [idStr, g] of Object.entries(data?.geoms || {})) {
+        const rid = Number(idStr);
+        if (Array.isArray(g?.up) && g.up.length >= 2) {
+          this.setRouteGeom(rid, g.up, g.down || []);
         }
       }
     } catch {}

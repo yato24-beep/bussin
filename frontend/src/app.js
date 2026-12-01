@@ -117,10 +117,10 @@ class BussinApp {
     this.startPolling();
     this.startStatusClock();
     if (this.debugMode) {
-      fetch('/debug').then(r => r.json()).then(d => {
+      api.getDebugInfo().then(d => {
         const el = document.getElementById('dbg-chalo-banner');
         if (el && d && d.chaloConfigured === false) el.style.display = 'inline-block';
-      }).catch(() => {});
+      });
     }
   }
 
@@ -352,8 +352,7 @@ class BussinApp {
       const b = this.map.map.getBounds();
       if (!b) return;
       const bbox = `${b.getWest().toFixed(4)},${b.getSouth().toFixed(4)},${b.getEast().toFixed(4)},${b.getNorth().toFixed(4)}`;
-      const followed = this.selectedBus?.id ? `&followedBusId=${encodeURIComponent(this.selectedBus.id)}` : '';
-      fetch(`/api/viewport?bbox=${encodeURIComponent(bbox)}${followed}`, { method: 'POST' }).catch(() => {});
+      api.reportViewport(bbox, this.selectedBus?.id || null);
     };
     if (immediate) send();
     else this._viewportDebounce = setTimeout(send, 250);
@@ -980,14 +979,12 @@ class BussinApp {
       if (isDetour && stops[clientEta.nextStopIdx] && this._detourRoadDistCache?.key !== detourKey && !this._detourRoadDistInFlight) {
         this._detourRoadDistInFlight = true;
         const ns = stops[clientEta.nextStopIdx];
-        fetch(`/api/road-distance?fromLat=${busPos.lat}&fromLng=${busPos.lng}&toLat=${ns.lat}&toLng=${ns.lng}`)
-          .then(r => r.ok ? r.json() : null)
+        api.getRoadDistance(busPos.lat, busPos.lng, ns.lat, ns.lng)
           .then(d => {
             if (d && Number.isFinite(d.distanceM)) {
               this._detourRoadDistCache = { key: detourKey, distM: d.distanceM };
             }
           })
-          .catch(() => {})
           .finally(() => { this._detourRoadDistInFlight = false; });
       }
 
@@ -2086,8 +2083,7 @@ class BussinApp {
       </div>
     `;
     try {
-      const res = await fetch(`/api/stop/${encodeURIComponent(stopId)}/arrivals`);
-      const data = await res.json();
+      const data = await api.getStopArrivals(stopId);
       const listEl = document.getElementById('stop-arrivals-list');
       if (!listEl || this.selectedStop?.stopid !== stop.stopid) return;
       const arrivals = Array.isArray(data?.arrivals) ? data.arrivals : [];
@@ -2237,14 +2233,11 @@ class BussinApp {
       for (let i = 0; i < needed.length; i += 40) {
         const batch = needed.slice(i, i + 40);
         try {
-          const res = await fetch(`/api/route-geoms?ids=${batch.join(',')}`);
-          if (res.ok) {
-            const data = await res.json();
-            for (const [idStr, g] of Object.entries(data?.geoms || {})) {
-              const rid = Number(idStr);
-              if (Array.isArray(g?.up) && g.up.length >= 2) {
-                this.map.interpolator.setRouteGeom(rid, g.up, g.down || []);
-              }
+          const data = await api.fetchRouteGeoms(batch);
+          for (const [idStr, g] of Object.entries(data?.geoms || {})) {
+            const rid = Number(idStr);
+            if (Array.isArray(g?.up) && g.up.length >= 2) {
+              this.map.interpolator.setRouteGeom(rid, g.up, g.down || []);
             }
           }
         } catch {}

@@ -253,6 +253,42 @@ class ApiService {
       return null;
     }
   }
+
+  async fetchRouteGeoms(ids = []) {
+    if (!Array.isArray(ids) || ids.length === 0) return { geoms: {} };
+    try {
+      const res = await fetch(`${this.baseUrl}/api/route-geoms?ids=${ids.join(',')}`);
+      if (!res.ok) return { geoms: {} };
+      return res.json();
+    } catch {
+      return { geoms: {} };
+    }
+  }
+
+  reportViewport(bbox, followedBusId = null) {
+    const followed = followedBusId ? `&followedBusId=${encodeURIComponent(followedBusId)}` : '';
+    return fetch(`${this.baseUrl}/api/viewport?bbox=${encodeURIComponent(bbox)}${followed}`, { method: 'POST' }).catch(() => {});
+  }
+
+  async getRoadDistance(fromLat, fromLng, toLat, toLng) {
+    try {
+      const res = await fetch(`${this.baseUrl}/api/road-distance?fromLat=${fromLat}&fromLng=${fromLng}&toLat=${toLat}&toLng=${toLng}`);
+      if (!res.ok) return null;
+      return res.json();
+    } catch {
+      return null;
+    }
+  }
+
+  async getDebugInfo() {
+    try {
+      const res = await fetch(`${this.baseUrl}/debug`);
+      if (!res.ok) return null;
+      return res.json();
+    } catch {
+      return null;
+    }
+  }
 }
 
 export const api = new ApiService();
