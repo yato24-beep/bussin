@@ -26,14 +26,32 @@ try {
   }
 } catch {}
 
+export type SourceMode = 'simultaneous' | 'bmtc_primary' | 'chalo_primary' | 'bmtc_only' | 'chalo_only';
+
+function parseSourceMode(raw?: string): SourceMode {
+  const v = String(raw || 'simultaneous').trim().toLowerCase();
+  if (v === 'bmtc_primary' || v === 'chalo_primary' || v === 'bmtc_only' || v === 'chalo_only') {
+    return v;
+  }
+  return 'simultaneous';
+}
+
+const sourceMode = parseSourceMode(process.env.SOURCE_MODE);
+const chaloKillSwitch = process.env.CHALO_KILL_SWITCH === '1' || process.env.CHALO_KILL_SWITCH === 'true';
+const bmtcKillSwitch = process.env.BMTC_KILL_SWITCH === '1' || process.env.BMTC_KILL_SWITCH === 'true';
+
 export const CONFIG = {
   PORT: parseInt(process.env.PORT || '3001', 10),
   FRONTEND_ORIGIN: process.env.FRONTEND_ORIGIN || '*',
-  BMTC_BASE_URL: process.env.BMTC_BASE_URL || 'https://bmtcmobileapi.karnataka.gov.in/WebAPI',
-  POLLER_CONCURRENCY: parseInt(process.env.POLLER_CONCURRENCY || '16', 10),
-  POLLER_MAX_REQ_PER_SEC: Math.min(25, parseInt(process.env.POLLER_MAX_REQ_PER_SEC || '15', 10)),
-  OVERNIGHT_MAX_REQ_PER_SEC: parseInt(process.env.OVERNIGHT_MAX_REQ_PER_SEC || '10', 10),
-  POLLER_KILL_SWITCH: process.env.POLLER_KILL_SWITCH === '1' || process.env.POLLER_KILL_SWITCH === 'true',
+  SOURCE_MODE: sourceMode,
+  SOURCE_PRIORITY: (process.env.SOURCE_PRIORITY || (sourceMode === 'chalo_primary' ? 'chalo,bmtc' : 'bmtc,chalo'))
+    .split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean),
+
+  BMTC_ENABLED: !bmtcKillSwitch && sourceMode !== 'chalo_only' && process.env.BMTC_ENABLED !== 'false',
+  CHALO_ENABLED: !chaloKillSwitch && sourceMode !== 'bmtc_only' && process.env.CHALO_ENABLED !== 'false',
+  CHALO_KILL_SWITCH: chaloKillSwitch || sourceMode === 'bmtc_only' || process.env.CHALO_ENABLED === 'false',
 
   // Single source of truth for bus freshness states
   // Live <= 2 min (120 s), Delayed 2-30 min, Parked > 30 min (retained up to 12 h while upstream returns them)
@@ -53,11 +71,43 @@ export const CONFIG = {
   CARTO_API_KEY: process.env.CARTO_API_KEY || '',
   CARTO_REFERER: process.env.CARTO_REFERER || '',
 
-  // Chalo credentials (env only; never logged or committed)
-  CHALO_ACCESS_TOKEN: process.env.CHALO_ACCESS_TOKEN || '',
-  CHALO_USER_ID: process.env.CHALO_USER_ID || '',
+  // BMTC public mobile WebAPI config (no credentials required)
+  BMTC_BASE_URL: process.env.BMTC_BASE_URL || process.env.BMTC_API_BASE_URL || 'https://bmtcmobileapi.karnataka.gov.in/WebAPI',
+  BMTC_MAX_REQ_PER_SEC: Math.min(25, Math.max(1, parseInt(process.env.BMTC_MAX_REQ_PER_SEC || '12', 10))),
+  BMTC_OVERNIGHT_MAX_REQ_PER_SEC: Math.min(15, Math.max(1, parseInt(process.env.BMTC_OVERNIGHT_MAX_REQ_PER_SEC || '6', 10))),
+  BMTC_CONCURRENCY: Math.min(24, Math.max(1, parseInt(process.env.BMTC_CONCURRENCY || process.env.BMTC_REQUEST_CONCURRENCY || '10', 10))),
+  BMTC_REQUEST_TIMEOUT_MS: parseInt(process.env.BMTC_REQUEST_TIMEOUT_MS || '10000', 10),
+  BMTC_RETRY_COUNT: Math.max(0, parseInt(process.env.BMTC_RETRY_COUNT || '1', 10)),
+  BMTC_VIEWPORT_INTERVAL_SEC: Math.max(8, parseInt(process.env.BMTC_VIEWPORT_INTERVAL_SEC || '15', 10)),
+  BMTC_HOT_INTERVAL_SEC: Math.max(15, parseInt(process.env.BMTC_HOT_INTERVAL_SEC || process.env.BMTC_POLL_INTERVAL_SEC || '35', 10)),
+  BMTC_DISCOVERY_INTERVAL_SEC: Math.max(300, parseInt(process.env.BMTC_DISCOVERY_INTERVAL_SEC || '1200', 10)),
+  BMTC_VEHICLE_POLL_ENABLED: process.env.BMTC_VEHICLE_POLL_ENABLED !== 'false',
+  BMTC_VEHICLE_POLL_INTERVAL_SEC: Math.max(10, parseInt(process.env.BMTC_VEHICLE_POLL_INTERVAL_SEC || '20', 10)),
+
+  // Bounded per-viewport-vehicle refresh queue (Chalo Vasudha first, BMTC VehicleTripDetails_v2 second)
+  VIEWPORT_REFRESH_ENABLED: process.env.VIEWPORT_REFRESH_KILL_SWITCH !== 'true' && process.env.VIEWPORT_REFRESH_ENABLED !== 'false',
+  VIEWPORT_REFRESH_MAX_RPS: Math.min(5, Math.max(1, parseFloat(process.env.VIEWPORT_REFRESH_MAX_RPS || '5'))),
+  VIEWPORT_REFRESH_STALE_SEC: Math.max(5, parseInt(process.env.VIEWPORT_REFRESH_STALE_SEC || '20', 10)),
+  VIEWPORT_REFRESH_COOLDOWN_MS: Math.max(5000, parseInt(process.env.VIEWPORT_REFRESH_COOLDOWN_MS || '12000', 10)),
+  VIEWPORT_REFRESH_FOLLOWED_MS: Math.max(2000, parseInt(process.env.VIEWPORT_REFRESH_FOLLOWED_MS || '4000', 10)),
+
+  // Chalo public live-tracking config (no credentials required)
+  CHALO_BASE_URL: process.env.CHALO_BASE_URL || 'https://production.zophop.com',
+  CHALO_GEOQUERY_URL: process.env.CHALO_GEOQUERY_URL || 'https://geoquery.zophop.com',
+  CHALO_ETA_URL: process.env.CHALO_ETA_URL || 'https://chalo.com',
   CHALO_CITY: process.env.CHALO_CITY || 'bengaluru',
+  CHALO_AGENCY: process.env.CHALO_AGENCY || 'bmtc',
+  CHALO_RADIUS_M: parseInt(process.env.CHALO_RADIUS_M || '5000', 10),
   CHALO_MAX_REQ_PER_SEC: parseInt(process.env.CHALO_MAX_REQ_PER_SEC || '4', 10),
+  CHALO_SWEEP_INTERVAL_SEC: parseInt(process.env.CHALO_SWEEP_INTERVAL_SEC || '30', 10),
+  CHALO_SOCKET_BATCH_SIZE: parseInt(process.env.CHALO_SOCKET_BATCH_SIZE || '10', 10),
+  CHALO_SOCKET_INTERVAL_MS: parseInt(process.env.CHALO_SOCKET_INTERVAL_MS || '250', 10),
+  // 0 = dynamically target the full loaded Chalo route catalogue; >0 sets an explicit diagnostic cap
+  CHALO_MAX_CONTINUOUS_SUBSCRIPTIONS: Math.max(0, parseInt(process.env.CHALO_MAX_CONTINUOUS_SUBSCRIPTIONS || '0', 10)),
+  CHALO_NEARBY_ENABLED: process.env.CHALO_NEARBY_ENABLED === 'true',
+  CHALO_VASUDHA_ENABLED: process.env.CHALO_VASUDHA_ENABLED !== 'false',
+  CHALO_REQUEST_TIMEOUT_MS: parseInt(process.env.CHALO_REQUEST_TIMEOUT_MS || '10000', 10),
+  GOOGLE_MAPS_API_KEY: process.env.GOOGLE_MAPS_API_KEY || '',
 
   // Data paths
   DATA_DIR,

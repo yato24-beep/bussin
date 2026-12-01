@@ -331,10 +331,17 @@ export class BusInterpolator {
     }
 
     if (!Array.isArray(busesArray)) return;
+    if (!this.diagStats) {
+      this.diagStats = { telemetryCalls: 0, rawUpdatesReceived: 0, fixesAccepted: 0, fixesUnchangedOrOlder: 0, positionsAppliedToTracks: 0, perBusErrors: 0 };
+    }
+    this.diagStats.telemetryCalls++;
+    this.diagStats.rawUpdatesReceived += busesArray.length;
     const seenIds = new Set();
 
     for (let i = 0; i < busesArray.length; i++) {
+      try {
       const b = busesArray[i];
+      if (!Array.isArray(b) || b.length < 5) continue;
       const id = b[0];
       seenIds.add(id);
       const plate = b[1];
@@ -422,6 +429,10 @@ export class BusInterpolator {
           rawLat: newLat,
           rawLng: newLng,
           rawS: packetS,
+          freshFixesReceived: 0,
+          repeatedTimestampCount: 0,
+          movedCount: 0,
+          rawCoordChangedCount: 0,
           drSpeedMs: speedMs > 0.5 ? Math.min(MAX_SPEED_MS, speedMs) : 0,
           corrOffsetLat: 0,
           corrOffsetLng: 0,
@@ -438,6 +449,10 @@ export class BusInterpolator {
         continue;
       }
 
+      // Preserve prior sync timestamps BEFORE mutating track metadata
+      const prevFixReceivedTime = track.lastFixReceivedTime || now;
+      const prevTrackAgeSec = track.ageSec || 0;
+
       // Update route identity immediately when a newer fix reports a route change
       let justSwitchedRoute = false;
       if (track.routeParentId !== routeParentId && packetFixTs >= track.fixTs) {
@@ -450,6 +465,10 @@ export class BusInterpolator {
         track.route = route;
       }
 
+      if (routeParentId && !this.routeGeoms.has(routeParentId)) {
+        this.ensureRouteGeom(routeParentId);
+      }
+
       track.plate = plate;
       track.typeCode = typeCode;
       track.typeClass = typeClass;
@@ -458,15 +477,28 @@ export class BusInterpolator {
       track.nextStop = nextStop;
       track.eta = eta;
       track.ageSec = ageSec;
-      track.lastFixReceivedTime = now; // Always refresh sync time so ageSec is never double-counted
+      track.apiState = b[29] || (b[27] === 1 ? 'parked' : 'live');
+      track.isParkedAge = b[27] === 1;
+      track.hasRouteGeom = b[30] !== 0;
+      track.lastFixReceivedTime = now;
 
-      // Only retarget animation when a genuinely newer device timestamp arrives
-      if (packetFixTs > track.fixTs) {
-        const dtFixSec = Math.max(1, (packetFixTs - track.fixTs) / 1000);
-        const jumpM = haversineMeters(track.rawLat, track.rawLng, newLat, newLng);
+      // Retarget animation when a genuinely newer device timestamp arrives, or when coords changed >= 5m at same timestamp
+      const rawMovedFromPrevM = haversineMeters(track.rawLat, track.rawLng, newLat, newLng);
+      const sameTsCoordChanged = packetFixTs === track.fixTs && rawMovedFromPrevM >= 5;
+      if (packetFixTs > track.fixTs || sameTsCoordChanged) {
+        this.diagStats.fixesAccepted++;
+        track.freshFixesReceived = (track.freshFixesReceived || 0) + 1;
+        if (rawMovedFromPrevM > 5) {
+          track.rawCoordChangedCount = (track.rawCoordChangedCount || 0) + 1;
+        }
+        const fixMonoT = now - ageSec * 1000;
+        const dtFixSec = sameTsCoordChanged
+          ? Math.max(5, (now - prevFixReceivedTime) / 1000)
+          : Math.max(1, (packetFixTs - track.fixTs) / 1000);
+        const jumpM = rawMovedFromPrevM;
 
         // Backend already runs 2-fix pendingJump confirmation; if a large jump arrives, accept & respawn cleanly instead of dropping future updates
-        if ((jumpM / dtFixSec > 30) || (jumpM > 800 && dtFixSec < 25)) {
+        if ((jumpM / dtFixSec > 35) || (jumpM > 900 && dtFixSec < 25)) {
           track.lat = newLat;
           track.lng = newLng;
           track.rawLat = newLat;
@@ -479,7 +511,12 @@ export class BusInterpolator {
           track.lastFixReceivedTime = now;
           track.respawnFadeAt = now;
           track.isRespawnFrame = true;
+          track.corrOffsetLat = 0;
+          track.corrOffsetLng = 0;
+          track.isStopped = false;
+          track.isParked = false;
           track.fixBuffer = [{ t: fixMonoT, receivedAt: now, ts: packetFixTs, lat: newLat, lng: newLng, s: packetS, direction, speedKmH, isSnapped }];
+          this.diagStats.positionsAppliedToTracks++;
           continue;
         }
 
@@ -492,23 +529,24 @@ export class BusInterpolator {
         if (track.fixHistory.length > 4) track.fixHistory.shift();
 
         if (!track.fixBuffer) track.fixBuffer = [];
-        const fixMonoT = now - ageSec * 1000;
         const lastBuf = track.fixBuffer[track.fixBuffer.length - 1];
         let pushedNewFix = false;
-        if (!lastBuf || packetFixTs > lastBuf.ts) {
+        if (!lastBuf || packetFixTs > lastBuf.ts || sameTsCoordChanged) {
           track.fixBuffer.push({ t: fixMonoT, receivedAt: now, ts: packetFixTs, lat: newLat, lng: newLng, s: packetS, direction, speedKmH, isSnapped });
           if (track.fixBuffer.length > 8) track.fixBuffer.shift();
           pushedNewFix = true;
         }
 
-        // Stopped rule: ONLY when >= 2 NEW fixes (distinct upstream timestamps) have < 10m movement (and if >= 20s apart or speed < 2 km/h)
+        // Stopped rule: ONLY when >= 2 NEW fixes have < 10m movement (and if implied speed < 2 km/h)
         const buf = track.fixBuffer;
         let stoppedNow = false;
         if (pushedNewFix && buf.length >= 2) {
           const prevFix = buf[buf.length - 2];
           const currFix = buf[buf.length - 1];
           const movedM = haversineMeters(prevFix.lat, prevFix.lng, currFix.lat, currFix.lng);
-          const dtBufSec = Math.max(1, (currFix.ts - prevFix.ts) / 1000);
+          const dtBufSec = sameTsCoordChanged
+            ? Math.max(5, dtFixSec)
+            : Math.max(1, (currFix.ts - prevFix.ts) / 1000);
           const impliedKmH = (movedM / dtBufSec) * 3.6;
           stoppedNow = movedM < 10 && (impliedKmH < 2 || (currFix.speedKmH || 0) < 2);
         } else if (!pushedNewFix) {
@@ -524,7 +562,7 @@ export class BusInterpolator {
 
         const prevDirection = track.direction;
         const prevSnapped = track.isSnapped;
-        const prevAgeSec = track.ageSec + (now - track.lastFixReceivedTime) / 1000;
+        const prevAgeSec = prevTrackAgeSec + (now - prevFixReceivedTime) / 1000;
 
         // Capture current displayed point BEFORE updating track metadata so segment switch has 0m jump
         const prevDisplayed = {
@@ -682,39 +720,29 @@ export class BusInterpolator {
 
         const geom = this.routeGeoms.get(track.routeParentId);
         const corridor = geom ? (direction === 'DOWN' ? geom.down : geom.up) : null;
-        const drElapsed = Math.min(120, Math.max(0, (srvNow - packetFixTs) / 1000));
         const sameDirSnapped = !justSwitchedRoute && isSnapped && prevSnapped && prevDirection === direction;
         const overshotAhead = sameDirSnapped && packetS < track.s && (track.s - packetS) <= 150;
         if (overshotAhead) {
-          // Prediction ran slightly ahead of traffic: slow down smoothly without crushing speed
-          track.drSpeedMs = Math.max(2.0, Math.min(track.drSpeedMs || 6.5, (trueArcSpeedMs || 4.0) * 0.75));
+          // Reset s back to real GPS progress and converge smoothly to (newLat, newLng) without freezing
+          track.s = packetS;
+        }
+        const directDistM = haversineMeters(track.lat, track.lng, newLat, newLng);
+        if (directDistM > 150 || (lowConfidence && directDistM > 100)) {
+          track.respawnFadeAt = now;
+          track.isRespawnFrame = true;
+          track.lat = newLat;
+          track.lng = newLng;
+          track.s = packetS;
           track.corrOffsetLat = 0;
           track.corrOffsetLng = 0;
+          track.fixGlide = null;
         } else {
-          const drPos = this.computeDeadReckonPos(
-            { rawLat: newLat, rawLng: newLng, rawS: packetS, heading: newHeading, isSnapped, drSpeedMs: track.drSpeedMs },
-            corridor,
-            drElapsed,
-            sameDirSnapped ? track.s : null
-          );
-          const corrDistM = haversineMeters(track.lat, track.lng, drPos.lat, drPos.lng);
-          if (corrDistM > 150 || (lowConfidence && corrDistM > 100) || drElapsed >= 120) {
-            // Move directly to the real updated GPS location (no fake multi-second glide)
-            track.respawnFadeAt = now;
-            track.isRespawnFrame = true;
-            track.lat = newLat;
-            track.lng = newLng;
-            track.s = packetS;
-            track.corrOffsetLat = 0;
-            track.corrOffsetLng = 0;
-            track.fixGlide = null;
-          } else {
-            track.corrOffsetLat = track.lat - drPos.lat;
-            track.corrOffsetLng = track.lng - drPos.lng;
-            track.corrStartAt = now;
-            track.fixGlide = null;
-          }
+          track.corrOffsetLat = track.lat - newLat;
+          track.corrOffsetLng = track.lng - newLng;
+          track.corrStartAt = now;
+          track.fixGlide = null;
         }
+        this.diagStats.positionsAppliedToTracks++;
         track.isWaitingUpdate = false;
 
         const expectedInterval = Math.max(4, Math.min(45, dtFixSec));
@@ -755,6 +783,13 @@ export class BusInterpolator {
 
       if (routeParentId && !this.routeGeoms.has(routeParentId)) {
         this.ensureRouteGeom(routeParentId);
+      }
+      if (packetFixTs <= track.fixTs) {
+        this.diagStats.fixesUnchangedOrOlder++;
+        track.repeatedTimestampCount = (track.repeatedTimestampCount || 0) + 1;
+      }
+      } catch {
+        this.diagStats.perBusErrors++;
       }
     }
 
@@ -815,6 +850,8 @@ export class BusInterpolator {
     const hidden = { stale: 0, filtered: 0, invalid: 0 };
 
     for (const [id, track] of this.busTracks.entries()) {
+      const stepBeforeLat = track.lat;
+      const stepBeforeLng = track.lng;
       if (!track.lat || !track.lng || track.lat < 11.5 || track.lat > 18.5 || track.lng < 74.0 || track.lng > 78.6) {
         hidden.invalid++;
         continue;
@@ -830,11 +867,11 @@ export class BusInterpolator {
         this.selectedRouteBusIds.has(track.id);
 
       const liveMax = this.liveMaxAgeSec || 120;
-      const hideMax = liveMax + 60;
       const delayedMax = this.delayedMaxAgeSec || 1800;
+      const hideMax = delayedMax;
       const isParkedBus = track.isParkedAge || totalAge > delayedMax;
 
-      // Hysteresis: hide only when fix age passes liveMaxAgeSec + 60s, show again when <= liveMaxAgeSec
+      // Hysteresis: keep all live + delayed buses visible up to delayedMaxAgeSec (30 min), show again when <= liveMax
       const prevHidden = !!track.olderHidden;
       if (totalAge > hideMax) track.olderHidden = true;
       else if (totalAge <= liveMax) track.olderHidden = false;
@@ -863,8 +900,8 @@ export class BusInterpolator {
       if (this.showOlderBuses) {
         track.opacity = isParkedBus ? 0.45 : (track.isStale5m ? 0.65 : 1.0);
       } else if (totalAge > liveMax && totalAge <= hideMax) {
-        // Smooth fade out between liveMaxAgeSec and liveMaxAgeSec + 60s before hiding
-        track.opacity = Math.max(0.05, 1.0 - (totalAge - liveMax) / 60);
+        // Gentle fade between liveMaxAgeSec and 10 min (600s) so depot/terminal buses don't pop on/off
+        track.opacity = Math.max(0.55, 1.0 - 0.45 * ((totalAge - liveMax) / (hideMax - liveMax)));
       } else if (track.fadeInStartAt && (now - track.fadeInStartAt) < 1000) {
         track.opacity = Math.min(1.0, 0.1 + 0.9 * ((now - track.fadeInStartAt) / 1000));
       } else {
@@ -937,43 +974,37 @@ export class BusInterpolator {
           }
         }
 
-        // F4: Real-speed-only bounded road-snapped motion (<= 120s from fix receipt, decaying 90-120s)
+        // Bounded micro dead-reckoning (strictly <= 12s & <= 80m) ONLY while actively moving on corridor,
+        // otherwise always converge to the genuine latest GPS point (track.rawLat, track.rawLng).
         const elapsedSec = track.fixTs ? Math.max(0, (srvNow - track.fixTs) / 1000) : (track.ageSec || 0);
         const predElapsedSec = track.predStartAt ? Math.max(0, (now - track.predStartAt) / 1000) : elapsedSec;
-        const clampedElapsed = Math.min(120, predElapsedSec);
-        const effectiveElapsed = clampedElapsed <= 90
-          ? clampedElapsed
-          : 90 + (clampedElapsed - 90) * (1 - (clampedElapsed - 90) / 60);
-        const decay = clampedElapsed <= 90 ? 1 : Math.max(0, 1 - (clampedElapsed - 90) / 30);
-        const hasRealSpeed = Number.isFinite(track.drSpeedMs) && track.drSpeedMs > 0.5;
-        const baseDrSpd = (corridor && track.isSnapped && !track.isStopped && hasRealSpeed) ? track.drSpeedMs : 0;
-        const drSpd = baseDrSpd * decay;
-        if (!track.isParkedAge && !track.isStopped && totalAge <= liveMax && corridor && track.isSnapped && baseDrSpd > 0.5 && predElapsedSec <= 120) {
-          const origDr = track.drSpeedMs;
-          track.drSpeedMs = baseDrSpd;
-          const drPos = this.computeDeadReckonPos(track, corridor, effectiveElapsed, track.s);
-          track.drSpeedMs = origDr;
-          // Monotonic forward-only road progression within the same fix/direction
-          if (Number.isFinite(drPos.s) && drPos.s >= (track.s || 0)) {
+        const hasRealSpeed = Number.isFinite(track.drSpeedMs) && track.drSpeedMs > 1.0;
+        const canMicroBridge = !track.isParkedAge && !track.isStopped && totalAge <= 30 && predElapsedSec <= 12 && corridor && track.isSnapped && hasRealSpeed;
+        if (canMicroBridge) {
+          const clampedSec = Math.min(12, predElapsedSec);
+          const drPos = this.computeDeadReckonPos(track, corridor, clampedSec, track.rawS);
+          const advM = Number.isFinite(drPos.s) && Number.isFinite(track.rawS) ? (drPos.s - track.rawS) : 0;
+          if (Number.isFinite(drPos.lat) && Number.isFinite(drPos.lng) && advM >= 0 && advM <= 80) {
             track.s = drPos.s;
             track.segIdx = drPos.segIdx;
             nextLat = drPos.lat;
             nextLng = drPos.lng;
             if (Number.isFinite(drPos.bearing)) track.heading = drPos.bearing;
-            targetV = drSpd;
+            targetV = track.drSpeedMs;
           } else {
-            nextLat = prevLat;
-            nextLng = prevLng;
+            nextLat = track.rawLat;
+            nextLng = track.rawLng;
             targetV = 0;
           }
           track.isWaitingUpdate = false;
         } else {
-          nextLat = prevLat;
-          nextLng = prevLng;
+          // Always converge smoothly to the genuine latest received GPS position (never freeze at prevLat/prevLng)
+          nextLat = track.rawLat;
+          nextLng = track.rawLng;
+          track.s = track.rawS;
           targetV = 0;
-          track.isWaitingUpdate = elapsedSec > 120;
+          track.isWaitingUpdate = elapsedSec > 60;
         }
-        const activeElapsed = effectiveElapsed;
 
         // Critically-damped <=1.5s correction offset when a new fix arrives
         if (track.corrOffsetLat || track.corrOffsetLng) {
@@ -987,7 +1018,8 @@ export class BusInterpolator {
             nextLng += track.corrOffsetLng * damp;
           }
         }
-        track.renderLagSec = Math.max(0, elapsedSec - activeElapsed);
+        // True GPS fix age (never subtract dead-reckoning time to fake 0s!)
+        track.renderLagSec = Math.round(elapsedSec);
 
         track.v = Math.max(0, Math.min(MAX_SPEED_MS, track.maxAllowedSpeedMs || MAX_SPEED_MS, targetV));
         // Frame jump guard: never jump > 15 m between consecutive continuous frames
@@ -1045,6 +1077,10 @@ export class BusInterpolator {
       const idTie = ((track.id * 2654435761) >>> 0) / 4294967296;
       const sortKey = isSelected ? 100000 : (isRouteMatch ? 50000 : (visAgeSec + idTie));
 
+      if (Math.abs(track.lat - stepBeforeLat) > 1e-7 || Math.abs(track.lng - stepBeforeLng) > 1e-7) {
+        track.movedCount = (track.movedCount || 0) + 1;
+      }
+
       this.geoJson.features.push({
         type: 'Feature',
         geometry: { type: 'Point', coordinates: [track.lng, track.lat] },
@@ -1088,6 +1124,54 @@ export class BusInterpolator {
 
   getBus(id) {
     return this.busTracks.get(Number(id)) || null;
+  }
+
+  getFrozenBusDiagnostics(now = performance.now()) {
+    const liveMax = this.liveMaxAgeSec || 120;
+    let receivingFreshFixesCount = 0;
+    let movingCount = 0;
+    let receivingUpdatesButNotMovingCount = 0;
+    let staleTimestampCount = 0;
+    let repeatedTimestampTrackCount = 0;
+    const frozenSample = [];
+
+    for (const track of this.busTracks.values()) {
+      const hasFresh = (track.freshFixesReceived || 0) > 0;
+      const hasMoved = (track.movedCount || 0) > 0;
+      if (hasFresh) receivingFreshFixesCount++;
+      if (hasMoved) movingCount++;
+      if ((track.repeatedTimestampCount || 0) > 0) repeatedTimestampTrackCount++;
+      const age = (track.ageSec || 0);
+      if (age > liveMax) staleTimestampCount++;
+
+      const gapM = haversineMeters(track.lat, track.lng, track.rawLat, track.rawLng);
+      if ((track.rawCoordChangedCount || 0) > 0 && !hasMoved && gapM > 15 && !track.isStopped && !track.isParkedAge) {
+        receivingUpdatesButNotMovingCount++;
+        if (frozenSample.length < 15) {
+          frozenSample.push({
+            id: track.id,
+            plate: track.plate,
+            route: track.route,
+            isSnapped: track.isSnapped,
+            isStopped: track.isStopped,
+            gapM: Math.round(gapM),
+            freshFixesReceived: track.freshFixesReceived,
+            rawCoordChangedCount: track.rawCoordChangedCount,
+            movedCount: track.movedCount,
+          });
+        }
+      }
+    }
+
+    return {
+      totalTracks: this.busTracks.size,
+      receivingFreshFixesCount,
+      movingCount,
+      receivingUpdatesButNotMovingCount,
+      staleTimestampCount,
+      repeatedTimestampTrackCount,
+      frozenSample,
+    };
   }
 
   getDebugMetrics(lastPollBytes = 0) {

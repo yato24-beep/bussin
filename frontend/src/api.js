@@ -109,32 +109,61 @@ class ApiService {
     }
   }
 
+  classifyError(errOrStatus) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'offline';
+    if (typeof errOrStatus === 'number') {
+      if (errOrStatus === 400) return 'http_400';
+      if (errOrStatus === 401) return 'http_401';
+      if (errOrStatus === 403) return 'http_403';
+      if (errOrStatus === 404) return 'http_404';
+      if (errOrStatus === 429) return 'http_429';
+      if (errOrStatus === 500) return 'http_500';
+      if (errOrStatus === 502 || errOrStatus === 503) return 'http_503';
+      return 'network_error';
+    }
+    if (errOrStatus?.name === 'AbortError' || errOrStatus?.name === 'TimeoutError') return 'timeout';
+    if (typeof errOrStatus?.status === 'number') return this.classifyError(errOrStatus.status);
+    return 'network_error';
+  }
+
   async searchRoutes(q) {
+    this.lastSearchError = null;
     try {
-      const res = await fetch(`${this.baseUrl}/api/routes?q=${encodeURIComponent(q)}`);
-      if (!res.ok) return [];
+      const res = await fetch(`${this.baseUrl}/api/routes?q=${encodeURIComponent(q)}`, { signal: AbortSignal.timeout(8000) });
+      if (!res.ok) {
+        this.lastSearchError = this.classifyError(res.status);
+        return [];
+      }
       const data = await res.json();
       return data.routes || [];
-    } catch {
+    } catch (err) {
+      this.lastSearchError = this.classifyError(err);
       return [];
     }
   }
 
   async getRouteDetails(routeId) {
-    const res = await fetch(`${this.baseUrl}/api/route/${routeId}`);
+    const res = await fetch(`${this.baseUrl}/api/route/${routeId}`, { signal: AbortSignal.timeout(10000) });
     if (!res.ok) {
-      throw new Error(`Unable to fetch route ${routeId}`);
+      const err = new Error(`HTTP ${res.status}`);
+      err.code = this.classifyError(res.status);
+      throw err;
     }
     return res.json();
   }
 
   async searchStops(q) {
+    this.lastSearchError = null;
     try {
-      const res = await fetch(`${this.baseUrl}/api/stops?q=${encodeURIComponent(q)}`);
-      if (!res.ok) return [];
+      const res = await fetch(`${this.baseUrl}/api/stops?q=${encodeURIComponent(q)}`, { signal: AbortSignal.timeout(8000) });
+      if (!res.ok) {
+        this.lastSearchError = this.classifyError(res.status);
+        return [];
+      }
       const data = await res.json();
       return data.stops || [];
-    } catch {
+    } catch (err) {
+      this.lastSearchError = this.classifyError(err);
       return [];
     }
   }
@@ -184,13 +213,35 @@ class ApiService {
   }
 
   async getDirections(fromStopId, toStopId, depTime = null) {
-    const url = new URL(`${this.baseUrl}/api/directions`);
-    url.searchParams.set('from', fromStopId);
-    url.searchParams.set('to', toStopId);
-    if (depTime) url.searchParams.set('time', depTime);
-    const res = await fetch(url.toString());
-    if (!res.ok) return { count: 0, options: [], routes: [] };
-    return res.json();
+    try {
+      const origin = (typeof window !== 'undefined' && window.location) ? window.location.origin : 'http://localhost:5173';
+      const url = this.baseUrl ? new URL(`${this.baseUrl}/api/directions`) : new URL('/api/directions', origin);
+      url.searchParams.set('from', fromStopId);
+      url.searchParams.set('to', toStopId);
+      if (depTime) url.searchParams.set('time', depTime);
+      const res = await fetch(url.toString(), { signal: AbortSignal.timeout(10000) });
+      if (!res.ok) {
+        return { errorCode: this.classifyError(res.status), directRoutes: [], options: [] };
+      }
+      return res.json();
+    } catch (err) {
+      return { errorCode: this.classifyError(err), directRoutes: [], options: [] };
+    }
+  }
+
+  async getFare(fromStopId, toStopId, routeNo = '') {
+    try {
+      const origin = (typeof window !== 'undefined' && window.location) ? window.location.origin : 'http://localhost:5173';
+      const url = this.baseUrl ? new URL(`${this.baseUrl}/api/fare`) : new URL('/api/fare', origin);
+      url.searchParams.set('from', fromStopId);
+      url.searchParams.set('to', toStopId);
+      if (routeNo) url.searchParams.set('routeNo', routeNo);
+      const res = await fetch(url.toString(), { signal: AbortSignal.timeout(8000) });
+      if (!res.ok) return { errorCode: this.classifyError(res.status) };
+      return res.json();
+    } catch (err) {
+      return { errorCode: this.classifyError(err) };
+    }
   }
 
   async getHealth() {

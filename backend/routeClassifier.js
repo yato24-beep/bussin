@@ -31,10 +31,10 @@ export function classifyBusType(serviceType = '', routeNo = '', vehicleNumber = 
   const st = String(serviceType || '').toUpperCase().trim();
   const stId = Number(serviceTypeId || 0);
 
-  // 1. Express (EXP token or VVEXP): any token starting with 'EX' or 'VVEXP'
-  const hasExpressToken = CLASSIFICATION_CONFIG.EXPRESS_FAMILIES.EXP && (
-    tokens.some(tok => CLASSIFICATION_CONFIG.EXPRESS_TOKEN_PREFIXES.some(p => tok.startsWith(p))) ||
-    /VVEXP/i.test(rawUpper)
+  // 1. Express (EXP token): any token starting with 'EX' (excluding VVEXP which is Vayu Vajra AC)
+  const isVayuVajra = /VVEXP/i.test(rawUpper);
+  const hasExpressToken = !isVayuVajra && CLASSIFICATION_CONFIG.EXPRESS_FAMILIES.EXP && (
+    tokens.some(tok => CLASSIFICATION_CONFIG.EXPRESS_TOKEN_PREFIXES.some(p => tok.startsWith(p)))
   );
   if (hasExpressToken) {
     return {
@@ -53,7 +53,7 @@ export function classifyBusType(serviceType = '', routeNo = '', vehicleNumber = 
   // 2. AC: upstream servicetypeid 73 first, then V- / KIA- prefixes or -AC suffix
   const isUpstreamAC = CLASSIFICATION_CONFIG.AC_SERVICE_TYPE_IDS.includes(stId) ||
     (st.includes('AC') && !st.includes('NON AC') && !st.includes('NON-AC') && !st.includes('NONAC'));
-  const isAcPrefix = CLASSIFICATION_CONFIG.AC_ROUTE_PREFIXES.some(p => rawUpper.startsWith(p)) || /-AC\b/.test(rawUpper);
+  const isAcPrefix = isVayuVajra || CLASSIFICATION_CONFIG.AC_ROUTE_PREFIXES.some(p => rawUpper.startsWith(p)) || /-AC\b/.test(rawUpper);
   if (isUpstreamAC || isAcPrefix) {
     return {
       typeCode: 'ac',

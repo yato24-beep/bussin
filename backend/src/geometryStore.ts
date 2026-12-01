@@ -164,7 +164,7 @@ export class GeometryStore {
     };
   }
 
-  project(parentId: number, direction: 'UP' | 'DOWN', lat: number, lng: number, prevS: number | null = null): ProjectionResult {
+  project(parentId: number, direction: 'UP' | 'DOWN', lat: number, lng: number, prevS: number | null = null, headingDeg: number | null = null): ProjectionResult {
     const corr = this.getCorridor(parentId, direction);
     if (!corr || corr.lats.length < 2) {
       return { lat, lng, s: 0, perpDist: 999, isSnapped: false, lookahead: [] };
@@ -184,6 +184,7 @@ export class GeometryStore {
     const nSegs = corr.lats.length - 1;
     const indices = candidates.length > 0 ? candidates : Array.from({ length: nSegs }, (_, i) => i);
     const cosLat = Math.cos(lat * Math.PI / 180);
+    const hasHeading = headingDeg !== null && Number.isFinite(headingDeg);
 
     let bestScore = Infinity;
     let bestD = Infinity;
@@ -191,6 +192,7 @@ export class GeometryStore {
     let bestLat = lat;
     let bestLng = lng;
     let bestIdx = 0;
+    let bestAngleDiff = 0;
 
     for (let k = 0; k < indices.length; k++) {
       const i = indices[k];
@@ -210,8 +212,15 @@ export class GeometryStore {
       let penalty = 0;
       if (prevS !== null) {
         const ds = s - prevS;
-        if (ds < -150) penalty = 40; // backwards penalty on loops
-        else if (ds > 2500) penalty = 30;
+        if (ds < -150) penalty += 40; // backwards penalty on loops
+        else if (ds > 2500) penalty += 30;
+      }
+      let angleDiff = 0;
+      if (hasHeading && len2 > 1e-10) {
+        const segBearing = ((Math.atan2(dx, dy) * 180 / Math.PI) + 360) % 360;
+        angleDiff = Math.abs(((segBearing - headingDeg! + 540) % 360) - 180);
+        if (angleDiff > 110) penalty += 45;
+        else if (angleDiff > 75) penalty += 15;
       }
       if (d + penalty < bestScore) {
         bestScore = d + penalty;
@@ -220,10 +229,11 @@ export class GeometryStore {
         bestLat = cLat;
         bestLng = cLng;
         bestIdx = i;
+        bestAngleDiff = angleDiff;
       }
     }
 
-    const isSnapped = bestD <= 60;
+    const isSnapped = bestD <= 60 && !(hasHeading && bestD > 35 && bestAngleDiff > 125);
     const lookahead: [number, number][] = [];
     if (isSnapped) {
       for (let i = bestIdx + 1; i < Math.min(corr.lats.length, bestIdx + 8); i++) {

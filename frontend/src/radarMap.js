@@ -41,20 +41,28 @@ export class RadarMap {
       const now = performance.now();
       this.lastRawGeoJson = geoJson;
 
+      // Update camera BEFORE rendering canvas overlay so basemap and markers stay frame-locked (zero jitter)
+      if (this.isFollowingBus && this.selectedBusId && this.map && (!this._followZoomUntil || now > this._followZoomUntil)) {
+        const isZooming = typeof this.map.isZooming === 'function' ? this.map.isZooming() : false;
+        if (!isZooming) {
+          const bus = this.interpolator.getBus(this.selectedBusId);
+          if (bus && Number.isFinite(bus.lat) && Number.isFinite(bus.lng)) {
+            const c = this.map.getCenter();
+            const dLat = bus.lat - c.lat;
+            const dLng = bus.lng - c.lng;
+            // Skip insignificant < 1.5m jitter; smoothly damp meaningful movement without altering zoom/bearing
+            if (Math.abs(dLat) >= 0.000014 || Math.abs(dLng) >= 0.000014) {
+              const alpha = (Math.abs(dLat) > 0.01 || Math.abs(dLng) > 0.01) ? 1 : 0.25;
+              this.map.setCenter([c.lng + dLng * alpha, c.lat + dLat * alpha]);
+            }
+          }
+        }
+      }
+
       if (this.isStyleReady && this.map) {
         const t0 = performance.now();
         this.renderLastOverlay(trailGeoJson, now);
         this.interpolator.sourceUpdateMs = performance.now() - t0;
-      }
-
-      if (this.isFollowingBus && this.selectedBusId && (!this._followZoomUntil || now > this._followZoomUntil)) {
-        if (!this._lastFollowPanAt || now - this._lastFollowPanAt >= 250) {
-          const bus = this.interpolator.getBus(this.selectedBusId);
-          if (bus) {
-            this._lastFollowPanAt = now;
-            this.map.panTo([bus.lng, bus.lat], { animate: false });
-          }
-        }
       }
     });
   }
@@ -139,6 +147,7 @@ export class RadarMap {
         this.applyPaletteOverrides();
         registerMapIcons(this.map, this.theme);
         this.setupLayers();
+        this.attachGoogleBasemapIfAvailable();
         this.setupInteractions();
         this.interpolator.start();
         this.renderLastOverlay();
@@ -364,6 +373,50 @@ export class RadarMap {
         }
       } catch {}
     }
+  }
+
+  async attachGoogleBasemapIfAvailable() {
+    if (!this.map || this._destroyed) return;
+    try {
+      const apiBase = (MAP_CONFIG.cartoStyleUrl('light') || '').replace(/\/api\/map\/.*$/, '');
+      const res = await fetch(`${apiBase}/api/map/google/session`);
+      const data = await res.json();
+      if (!data?.ok || !data?.tileUrl || this._destroyed || !this.map) return;
+
+      const fullTileUrl = data.tileUrl.startsWith('http') ? data.tileUrl : `${apiBase}${data.tileUrl}`;
+      if (!this.map.getSource('google-roadmap')) {
+        this.map.addSource('google-roadmap', {
+          type: 'raster',
+          tiles: [fullTileUrl],
+          tileSize: 256,
+          attribution: data.attribution || '© Google'
+        });
+      }
+      if (!this.map.getLayer('google-roadmap-layer')) {
+        const beforeId = this.map.getLayer('selected-route-casing') ? 'selected-route-casing' : undefined;
+        const paint = this.theme === 'dark'
+          ? { 'raster-brightness-max': 0.55, 'raster-saturation': -0.35, 'raster-contrast': 0.15 }
+          : {};
+        this.map.addLayer({
+          id: 'google-roadmap-layer',
+          type: 'raster',
+          source: 'google-roadmap',
+          paint
+        }, beforeId);
+      }
+      this.activeBasemap = 'Google';
+      this.onBasemapChange('Google');
+      let googleTileErrors = 0;
+      this.map.on('error', (e) => {
+        if (e?.sourceId === 'google-roadmap' && ++googleTileErrors >= 4) {
+          if (this.map?.getLayer('google-roadmap-layer')) {
+            this.map.removeLayer('google-roadmap-layer');
+          }
+          this.activeBasemap = 'CARTO';
+          this.onBasemapChange('CARTO');
+        }
+      });
+    } catch {}
   }
 
   setupLayers() {
@@ -664,7 +717,7 @@ export class RadarMap {
       }
     });
 
-    // Break follow mode when user pans or zooms manually
+    // Break follow mode when user drags the map manually
     const breakFollow = (e) => {
       if (this.isFollowingBus && e?.originalEvent) {
         this.isFollowingBus = false;
@@ -672,7 +725,6 @@ export class RadarMap {
       }
     };
     this.map.on('dragstart', breakFollow);
-    this.map.on('touchstart', breakFollow);
   }
 
   zoomIn() {
@@ -1104,14 +1156,23 @@ export class RadarMap {
 
   setFollowingBus(follow) {
     this.isFollowingBus = !!follow;
-    if (this.isFollowingBus && this.selectedBusId && this.map) {
+    if (!this.isFollowingBus) {
+      this._followZoomUntil = 0;
+      if (this.map && typeof this.map.stop === 'function') this.map.stop();
+      return;
+    }
+    if (this.selectedBusId && this.map) {
       const bus = this.interpolator.getBus(this.selectedBusId) || this.activeBusMetadata.get(this.selectedBusId);
       if (bus && bus.lat && bus.lng) {
-        this._followZoomUntil = performance.now() + 550;
-        this.map.flyTo({
+        this._followZoomUntil = performance.now() + 450;
+        if (typeof this.map.stop === 'function') this.map.stop();
+        // Center and zoom to a useful close-up level when engaging follow mode
+        const targetZoom = Math.max(15.5, this.map.getZoom());
+        this.map.easeTo({
           center: [bus.lng, bus.lat],
-          zoom: Math.max(15.5, this.map.getZoom()),
-          duration: 450
+          zoom: targetZoom,
+          duration: 420,
+          essential: true,
         });
       }
     }
@@ -1119,10 +1180,16 @@ export class RadarMap {
 
   selectBus(busId) {
     const id = busId ? Number(busId) : null;
+    const changed = id !== this.selectedBusId;
     this.selectedBusId = id;
     const bus = id ? this.activeBusMetadata.get(id) : null;
     this.selectedRouteNo = bus ? bus.route : null;
     this.interpolator.setSelectedBus(id, this.selectedRouteNo);
+    if (!id && this.isFollowingBus) {
+      this.setFollowingBus(false);
+    } else if (id && changed && this.isFollowingBus) {
+      this.setFollowingBus(true);
+    }
   }
 
   updateBuses(busesArray, filter = 'all', dropped = [], serverTs = null, isCached = false, isPartial = false) {
@@ -1160,7 +1227,10 @@ export class RadarMap {
           lowConfidence: b[24] === 1,
           matchedPath: Array.isArray(b[25]) ? b[25] : null,
           roadDistM: b[26] ?? 999,
-          isParkedAge: b[27] === 1
+          isParkedAge: b[27] === 1,
+          isStopped: b[28] === 1,
+          apiState: b[29] || 'live',
+          hasRouteGeom: b[30] !== 0
         });
       }
     }

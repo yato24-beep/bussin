@@ -3,11 +3,14 @@ dist
 .env
 .env.local
 .env.*
+!.env.example
 backend/.env
 backend/.env.local
 backend/.env.*
+!backend/.env.example
 frontend/.env
 frontend/.env.*
+!frontend/.env.example
 backend/dist/
 backend/data/recorded_replay.jsonl
 *.png

@@ -23,7 +23,7 @@ export function computeFleetCounts(tracksIterable, activeFilter = 'all', bounds 
       continue;
     }
 
-    const pk = String(track.plate || track.id).toUpperCase().trim();
+    const pk = String(track.id);
     if (seenPlates.has(pk)) continue;
     seenPlates.add(pk);
 

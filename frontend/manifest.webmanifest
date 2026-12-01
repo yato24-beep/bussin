@@ -1,13 +1,19 @@
 {
-  "name": "VECTRA // BMTC Radar",
-  "short_name": "VECTRA",
-  "description": "Bengaluru Live BMTC Bus Radar & Route Telemetry",
+  "name": "bussin",
+  "short_name": "bussin",
+  "description": "Live BMTC bus radar, route telemetry, and transit directions for Bengaluru.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0A0D10",
-  "theme_color": "#0A0D10",
+  "background_color": "#EFEBE3",
+  "theme_color": "#2F5FD0",
   "orientation": "portrait-primary",
   "icons": [
+    {
+      "src": "favicon.svg",
+      "sizes": "64x64",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
     {
       "src": "icon-192.svg",
       "sizes": "192x192",

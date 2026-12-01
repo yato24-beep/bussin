@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { CONFIG } from './config.js';
+import { CONFIG } from './src/config.js';
 
 /**
  * Secure backend map proxy for CARTO (default) and OpenFreeMap (opt-in fallback).

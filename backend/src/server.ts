@@ -6,24 +6,36 @@ import { monitorEventLoopDelay } from 'perf_hooks';
 import { CONFIG } from './config.js';
 import { geometryStore } from './geometryStore.js';
 import { busState, STATE_DELAYED, STATE_MOVING, STATE_PARKED, STATE_STOPPED } from './busState.js';
-import { BmtcAdapter } from './sources/bmtcAdapter.js';
-import { ChaloAdapter } from './sources/chaloAdapter.js';
-import { MinHeapScheduler } from './scheduler.js';
+import { ChaloManager } from './sources/chaloManager.js';
+import { BmtcManager } from './sources/bmtcManager.js';
+import { ViewportVehicleRefresher } from './sources/viewportRefresher.js';
 import { getBusUpcomingStops, getStopArrivals } from './etaEngine.js';
 import { routeStore } from '../routeStore.js';
-import { journeyPlanner } from '../journeyPlanner.js';
-import { findDirectBuses } from '../directBusFinder.js';
-import { calculateFare, haversineDistance } from '../fareCalculator.js';
-import { parseBmtcTimestamp } from '../timeUtils.js';
 import { gtfsLookup } from '../gtfsLookup.js';
 import { mapProxyService } from '../mapProxy.js';
+
+function haversineDistanceKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLng = ((lng2 - lng1) * Math.PI) / 180;
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
 
 const elMonitor = monitorEventLoopDelay({ resolution: 10 });
 elMonitor.enable();
 
-const bmtcAdapter = new BmtcAdapter();
-const chaloAdapter = new ChaloAdapter();
-const scheduler = new MinHeapScheduler(bmtcAdapter, chaloAdapter);
+const chaloManager = new ChaloManager();
+const bmtcManager = new BmtcManager();
+const viewportRefresher = new ViewportVehicleRefresher({
+  chaloLookup: (plate, routeId, routeNo, maxCacheMs) => chaloManager.discovery.lookupVehicleGps(plate, routeId, routeNo, maxCacheMs),
+  chaloIngest: (rec, routeNo) => chaloManager.ingestExternalRecord(rec, routeNo),
+  chaloIsEnabled: () => CONFIG.CHALO_ENABLED && CONFIG.CHALO_VASUDHA_ENABLED && !chaloManager.isKilled(),
+  chaloLastError: () => chaloManager.discovery.lastError,
+  bmtcPollVehicle: (bvid) => bmtcManager.feed.pollVehicleNow(bvid),
+  bmtcLookupVidByPlate: (plate) => bmtcManager.lookupVehicleIdByPlate(plate),
+  bmtcIsEnabled: () => CONFIG.BMTC_ENABLED && CONFIG.BMTC_VEHICLE_POLL_ENABLED && !bmtcManager.isKilled() && bmtcManager.client.circuitState === 'CLOSED',
+});
 
 const app = Fastify({ logger: false });
 await app.register(cors, { origin: true });
@@ -43,12 +55,30 @@ interface SseClient {
 const sseClients = new Map<number, SseClient>();
 let nextClientId = 1;
 
-function parseBbox(bboxStr?: string): [number, number, number, number] | null {
+function parseBbox(bboxStr?: string, viewerKey?: string, followedBusId?: number | null): [number, number, number, number] | null {
   if (!bboxStr) return null;
   const parts = String(bboxStr).split(',').map(Number);
   if (parts.length === 4 && parts.every(n => Number.isFinite(n))) {
-    scheduler.recordViewerBbox(parts[0], parts[1], parts[2], parts[3]);
-    return [parts[0], parts[1], parts[2], parts[3]];
+    const [minLng, minLat, maxLng, maxLat] = parts;
+    const bbox: [number, number, number, number] = [minLng, minLat, maxLng, maxLat];
+    if (viewerKey) {
+      viewportRefresher.updateViewport(viewerKey, bbox, followedBusId ?? null);
+    }
+    if (CONFIG.CHALO_ENABLED && !chaloManager.isKilled()) {
+      chaloManager.recordViewerBbox(minLng, minLat, maxLng, maxLat);
+    }
+    if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled()) {
+      const vpPids = new Set<number>(geometryStore.findRoutesInBbox(minLng, minLat, maxLng, maxLat, 100));
+      for (const slot of busState.queryBboxSlots(minLng, minLat, maxLng, maxLat)) {
+        const pid = busState.routeParentId[slot];
+        if (pid > 0) vpPids.add(pid);
+        if (vpPids.size >= 150) break;
+      }
+      if (vpPids.size > 0) {
+        bmtcManager.recordViewportRoutes(Array.from(vpPids));
+      }
+    }
+    return bbox;
   }
   return null;
 }
@@ -82,9 +112,16 @@ let preSerializedFullGzip: Buffer | null = null;
 let preSerializedFullBr: Buffer | null = null;
 
 function attachWarmupStatus(payload: any) {
-  const w = scheduler.warmup();
-  payload.warmup = w;
-  if (w.warming && payload.status !== 'cached' && payload.status !== 'upstream_offline') {
+  const wc = CONFIG.CHALO_ENABLED ? chaloManager.warmup() : { warming: false, scanned: 0, total: 0 };
+  const wb = CONFIG.BMTC_ENABLED ? bmtcManager.warmup() : { warming: false, scanned: 0, total: 0 };
+  const liveCount = payload.counts?.live ?? 0;
+  const stillWarming = (wc.warming && wb.warming) || liveCount === 0;
+  payload.warmup = {
+    warming: stillWarming,
+    scanned: wc.scanned + wb.scanned,
+    total: Math.max(1, wc.total + wb.total),
+  };
+  if (stillWarming && payload.status !== 'cached' && payload.status !== 'upstream_offline') {
     payload.status = 'warming';
   }
   return payload;
@@ -115,6 +152,9 @@ setInterval(() => {
     }
     const delta = attachWarmupStatus(busState.getCompactPayload(client.bbox, 0, client.selectedRoute, true));
     if (delta.buses.length === 0 && delta.dropped.length === 0) continue;
+    if (delta.buses.length > 0) {
+      busState.recordSseEmit(delta.buses.map((b: any[]) => Number(b[0])), true);
+    }
     const msg = `event: delta\ndata: ${JSON.stringify(delta)}\n\n`;
     client.queue.push(msg);
     flushSseClient(client);
@@ -131,7 +171,9 @@ app.get('/api/stream', (req, reply) => {
   }
 
   const q = req.query as any;
-  const bbox = parseBbox(q.bbox);
+  const cid = nextClientId++;
+  const followedBusId = q.followedBusId ? Number(q.followedBusId) : null;
+  const bbox = parseBbox(q.bbox, `sse:${cid}`, followedBusId);
   const selectedRoute = q.selectedRoute ? String(q.selectedRoute) : '';
 
   reply.raw.writeHead(200, {
@@ -143,7 +185,7 @@ app.get('/api/stream', (req, reply) => {
   });
 
   const client: SseClient = {
-    id: nextClientId++,
+    id: cid,
     res: reply.raw,
     bbox,
     selectedRoute,
@@ -161,6 +203,7 @@ app.get('/api/stream', (req, reply) => {
 
   req.raw.on('close', () => {
     sseClients.delete(client.id);
+    viewportRefresher.removeViewport(`sse:${client.id}`);
   });
 });
 
@@ -243,10 +286,7 @@ app.get('/api/bus/:id', async (req) => {
   const routeParentId = slot !== undefined ? busState.routeParentId[slot] : 0;
   const routeNo = slot !== undefined ? busState.routeNos[slot] : '';
   const dir = slot !== undefined && busState.direction[slot] === 1 ? 'DOWN' : 'UP';
-  let tripStops: any[] = [];
-  try {
-    tripStops = await bmtcAdapter.getVehicleTrip(id);
-  } catch {}
+  const tripStops: any[] = [];
 
   const g = routeParentId ? await ensureRouteGeometry(routeParentId) : { up: [], down: [] };
   const pts = (dir === 'DOWN' && Array.isArray(g.down) && g.down.length >= 2) ? g.down : (g.up || []);
@@ -301,17 +341,22 @@ async function ensureRouteGeometry(id: number) {
 
   let upPts: [number, number][] = [];
   let downPts: [number, number][] = [];
-  try {
-    const upRid = Number(route?.upRouteId || id);
-    if (upRid) {
-      const pts = await bmtcAdapter.getRoutePoints(upRid);
-      if (Array.isArray(pts) && pts.length >= 2) {
-        upPts = pts
-          .map((p: any) => [Number(p.latitude || p.lat), Number(p.longitude || p.lng)] as [number, number])
+  if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled()) {
+    const bmtcPts = await bmtcManager.feed.getCachedRoutePoints(id).catch(() => []);
+    if (bmtcPts.length >= 2) upPts = bmtcPts;
+  }
+  if (upPts.length < 2 && route?.routeNo && CONFIG.CHALO_ENABLED) {
+    const chaloRoutes = chaloManager.catalogue.findRoutesByName(route.routeNo);
+    if (chaloRoutes.length > 0) {
+      const details = await chaloManager.catalogue.getOrFetchRouteDetails(chaloRoutes[0].routeId).catch(() => null);
+      const seq = details?.route?.stopSequenceWithDetails;
+      if (Array.isArray(seq) && seq.length >= 2) {
+        upPts = seq
+          .map((s: any) => [Number(s.stop_lat), Number(s.stop_lon)] as [number, number])
           .filter(p => Number.isFinite(p[0]) && Number.isFinite(p[1]) && p[0] !== 0);
       }
     }
-  } catch {}
+  }
   if (upPts.length < 2 && rs?.up?.length) upPts = buildFromStops(rs.up);
   if (upPts.length >= 2) geometryStore.setOnDemandCorridor(id, 'UP', upPts, rs?.up || []);
 
@@ -323,15 +368,17 @@ async function ensureRouteGeometry(id: number) {
 }
 
 app.post('/api/viewport', (req) => {
-  const q = (req.query as any)?.bbox;
-  const b = (req.body as any)?.bbox;
-  const parsed = parseBbox(String(q || b || ''));
+  const q = (req.query as any) || {};
+  const b = (req.body as any) || {};
+  const followed = Number(q.followedBusId ?? b.followedBusId ?? 0) || null;
+  const parsed = parseBbox(String(q.bbox || b.bbox || ''), `http:${req.ip || 'anon'}`, followed);
   return { ok: Boolean(parsed) };
 });
 
 app.get('/api/viewport', (req) => {
-  const q = (req.query as any)?.bbox;
-  const parsed = parseBbox(String(q || ''));
+  const q = (req.query as any) || {};
+  const followed = Number(q.followedBusId ?? 0) || null;
+  const parsed = parseBbox(String(q.bbox || ''), `http:${req.ip || 'anon'}`, followed);
   return { ok: Boolean(parsed) };
 });
 
@@ -365,13 +412,46 @@ app.get('/api/route-geom/:id', async (req) => {
 
 app.get('/api/route/:id', async (req) => {
   const id = Number((req.params as any).id);
-  await scheduler.pollRouteNow(id).catch(() => {});
+  const routeForTrigger = routeStore.getRoute(id);
+  if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled() && id > 0) {
+    bmtcManager.recordViewportRoutes([id]);
+    bmtcManager.feed.pollRouteNow(id).catch(() => {});
+  }
+  if (CONFIG.CHALO_ENABLED && routeForTrigger?.routeNo) {
+    for (const m of chaloManager.catalogue.findRoutesByName(routeForTrigger.routeNo)) {
+      chaloManager.socketFeed.requestOnce(`routes:${m.routeId}`);
+    }
+  }
   const g = await ensureRouteGeometry(id);
   const route = routeStore.getRoute(id);
   const rs = routeStore.routeStops.get(id);
   const upStops = (rs?.up?.length) ? rs.up : ensureRouteStops(id, route?.routeNo || '', 'UP', g.up || []);
   const downStops = (rs?.down?.length) ? rs.down : ensureRouteStops(id, route?.routeNo || '', 'DOWN', g.down || []);
   const gtfsMeta = gtfsLookup.getRouteOriginDest(route?.routeNo || '');
+  const now = Date.now();
+  const liveBuses: any[] = [];
+  for (const slot of busState.getDeduplicatedSlots()) {
+    if (busState.isCached[slot] === 1) continue;
+    if (busState.routeParentId[slot] !== id) continue;
+    const ageSec = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
+    if (ageSec > CONFIG.DELAYED_MAX_AGE_SEC) continue;
+    liveBuses.push({
+      id: busState.ids[slot],
+      plate: busState.plates[slot],
+      route: busState.routeNos[slot] || route?.routeNo || '',
+      lat: Math.round(busState.lat[slot] * 1e5) / 1e5,
+      lng: Math.round(busState.lng[slot] * 1e5) / 1e5,
+      heading: Math.round(busState.heading[slot]),
+      speed: Math.round(busState.obsSpeedMs[slot] * 3.6),
+      speedMs: Number((busState.obsSpeedMs[slot] || 0).toFixed(2)),
+      ageSec,
+      fixTs: busState.fixTs[slot],
+      direction: busState.direction[slot] === 1 ? 'DOWN' : 'UP',
+      s: Math.round(busState.s[slot]),
+      isSnapped: busState.isSnapped[slot] === 1,
+      isOffRoute: busState.isDetour[slot] === 1,
+    });
+  }
   return {
     routeId: id,
     routeNo: route?.routeNo || `Route ${id}`,
@@ -380,7 +460,8 @@ app.get('/api/route/:id', async (req) => {
     points: g.up || [],
     downPoints: g.down || [],
     upStops,
-    downStops
+    downStops,
+    liveBuses,
   };
 });
 
@@ -392,7 +473,7 @@ app.get('/api/stops', (req) => {
   if (!isNaN(lat) && !isNaN(lng)) {
     const nearby: any[] = [];
     for (const s of routeStore.stops.values()) {
-      const d = haversineDistance(lat, lng, s.lat, s.lng) * 1000;
+      const d = haversineDistanceKm(lat, lng, s.lat, s.lng) * 1000;
       if (d <= 1200) nearby.push({ ...s, distM: Math.round(d) });
     }
     nearby.sort((a, b) => a.distM - b.distM);
@@ -402,25 +483,46 @@ app.get('/api/stops', (req) => {
   return { query: q, total: stops.length, stops };
 });
 
-app.get('/api/fare', async (req) => {
+app.get('/api/fare', async (req, reply) => {
   const q = req.query as any;
   const fromId = Number(q.from);
   const toId = Number(q.to);
   const fromStop = routeStore.stops.get(fromId);
   const toStop = routeStore.stops.get(toId);
-  const distKm = fromStop && toStop ? haversineDistance(fromStop.lat, fromStop.lng, toStop.lat, toStop.lng) : 5;
-  const est = await calculateFare({ busType: q.isAc ? 'AC' : 'Ordinary', distanceKm: distKm, fromStationId: fromId, toStationId: toId, routeNo: q.routeNo || '' });
-  return { estimatedFareInr: est, distanceKm: Number(distKm.toFixed(2)) };
+  if (!fromStop || !toStop) {
+    return reply.code(400).send({ error: 'Invalid or unknown stop id' });
+  }
+  const distKm = haversineDistanceKm(fromStop.lat, fromStop.lng, toStop.lat, toStop.lng);
+  const routeNo = String(q.routeNo || '');
+  const isVayu = /^KIA-/i.test(routeNo);
+  const isAc = Boolean(q.isAc) || /^(V-|VV-|KIA-)/i.test(routeNo);
+  const serviceCategory = isVayu ? 'vayu_vajra_ac' : (isAc ? 'vajra_ac' : 'ordinary');
+  const officialRangeInr = isVayu
+    ? { min: 200, max: 425 }
+    : (isAc ? { min: null, max: 90 } : { min: 10, max: 45 });
+
+  return {
+    verified: false,
+    fareAvailable: false,
+    estimatedFareInr: null,
+    distanceKm: Number(distKm.toFixed(2)),
+    serviceCategory,
+    officialRangeInr,
+    source: 'BMTC Official Fare Revision (Karnataka Transport Dept., ~35% revision)',
+    effectiveDate: '2025-01-05',
+    reason: 'Exact stage-wise BMTC fare table is not available in the backend; official published range is provided instead of an invented estimate.',
+  };
 });
 
 app.get('/api/directions', async (req, reply) => {
   const q = req.query as any;
   const fromId = Number(q.from);
   const toId = Number(q.to);
-  if (!fromId || !toId) return reply.code(400).send({ error: 'Missing from or to stop id' });
-  const direct = findDirectBuses(fromId, toId);
-  const plan = await journeyPlanner.plan(fromId, toId);
-  return { fromId, toId, directRoutes: direct, options: plan?.options || [] };
+  if (!fromId || !toId || fromId === toId) {
+    return reply.code(400).send({ error: 'Missing or invalid from/to stop id' });
+  }
+  const { directRoutes, options } = routeStore.planJourneys(fromId, toId, { maxOptions: 8 });
+  return { fromId, toId, directRoutes, options };
 });
 
 // 7. MapLibre proxy routes (CARTO primary without requiring API key; OpenFreeMap fallback)
@@ -552,6 +654,79 @@ app.get('/api/map/:provider/tiles/:z/:x/:y.mvt', async (req, reply) => {
   return reply.send(cached.data);
 });
 
+// Google Map Tiles API session & 2D roadmap tile proxy
+let googleSession: { token: string; expiryMs: number } | null = null;
+async function ensureGoogleSession(): Promise<string | null> {
+  if (!CONFIG.GOOGLE_MAPS_API_KEY) return null;
+  const now = Date.now();
+  if (googleSession && googleSession.expiryMs - now > 300000) {
+    return googleSession.token;
+  }
+  const res = await fetch(`https://tile.googleapis.com/v1/createSession?key=${encodeURIComponent(CONFIG.GOOGLE_MAPS_API_KEY)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mapType: 'roadmap', language: 'en-IN', region: 'IN' })
+  });
+  if (!res.ok) {
+    throw new Error(`Google createSession HTTP ${res.status}`);
+  }
+  const j = (await res.json()) as any;
+  if (!j?.session) throw new Error('Google createSession missing session token');
+  const expSec = Number(j.expiry || 0);
+  googleSession = {
+    token: String(j.session),
+    expiryMs: expSec > 1e9 ? expSec * 1000 : now + 3600 * 1000
+  };
+  return googleSession.token;
+}
+
+app.get('/api/map/google/session', async () => {
+  if (!CONFIG.GOOGLE_MAPS_API_KEY) {
+    return { ok: false, reason: 'GOOGLE_MAPS_API_KEY not configured' };
+  }
+  try {
+    await ensureGoogleSession();
+    return {
+      ok: true,
+      tileUrl: '/api/map/google/tiles/{z}/{x}/{y}',
+      attribution: '© Google',
+      expiresAt: googleSession ? new Date(googleSession.expiryMs).toISOString() : null
+    };
+  } catch (err: any) {
+    googleSession = null;
+    return { ok: false, reason: err?.message || 'Google session failed' };
+  }
+});
+
+app.get('/api/map/google/tiles/:z/:x/:y', async (req, reply) => {
+  const p = req.params as any;
+  const z = parseInt(p.z, 10), x = parseInt(p.x, 10), y = parseInt(p.y, 10);
+  if (isNaN(z) || isNaN(x) || isNaN(y) || z < 0 || z > 22 || x < 0 || y < 0) {
+    return reply.code(400).send();
+  }
+  const key = `google_2d_${z}_${x}_${y}`;
+  let cached = mapProxyService.getCache(key);
+  if (!cached) {
+    try {
+      const token = await ensureGoogleSession();
+      if (!token) return reply.code(503).send();
+      const url = `https://tile.googleapis.com/v1/2dtiles/${z}/${x}/${y}?session=${encodeURIComponent(token)}&key=${encodeURIComponent(CONFIG.GOOGLE_MAPS_API_KEY)}`;
+      const res = await fetch(url);
+      if (res.status === 401 || res.status === 403) googleSession = null;
+      if (!res.ok) return reply.code(res.status >= 500 ? 502 : res.status).send();
+      const buf = Buffer.from(await res.arrayBuffer());
+      const ct = res.headers.get('content-type') || 'image/png';
+      mapProxyService.setCache(key, buf, ct);
+      cached = mapProxyService.getCache(key);
+    } catch {
+      return reply.code(502).send();
+    }
+  }
+  reply.header('Content-Type', cached.contentType || 'image/png');
+  reply.header('Cache-Control', 'public, max-age=3600');
+  return reply.send(cached.data);
+});
+
 // 8. /health & /debug
 function buildDiagnostics() {
   const mem = process.memoryUsage();
@@ -610,7 +785,7 @@ function buildDiagnostics() {
     if (age > CONFIG.LIVE_MAX_AGE_SEC && age <= CONFIG.DELAYED_MAX_AGE_SEC) {
       staleOver5mBreakdown.total++;
       if (busState.isCached[slot] === 1) staleOver5mBreakdown.cached++;
-      else if (busState.sourceId[slot] === 2) staleOver5mBreakdown.liveChalo++;
+      else if (busState.sourceId[slot] === 1) staleOver5mBreakdown.liveChalo++;
       else staleOver5mBreakdown.liveBmtc++;
     }
 
@@ -656,26 +831,19 @@ function buildDiagnostics() {
       externalMB: (mem.external / 1048576).toFixed(1),
       arrayBuffersMB: (mem.arrayBuffers / 1048576).toFixed(1)
     },
-    latencyMs: { p50: scheduler.getLatencyP50(), p95: scheduler.getLatencyP95() },
-    liveRoutePollIntervalSec: scheduler.getLivePollIntervalStats(),
     fixAgeHistogram,
     staleOver5mBreakdown,
     sseClients: sseClients.size,
     sseBytesPerClientPerMin,
     countsByState,
     liveBreakdown,
+    perSourceLive: busState.getSourcesDiagnostics().byEndpoint,
+    coverage: busState.getCoverageAndFreshnessStats(),
     flagCrossTab,
-    activeConcurrency: scheduler.activeConcurrency,
-    requestsPerSec: scheduler.getReqPerSec(),
-    currentRate: scheduler.getEffectiveCap(),
-    emptyShare1m: scheduler.getEmptyShare1m(),
-    circuitState: scheduler.circuitState,
     newFixesPerSec: Number((busState.newFixTimestamps.length / 60).toFixed(2)),
-    pollCount: scheduler.totalPolls,
-    errorCount: scheduler.errorCount,
     sourceHealth: busState.arbiter.getHealth(),
-    chaloConfigured: chaloAdapter.isConfigured(),
-    chaloWarning: chaloAdapter.isConfigured() ? null : 'CHALO_ACCESS_TOKEN or CHALO_USER_ID missing — running on BMTC-only polling (<=8 req/s cap).'
+    bmtc: bmtcManager.getDiagnostics(),
+    chalo: chaloManager.getDiagnostics()
   };
 }
 
@@ -718,7 +886,7 @@ app.get('/debug/region', (req) => {
 
     const rid = busState.routeParentId[slot] || 0;
     const rNo = busState.routeNos[slot] || String(rid);
-    const src = busState.sourceId[slot] === 2 ? 'chalo' : 'bmtc';
+    const src = busState.sourceId[slot] === 1 ? 'chalo' : 'bmtc';
     let entry = routeMap.get(rid);
     if (!entry) {
       entry = { routeId: rid, routeNo: rNo, busCount: 0, liveCount: 0, delayedCount: 0, source: src };
@@ -731,22 +899,7 @@ app.get('/debug/region', (req) => {
     }
   }
 
-  const routes = Array.from(routeMap.values()).map(r => ({
-    ...r,
-    ...scheduler.getRouteSchedulerInfo(r.routeId)
-  })).sort((a, b) => b.busCount - a.busCount);
-
-  const neverReturnedSample: { routeId: number; routeNo: string }[] = [];
-  let neverReturnedCount = 0;
-  for (const [rid, r] of routeStore.routes.entries()) {
-    const info = scheduler.getRouteSchedulerInfo(Number(rid));
-    if (info.neverReturnedBus) {
-      neverReturnedCount++;
-      if (neverReturnedSample.length < 25) {
-        neverReturnedSample.push({ routeId: Number(rid), routeNo: r.routeNo });
-      }
-    }
-  }
+  const routes = Array.from(routeMap.values()).sort((a, b) => b.busCount - a.busCount);
 
   const perClassStaleOver5m: Record<string, any> = {};
   for (const [k, v] of Object.entries(perClass)) {
@@ -767,7 +920,6 @@ app.get('/debug/region', (req) => {
     byAgeBucket,
     routesCount: routes.length,
     routes: routes.slice(0, 100),
-    routesNeverReturnedBus: { count: neverReturnedCount, sample: neverReturnedSample },
     perClassStaleOver5m
   };
 });
@@ -778,8 +930,6 @@ app.get('/debug/coverage', () => {
   let seenLast30m = 0;
   let parkedGt30m = 0;
   let cachedSnapshotOnly = 0;
-  let bmtcOnly = 0;
-  let chaloOnly = 0;
   const classCounts = { standard: 0, ac: 0, express: 0, feeder: 0, all: 0 };
   const deduped = busState.getDeduplicatedSlots();
   const dedupedSet = new Set(deduped);
@@ -793,8 +943,6 @@ app.get('/debug/coverage', () => {
     if (ageSec <= 300) seenLast5m++;
     if (ageSec <= 1800) {
       seenLast30m++;
-      if (busState.sourceId[slot] === 2) chaloOnly++;
-      else bmtcOnly++;
       if (dedupedSet.has(slot)) {
         const tc = busState.typeClass[slot];
         if (tc === 1) classCounts.ac++;
@@ -808,70 +956,330 @@ app.get('/debug/coverage', () => {
     }
   }
 
-  let delayedTotal = 0;
-  let delayedOnUnpolled5m = 0;
-  for (const slot of busState.idToSlot.values()) {
-    if (busState.isCached[slot] === 1) continue;
-    const ageSec = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
-    if (ageSec > 300 && ageSec <= 1800) {
-      delayedTotal++;
-      const rid = busState.routeParentId[slot];
-      const lp = scheduler.getRouteLastPolledMs(rid);
-      if (!lp || (now - lp) > 300000) delayedOnUnpolled5m++;
-    }
-  }
-
+  const sockStats = chaloManager.socketFeed.getStats();
+  const crtsCoverage = chaloManager.socketFeed.getCoverageReport();
+  const bmtcStats = bmtcManager.getDiagnostics();
+  const coverage = busState.getCoverageAndFreshnessStats();
+  const payload = busState.getCompactPayload(null, 0, '', false);
   return {
     timestamp: new Date().toISOString(),
-    fleetRegistryEstimate: 6976,
+    providers: ['bmtc', 'chalo'].filter(p => (p === 'bmtc' ? CONFIG.BMTC_ENABLED : CONFIG.CHALO_ENABLED)),
+    sourceMode: CONFIG.SOURCE_MODE,
+    totalDistinctRegistrations: busState.plateToSlots.size,
+    busCounts: {
+      live: payload.counts.live,
+      delayed: payload.counts.delayed,
+      parked: payload.counts.parked,
+      allActive: payload.counts.all,
+      totalStored: busState.idToSlot.size,
+    },
+    coverage,
     seenLast5m,
     seenLast30m,
     parkedGt30m,
     cachedSnapshotOnly,
-    routes: scheduler.getCoverageStats(),
-    delayedPollingGap: {
-      delayedTotal,
-      delayedOnRouteUnpolled5m: delayedOnUnpolled5m,
-      sharePct: delayedTotal > 0 ? Number(((delayedOnUnpolled5m / delayedTotal) * 100).toFixed(2)) : 0
+    routes: {
+      catalogueTotal: sockStats.catalogueSize,
+      bmtcParentRoutes: bmtcStats.totalParentRoutes,
+      bmtcHotRoutes: bmtcStats.hotRoutesCount,
+      bmtcActiveRoutes: bmtcStats.activeRoutesCount,
+      hotRoutes: sockStats.hotRouteCount,
+      warmRoutes: sockStats.warmRouteCount,
+      coldRoutes: sockStats.coldRouteCount,
+      activeSubscriptions: sockStats.activeSubscriptions,
     },
-    ghostAudit: {
-      ...busState.ghostStats,
-      falseRetirementRatePct: busState.ghostStats.totalRetirements > 0
-        ? Number(((busState.ghostStats.falseRetirements / busState.ghostStats.totalRetirements) * 100).toFixed(2))
-        : 0,
-      recentLog: busState.retirementLog.slice(-30)
-    },
-    perSource: {
-      bmtcOnly,
-      chaloOnly,
-      overlap: 0
-    },
+    bmtc: bmtcStats,
+    crtsCoverage,
+    discovery: chaloManager.discovery.getDiagnostics(),
     dropReasons: {
       ...busState.decisionCounts,
       dedupedByPlate: busState.lastDedupedByPlateCount,
       staleOver30m: parkedGt30m
     },
     classificationCounts: classCounts,
-    chaloConfigured: chaloAdapter.isConfigured()
   };
 });
 
-app.post('/debug/poller/rate', (req) => {
-  const body = (req.body as any) || {};
-  const rps = Number(body.rps || (req.query as any)?.rps || 15);
-  bmtcAdapter.setTargetRate(rps);
-  scheduler.recomputeAdmissionControl();
-  return { ok: true, targetMaxRps: bmtcAdapter.targetMaxCap, admissionControl: scheduler.admitted };
+app.get('/debug/completeness', (req) => {
+  const query = (req.query as Record<string, string>) || {};
+  const q = (query.q || '').trim();
+  const routeIdParam = (query.routeId || '').trim();
+  const crts = chaloManager.socketFeed.getCompletenessAudit(q || undefined);
+  const payload = busState.getCompactPayload(null, 0, '', false);
+  const apiPlates = new Set<string>();
+  for (const b of payload.buses) {
+    if (b[1]) apiPlates.add(String(b[1]));
+  }
+
+  const seenEntries = chaloManager.socketFeed.getSeenRegistrationEntries();
+  const now = Date.now();
+  let crtsSeenInApiBusesCount = 0;
+  let crtsSeenButMissingFromApiBusesCount = 0;
+  const missingBreakdown: Record<string, number> = {
+    parked_over_delayed_max_age: 0,
+    retired_or_evicted_from_busState: 0,
+    cached_only: 0,
+    other_filtered: 0,
+  };
+  const crtsSeenButMissingSample: Array<{
+    registration: string;
+    lastSeenAt: string;
+    lastFixTs: string;
+    ageSinceFixSec: number;
+    routeIds: string[];
+    reason: string;
+  }> = [];
+
+  for (const entry of seenEntries) {
+    if (apiPlates.has(entry.registration)) {
+      crtsSeenInApiBusesCount++;
+      continue;
+    }
+    crtsSeenButMissingFromApiBusesCount++;
+    const slots = busState.plateToSlots.get(entry.registration);
+    let reason = 'retired_or_evicted_from_busState';
+    if (slots && slots.size > 0) {
+      let hasNonCached = false;
+      let minAgeSec = Infinity;
+      for (const s of slots) {
+        if (busState.isCached[s] === 0) {
+          hasNonCached = true;
+          const age = Math.max(0, Math.floor((now - busState.fixTs[s]) / 1000));
+          if (age < minAgeSec) minAgeSec = age;
+        }
+      }
+      if (!hasNonCached) reason = 'cached_only';
+      else if (minAgeSec > CONFIG.DELAYED_MAX_AGE_SEC) reason = 'parked_over_delayed_max_age';
+      else reason = 'other_filtered';
+    }
+    missingBreakdown[reason] = (missingBreakdown[reason] || 0) + 1;
+    if (crtsSeenButMissingSample.length < 25) {
+      crtsSeenButMissingSample.push({
+        registration: entry.registration,
+        lastSeenAt: new Date(entry.lastSeenAt).toISOString(),
+        lastFixTs: new Date(entry.lastFixTs).toISOString(),
+        ageSinceFixSec: Math.max(0, Math.floor((now - entry.lastFixTs) / 1000)),
+        routeIds: entry.routeIds,
+        reason,
+      });
+    }
+  }
+
+  const numericRouteId = /^\d+$/.test(routeIdParam) ? Number(routeIdParam) : 0;
+  return {
+    timestamp: new Date().toISOString(),
+    routeSubscription: routeIdParam ? chaloManager.socketFeed.getRouteSubscriptionState(routeIdParam) : undefined,
+    bmtcRouteHealth: numericRouteId ? bmtcManager.feed.getRouteHealth(numericRouteId) : undefined,
+    coverage: busState.getCoverageAndFreshnessStats(),
+    sourceHealth: busState.arbiter.getHealth(),
+    bmtc: bmtcManager.getDiagnostics(),
+    crts,
+    busState: {
+      totalCanonicalRecords: busState.idToSlot.size,
+      totalDistinctRegistrations: busState.plateToSlots.size,
+      decisionCounts: { ...busState.decisionCounts },
+      dedupedByPlate: busState.lastDedupedByPlateCount,
+    },
+    apiBuses: {
+      count: payload.buses.length,
+      counts: payload.counts,
+      distinctPlatesInApi: apiPlates.size,
+    },
+    crossCheck: {
+      crtsSeenRegistrations24h: seenEntries.length,
+      crtsSeenInApiBusesCount,
+      crtsSeenButMissingFromApiBusesCount,
+      missingBreakdown,
+      crtsSeenButMissingSample,
+    },
+  };
+});
+
+app.get('/debug/sources', () => {
+  return {
+    timestamp: new Date().toISOString(),
+    sourceMode: CONFIG.SOURCE_MODE,
+    sourceHealth: busState.arbiter.getHealth(),
+    coverage: busState.getCoverageAndFreshnessStats(),
+    bmtc: bmtcManager.getDiagnostics(),
+    chalo: chaloManager.getDiagnostics(),
+    viewportRefresh: viewportRefresher.getDiagnostics(),
+    ...busState.getSourcesDiagnostics()
+  };
+});
+
+app.post('/debug/viewport-refresh/kill', () => {
+  viewportRefresher.setKilled(true);
+  return { ok: true, killed: true };
+});
+
+app.post('/debug/viewport-refresh/resume', () => {
+  viewportRefresher.setKilled(false);
+  return { ok: true, killed: false };
 });
 
 app.post('/debug/poller/kill', () => {
-  bmtcAdapter.setKilled(true);
+  chaloManager.setKilled(true);
+  bmtcManager.setKilled(true);
+  viewportRefresher.setKilled(true);
   return { ok: true, killed: true };
 });
 
 app.post('/debug/poller/resume', () => {
-  bmtcAdapter.setKilled(false);
+  chaloManager.setKilled(false);
+  bmtcManager.setKilled(false);
+  viewportRefresher.setKilled(false);
   return { ok: true, killed: false };
+});
+
+app.post('/debug/bmtc/kill', () => {
+  bmtcManager.setKilled(true);
+  return { ok: true, bmtcKilled: true };
+});
+
+app.post('/debug/bmtc/resume', () => {
+  bmtcManager.setKilled(false);
+  return { ok: true, bmtcKilled: false };
+});
+
+app.get('/debug/identity', () => {
+  const payload = busState.getCompactPayload(null, 0, '', false);
+  const sock = chaloManager.socketFeed.getStats();
+  return {
+    timestamp: new Date().toISOString(),
+    ...busState.getIdentityDiagnostics(),
+    apiBusesCount: payload.buses.length,
+    apiCounts: payload.counts,
+    sseClients: sseClients.size,
+    socketStats: {
+      connected: sock.connected,
+      catalogueSize: sock.catalogueSize,
+      messagesReceived: sock.messagesReceived,
+      vehiclesIngested: sock.vehiclesIngested,
+      recentUniqueVehicles: sock.recentUniqueVehicles,
+    },
+  };
+});
+
+app.post('/debug/ledger/start', (req) => {
+  const b = (req.body as any) || {};
+  const q = (req.query as any) || {};
+  const bboxStr = b.bbox || q.bbox || '';
+  let bbox: [number, number, number, number] | null = null;
+  if (bboxStr) {
+    const parts = String(bboxStr).split(',').map(Number);
+    if (parts.length === 4 && parts.every(n => Number.isFinite(n))) {
+      bbox = [parts[0], parts[1], parts[2], parts[3]];
+    }
+  }
+  const oldestN = Number(b.oldestN || q.oldestN || 20);
+  return busState.startLedger(bbox, oldestN);
+});
+
+app.post('/debug/ledger/stop', () => {
+  busState.stopLedger();
+  return { ok: true, rows: busState.ledgerRows.length };
+});
+
+app.get('/debug/ledger', () => {
+  return {
+    active: busState.ledgerConfig.active,
+    startedAt: busState.ledgerConfig.startedAt,
+    bbox: busState.ledgerConfig.bbox,
+    trackedTargetIdsCount: busState.ledgerConfig.targetIds.size,
+    targetIds: Array.from(busState.ledgerConfig.targetIds),
+    rowsCount: busState.ledgerRows.length,
+    sseEventsCount: busState.ledgerSseEvents.length,
+    routePollsCount: busState.ledgerRoutePolls.length,
+    rows: busState.ledgerRows,
+    sseEvents: busState.ledgerSseEvents,
+    routePolls: busState.ledgerRoutePolls,
+  };
+});
+
+app.get('/debug/vehicle/:query', async (req) => {
+  const rawQuery = String((req.params as any).query || '').trim().toUpperCase();
+  const normQuery = rawQuery.replace(/[\s-]+/g, '');
+  const altBadgeSuffix = (normQuery.startsWith('EX') && normQuery.length > 3) ? normQuery.slice(2) : '';
+  if (normQuery) busState.traceQueries.add(normQuery);
+  if (altBadgeSuffix) busState.traceQueries.add(altBadgeSuffix);
+
+  const now = Date.now();
+  const payload = busState.getCompactPayload(null, 0, '', false);
+  const apiBusIds = new Set(payload.buses.map((b: any[]) => Number(b[0])));
+
+  const matchingChaloRoutes: any[] = [];
+  if (CONFIG.CHALO_ENABLED && !chaloManager.isKilled()) {
+    for (const r of chaloManager.catalogue.byRouteId.values()) {
+      const normName = r.routeName.toUpperCase().replace(/[\s-]+/g, '');
+      if (normName.includes(normQuery) || (altBadgeSuffix && normName.includes(altBadgeSuffix))) {
+        matchingChaloRoutes.push({
+          routeId: r.routeId,
+          routeName: r.routeName,
+          firstStop: r.firstStop,
+          lastStop: r.lastStop,
+        });
+        chaloManager.socketFeed.requestOnce(`routes:${r.routeId}`);
+      }
+    }
+  }
+
+  // Trigger live BMTC lookup if plate matches a KA vehicle or route matches BMTC parent routes
+  if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled()) {
+    if (/^KA\d{2}[A-Z0-9]{2,}$/.test(normQuery)) {
+      const bvid = await bmtcManager.lookupVehicleIdByPlate(normQuery);
+      if (bvid) {
+        await bmtcManager.feed.pollVehicleNow(bvid).catch(() => null);
+      }
+    }
+    const bmtcMatches = routeStore.searchRoutes(rawQuery, 5);
+    for (const bm of bmtcMatches) {
+      if (bm?.routeParentId) bmtcManager.feed.pollRouteNow(Number(bm.routeParentId)).catch(() => null);
+    }
+  }
+
+  const canonicalRecords: any[] = [];
+  for (const slot of busState.idToSlot.values()) {
+    const plate = String(busState.plates[slot] || '').toUpperCase();
+    const rNo = String(busState.routeNos[slot] || '').toUpperCase().replace(/[\s-]+/g, '');
+    const sid = String(busState.stableIds[slot] || '').toUpperCase();
+    const chaloVid = String(busState.chaloVehicleIds[slot] || '').toUpperCase();
+    const bmtcVid = String(busState.bmtcVehicleIds[slot] || '');
+    const matches =
+      plate.includes(normQuery) ||
+      sid.includes(normQuery) ||
+      chaloVid.includes(normQuery) ||
+      (bmtcVid !== '0' && bmtcVid === normQuery) ||
+      rNo.includes(normQuery) ||
+      (altBadgeSuffix && rNo.includes(altBadgeSuffix));
+    if (!matches) continue;
+
+    canonicalRecords.push(busState.getVehicleHealthRecord(slot, now, apiBusIds));
+  }
+
+  const matchingEvents = busState.traceEvents.filter((e) => {
+    const ep = e.plate.toUpperCase();
+    const er = e.routeName.toUpperCase().replace(/[\s-]+/g, '');
+    const sid = (e.stableId || '').toUpperCase();
+    return ep.includes(normQuery) || sid.includes(normQuery) || er.includes(normQuery) || (altBadgeSuffix && er.includes(altBadgeSuffix));
+  });
+
+  return {
+    timestamp: new Date().toISOString(),
+    query: rawQuery,
+    counters: {
+      received: busState.traceStats.received,
+      merged: busState.traceStats.merged,
+      rejected: busState.traceStats.rejected,
+      distinctVehicleIds: busState.traceStats.distinctVehicleIds.size,
+      distinctStreamIds: busState.traceStats.distinctStreamIds.size,
+      distinctRouteIds: busState.traceStats.distinctRouteIds.size,
+      distinctCanonicalRecords: canonicalRecords.length,
+    },
+    matchingChaloRoutes,
+    canonicalRecords,
+    recentTraceEvents: matchingEvents.slice(-50),
+  };
 });
 
 app.get('/debug/find', async (req) => {
@@ -921,36 +1329,17 @@ app.get('/debug/find', async (req) => {
       }
     }
 
-    const upstream: any[] = [];
-    for (const pid of parentIds) {
-      try {
-        const res = await bmtcAdapter.fetchRoute(pid, 0);
-        const rawList = [
-          ...(Array.isArray(res.raw?.up?.mapData) ? res.raw.up.mapData.map((v: any) => ({ ...v, _dir: 'UP' })) : []),
-          ...(Array.isArray(res.raw?.down?.mapData) ? res.raw.down.mapData.map((v: any) => ({ ...v, _dir: 'DOWN' })) : [])
-        ];
-        const vehicles = rawList.map((v: any) => {
-          const rawTs = v.lastrefreshon || v.gpstime || v.packet_time || '';
-          const parsed = rawTs ? parseBmtcTimestamp(rawTs) : NaN;
-          const ageSec = !isNaN(parsed) && parsed > 0 ? Math.max(0, Math.floor((Date.now() - parsed) / 1000)) : null;
-          return {
-            id: Number(v.vehicleid || 0),
-            plate: String(v.vehiclenumber || '').trim().toUpperCase(),
-            direction: v._dir,
-            lat: parseFloat(v.centerlat ?? v.currlatitude ?? v.latitude),
-            lng: parseFloat(v.centerlong ?? v.currlongitude ?? v.longitude),
-            lastrefreshon: String(rawTs),
-            ageSec,
-            staleFlag: v.lastreceiveddatetimeflag !== undefined ? Number(v.lastreceiveddatetimeflag) : null
-          };
-        });
-        upstream.push({ parentId: pid, count: vehicles.length, vehicles });
-      } catch (err: any) {
-        upstream.push({ parentId: pid, error: err?.message || 'fetch failed', vehicles: [] });
-      }
+    const chaloRoutes = chaloManager.catalogue.findRoutesByName(routeNo);
+    for (const cr of chaloRoutes) {
+      chaloManager.socketFeed.requestOnce(`routes:${cr.routeId}`);
     }
 
-    results.push({ routeNo, parentIds, inBusState, upstream });
+    results.push({
+      routeNo,
+      parentIds,
+      chaloRouteIds: chaloRoutes.map(r => r.routeId),
+      inBusState,
+    });
   }
 
   return {
@@ -967,32 +1356,39 @@ async function boot() {
   await routeStore.init();
   busState.loadSnapshot();
   refreshPreSerializedSnapshot();
-  busState.onRouteDiscovered = (routeId, routeNo) => scheduler.ensureRouteInLiveTier(routeId, routeNo);
   setInterval(() => {
     routeStore.buildRouteCatalog().catch(() => {});
   }, 86400000);
-  if (!chaloAdapter.isConfigured()) {
-    console.warn('[Feed] WARNING: CHALO_ACCESS_TOKEN or CHALO_USER_ID missing in backend/.env — coverage is limited to BMTC per-route polling (<=8 req/s cap).');
-  } else {
-    console.log('[Feed] Chalo primary feed configured.');
+
+  console.log(`[Feed] Starting multi-source tracking (mode=${CONFIG.SOURCE_MODE}, bmtc=${CONFIG.BMTC_ENABLED}, chalo=${CONFIG.CHALO_ENABLED})`);
+
+  const starts: Promise<void>[] = [];
+  if (CONFIG.BMTC_ENABLED) {
+    starts.push(
+      bmtcManager.start().catch((err) => {
+        console.warn('[Feed] BMTC start error (Chalo stays active):', err?.message || err);
+      })
+    );
   }
-  scheduler.start();
+  if (CONFIG.CHALO_ENABLED) {
+    starts.push(
+      chaloManager.start().catch((err) => {
+        console.warn('[Feed] Chalo start error (BMTC stays active):', err?.message || err);
+      })
+    );
+  }
+  await Promise.allSettled(starts);
+  viewportRefresher.start();
 
   setInterval(() => busState.refreshStatesAndCleanup(), 10000);
   setInterval(() => busState.saveSnapshot(), 60000);
-  setInterval(() => {
-    const rssMB = process.memoryUsage().rss / 1048576;
-    scheduler.shedViewerTier = rssMB > CONFIG.MAX_RSS_MB;
-    if (rssMB > CONFIG.MAX_RSS_MB) {
-      console.warn(`[Memory] RSS=${rssMB.toFixed(1)}MB > ${CONFIG.MAX_RSS_MB}MB: shedding viewer-tier polling & capping SSE`);
-    }
-  }, 15000);
 
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, async () => {
-      scheduler.stop();
+      viewportRefresher.stop();
+      bmtcManager.stop();
+      chaloManager.stop();
       busState.saveSnapshot();
-      await bmtcAdapter.close();
       await app.close();
       process.exit(0);
     });

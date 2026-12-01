@@ -1,42 +1,36 @@
-# BMTC Live Bus Radar & Route Finder - Backend
+# bussin Backend (Chalo Public Live-Tracking Architecture)
 
-High-performance, memory-safe Node.js / Express backend with zero database requirement. Designed specifically for Render's free tier (512 MB RAM limit, running within `< 300 MB` RAM using `--max-old-space-size=384`).
+Real-time Bengaluru BMTC bus tracker powered exclusively by **Chalo's public, unauthenticated APIs** (no login, OTP, or access tokens required).
 
-## Features
-- **Route Catalog Autodiscovery**: Automatically queries `SearchRoute_v2` with `0-9` and `a-z`, de-duplicates route parent IDs, caches to disk, and refreshes daily.
-- **Controlled Background Poller**: Concurrency-limited (6-8 workers) rotating queue across Bengaluru bus routes with jitter and backoff. Never triggers upstream requests per visitor.
-- **Priority Lane**: User-selected active routes poll every 3 seconds with in-memory de-duplication shared across all concurrent viewers.
-- **Memory-Safe Compact Map**: In-memory map dropping buses inactive for 2+ minutes. Serializes into an ultra-lean array-of-arrays payload with gzip and ETag caching.
-- **Direct-Bus Finder**: Finds all direct bus connections between two stops with distance, fare calculation, and approaching live vehicles.
-- **In-Memory Rate Limiter**: IP-based sliding window protection with zero external dependencies.
+## Architecture
 
-## Environment Variables
+- **`src/sources/chaloClient.ts`** — Rate-limited HTTP client (`TokenBucket`, timeouts, exponential backoff) for Chalo's public transit endpoints:
+  - `GET /configuration/crts/live/v2/cities/{city}` (dynamic CRTS Socket.IO config)
+  - `GET /scheduler_v4/v4/{city}/autocomplete/route` (full Bengaluru route catalogue)
+  - `GET /scheduler_v4/v4/{city}/routedetails` & `POST /scheduler_v4/v5/{city}/routedetails`
+  - `GET /scheduler_v4/v5/{city}/routesbetweenstops`
+  - `GET /scheduler_v4/v4/{city}/stops/id`, `GET /scheduler_v4/v4/{city}/nearby/stops`, `POST /scheduler_v4/v4/{city}/stopDetails`
+  - `POST https://geoquery.zophop.com/nearbybus/v2/city/{city}` (geographic nearby-bus discovery)
+  - `GET /vasudha/location/{city}/{agency}/bus/{busNo}` (point GPS lookup)
+  - `POST https://chalo.com/app/api/vasudha/cities/{city}/stop-route-eta`
+- **`src/sources/chaloCatalogue.ts`** — Indexes all directional routes (`route_id`, `route_name`, `spf`, stops) and city stops, preserving multiple directions/variants per `route_name`.
+- **`src/sources/chaloSocket.ts`** — Socket.IO v2 (Engine.IO 3) live client connecting dynamically to `connection.baseUrl` + `connection.path`, supporting both continuous `subscribe` (`routes:<route_id>`, `etas:<stop_id>:<route_id>`) with reconnect restoration and controlled 3-tier `once` sweeps across the entire route catalogue.
+- **`src/sources/chaloDiscovery.ts`** — Overlapping Bengaluru grid sweeps (`nearbybus/v2`), targeted `vasudha/location` point lookups, and ETA parsing.
+- **`src/sources/chaloManager.ts`** — Coordinates catalogue sync, Socket.IO feed, nearby discovery, and targeted point refreshes.
+- **`src/busState.ts`** — Canonical SoA vehicle store with plate/ID deduplication, timestamp-aware merging, direction-aware corridor snapping, and `/api/buses` + `/api/stream` (SSE) payloads.
 
-| Variable | Default | Description |
-|---|---|---|
-| `PORT` | `3001` (Render sets `10000`) | Listening port |
-| `FRONTEND_ORIGIN` | `*` | Origin allowed for CORS (e.g. `https://your-app.netlify.app`) |
-| `POLLER_CONCURRENCY` | `6` | Max concurrent background poller requests |
-| `BMTC_BASE_URL` | `https://bmtcmobileapi.karnataka.gov.in/WebAPI` | BMTC API Base URL |
-
-## Local Development
+## Running & Testing
 
 ```bash
-cd backend
 npm install
-npm run dev
+npm run build
+npm test
+npm start
 ```
 
-Server starts on `http://localhost:3001`.
+## Diagnostics
 
-## Endpoints
-
-- `GET /health` - System metrics, memory usage, poller statistics.
-- `GET /api/buses?bbox=minLng,minLat,maxLng,maxLat` - Compact live buses array.
-- `GET /api/routes?q=500` - Route autocomplete search.
-- `GET /api/route/:id` - Full polyline coordinates, ordered stops, and live buses for a route.
-- `GET /api/stops?q=Majestic` - Bus stop search.
-- `GET /api/bus/:id` - Individual bus telemetry and trip status.
-- `GET /api/directions?from=:fromId&to=:toId` - Direct bus transit finder.
-- `GET /api/fare?from=:fromId&to=:toId&routeId=:routeId` - Fare calculation.
-- `GET /api/timetable?routeId=:routeId` - Scheduled trips for route.
+- `GET /health` — Server health, `fixAgeHistogram`, `countsByState`, `liveBreakdown`, and `chalo` stats.
+- `GET /debug/sources` — Chalo Socket.IO, nearby-bus, `vasudha/location`, and per-endpoint live vehicle counts.
+- `GET /debug/coverage` — Route catalogue coverage (`hot`, `warm`, `cold`, active subscriptions) and discovery stats.
+- `GET /debug/find?route=KIA-8` — Inspect tracked vehicles and Chalo `route_id`s for a route.

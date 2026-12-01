@@ -5,10 +5,11 @@
   "type": "module",
   "main": "dist/src/server.js",
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node -e \"const fs=require('fs'); for(const f of fs.readdirSync('.')) if(f.endsWith('.js')) fs.copyFileSync(f,'dist/'+f)\"",
     "build:geom": "node dist/scripts/buildGeometry.js",
     "start": "node --max-old-space-size=300 dist/src/server.js",
     "dev": "tsc && node --max-old-space-size=300 dist/src/server.js",
+    "test": "node --test tests/*.test.mjs",
     "soak": "node scripts/soak.mjs"
   },
   "dependencies": {
@@ -19,6 +20,7 @@
     "express": "^4.21.2",
     "fastify": "^5.12.8",
     "osm-pbf-parser": "^2.3.0",
+    "socket.io-client": "2.4.0",
     "undici": "^8.14.0"
   },
   "engines": {

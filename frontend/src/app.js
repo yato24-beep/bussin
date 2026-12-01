@@ -11,6 +11,19 @@ import { ICONS } from './icons.js';
 import { BRAND } from '../config.js';
 import { computeFleetCounts } from './fleetCounts.js';
 import { computeNextStopAndEta, formatEtaDisplayIst, getCurrentIstHm, haversineM } from './stopEta.js';
+import { computeCardSpeedDisplay, formatPositionUpdatedText } from './cardHonesty.js';
+import { tr } from './i18n.js';
+import {
+  escapeHtml,
+  normalizeRouteToken,
+  extractRoutePrefix,
+  countLiveBusesByRoute,
+  findMatchingLiveBuses,
+  isExpressQuery,
+  expandExpressSearchQueries,
+  rankAndFilterRouteResults,
+  getRouteServiceLabel,
+} from './searchHelpers.js';
 
 const RECENT_SEARCHES_KEY = 'bussin_recent_searches';
 const FILTER_KEY = 'bussin_filter';
@@ -21,12 +34,12 @@ function headingToCompass(deg) {
   return dirs[idx];
 }
 
-function formatAge(sec) {
-  if (sec < 5) return 'just now';
-  if (sec < 60) return `${sec}s ago`;
+function formatAge(sec, lang = 'en') {
+  if (sec < 5) return tr(lang, 'justNow');
+  if (sec < 60) return tr(lang, 'secAgo', { s: sec });
   const m = Math.floor(sec / 60);
-  if (m < 60) return `${m}m ago`;
-  return `${Math.floor(m / 60)}h ago`;
+  if (m < 60) return tr(lang, 'minAgoShort', { m });
+  return tr(lang, 'hourAgoShort', { h: Math.floor(m / 60) });
 }
 
 class BussinApp {
@@ -59,11 +72,15 @@ class BussinApp {
     this.totalBusCount = 0;
 
     this.searchDebounceTimer = null;
+    this.searchScope = 'all'; // 'all' | 'routes' | 'stops' | 'buses'
     this.recentSearches = this.loadRecentSearches();
     this.debugMode = typeof window !== 'undefined' && window.location.search.includes('debug=1');
   }
 
   async init() {
+    if (typeof document !== 'undefined') {
+      document.title = 'bussin';
+    }
     document.documentElement.setAttribute('data-theme', this.theme);
     try {
       document.fonts.load('16px "Bricolage Grotesque"');
@@ -152,23 +169,33 @@ class BussinApp {
     return this.lang === 'kn' ? kn : en;
   }
 
+  tr(key, vars = {}) {
+    return tr(this.lang, key, vars);
+  }
+
+  getFriendlyErrorMsg(code) {
+    const key = code && String(code).startsWith('http_') ? `err_${code}` : `err_${code || 'network_error'}`;
+    const msg = this.tr(key);
+    return msg === key ? this.tr('err_network_error') : msg;
+  }
+
   renderShell() {
     const appEl = document.getElementById('app');
     appEl.innerHTML = `
       <div id="map-container"></div>
 
       <!-- Left Icon Rail -->
-      <nav class="left-rail" aria-label="Primary navigation">
-        <div class="rail-logo" id="rail-logo" title="bussin — where's my bus?" aria-label="bussin home">${ICONS.busFront}</div>
+      <nav class="left-rail" id="left-rail" aria-label="${this.tr('navPrimary')}">
+        <div class="rail-logo" id="rail-logo" title="${this.tr('logoTitle')}" aria-label="${this.tr('logoAria')}"><span class="rail-logo-text">bussin</span></div>
         <div class="rail-divider"></div>
-        <button class="rail-btn" id="rail-routes" title="Search & Routes" aria-label="Search and Routes">${ICONS.search}</button>
-        <button class="rail-btn" id="rail-directions" title="Directions" aria-label="Directions">${ICONS.directions}</button>
-        <button class="rail-btn" id="rail-locate" title="Locate me" aria-label="Locate me">${ICONS.crosshair}</button>
+        <button class="rail-btn" id="rail-routes" title="${this.tr('routesSearchTitle')}" aria-label="${this.tr('routesSearchTitle')}">${ICONS.search}</button>
+        <button class="rail-btn" id="rail-directions" title="${this.tr('directionsTitle')}" aria-label="${this.tr('directionsTitle')}">${ICONS.directions}</button>
+        <button class="rail-btn" id="rail-locate" title="${this.tr('locateTitle')}" aria-label="${this.tr('locateTitle')}">${ICONS.crosshair}</button>
         <div class="rail-divider"></div>
-        <button class="rail-btn" id="rail-theme" title="Toggle light/dark mode" aria-label="Toggle theme">
+        <button class="rail-btn" id="rail-theme" title="${this.tr('themeTitle')}" aria-label="${this.tr('themeTitle')}">
           <span id="theme-icon">${this.theme === 'dark' ? ICONS.sun : ICONS.moon}</span>
         </button>
-        <button class="rail-btn" id="rail-lang" title="Toggle EN / ಕನ್ನಡ" aria-label="Toggle language">
+        <button class="rail-btn" id="rail-lang" title="${this.tr('langTitle')}" aria-label="${this.tr('langTitle')}">
           ${this.lang === 'kn' ? 'ಕ' : 'EN'}
         </button>
       </nav>
@@ -180,62 +207,58 @@ class BussinApp {
           <span class="status-dot" id="status-dot"></span>
           <span id="status-summary" class="tabular-nums">
             <span class="status-count" id="bus-count">0</span>
-            <span id="status-label">buses warming up</span>
-            <span id="in-view-wrap" style="display:none;">(<span id="in-view-count">0</span> in view)</span>
-            &middot; <span id="update-timer">connecting...</span>
+            <span id="status-label">${this.tr('busesWarmingUp')}</span>
+            <span id="in-view-wrap" style="display:none;">(<span id="in-view-count">0</span> <span id="in-view-label">${this.tr('inView')}</span>)</span>
+            &middot; <span id="update-timer">${this.tr('connecting')}</span>
           </span>
-          <button class="status-refresh-btn" id="btn-manual-refresh" title="Refresh now" aria-label="Refresh">${ICONS.refresh}</button>
+          <button class="status-refresh-btn" id="btn-manual-refresh" title="${this.tr('refreshNow')}" aria-label="${this.tr('refreshNow')}">${ICONS.refresh}</button>
         </div>
 
-        <div class="filter-row" role="tablist" aria-label="Bus service categories">
-          <button class="filter-chip ${this.activeFilter === 'all' ? 'active' : ''}" data-filter="all" title="Show all live buses">
+        <div class="filter-row" id="main-filter-row" role="tablist" aria-label="${this.tr('catAria')}">
+          <button class="filter-chip ${this.activeFilter === 'all' ? 'active' : ''}" data-filter="all" title="${this.tr('allTitle')}">
             <span class="chip-icon">${ICONS.chipAll}</span>
-            <span>${this.t('All', 'ಎಲ್ಲಾ')}</span>
+            <span>${this.tr('all')}</span>
             <span class="filter-count tabular-nums" id="count-all">0</span>
           </button>
-          <button class="filter-chip ${this.activeFilter === 'standard' ? 'active' : ''}" data-filter="standard" title="Non-AC / Ordinary buses">
+          <button class="filter-chip ${this.activeFilter === 'standard' ? 'active' : ''}" data-filter="standard" title="${this.tr('standardTitle')}">
             <span class="chip-icon">${ICONS.chipStandard}</span>
-            <span>${this.t('Standard', 'ಸಾಮಾನ್ಯ')}</span>
+            <span>${this.tr('standard')}</span>
             <span class="filter-count tabular-nums" id="count-standard">0</span>
           </button>
-          <button class="filter-chip ${this.activeFilter === 'ac' ? 'active' : ''}" data-filter="ac" title="Vajra / Vayu Vajra (AC): upstream servicetypeid 73, V-, KIA-, -AC">
+          <button class="filter-chip ${this.activeFilter === 'ac' ? 'active' : ''}" data-filter="ac" title="${this.tr('acTitle')}">
             <span class="chip-icon">${ICONS.chipAc}</span>
-            <span>${this.t('AC', 'ಎಸಿ')}</span>
+            <span>${this.tr('ac')}</span>
             <span class="filter-count tabular-nums" id="count-ac">0</span>
           </button>
-          <button class="filter-chip ${this.activeFilter === 'express' ? 'active' : ''}" data-filter="express" title="Deluxe / Express &amp; Ring Road">
+          <button class="filter-chip ${this.activeFilter === 'express' ? 'active' : ''}" data-filter="express" title="${this.tr('expressTitle')}">
             <span class="chip-icon">${ICONS.chipExpress}</span>
-            <span>${this.t('Deluxe/Exp', 'ಎಕ್ಸ್‌ಪ್ರೆಸ್')}</span>
+            <span>${this.tr('express')}</span>
             <span class="filter-count tabular-nums" id="count-express">0</span>
           </button>
-          <button class="filter-chip ${this.activeFilter === 'feeder' ? 'active' : ''}" data-filter="feeder" title="Small / Metro Feeder (MF*)">
+          <button class="filter-chip ${this.activeFilter === 'feeder' ? 'active' : ''}" data-filter="feeder" title="${this.tr('feederTitle')}">
             <span class="chip-icon">${ICONS.chipFeeder}</span>
-            <span>${this.t('Small/Feeder', 'ಫೀಡರ್')}</span>
+            <span>${this.tr('feeder')}</span>
             <span class="filter-count tabular-nums" id="count-feeder">0</span>
-          </button>
-          <button class="filter-chip parked-toggle-chip" id="btn-toggle-older" title="Show delayed (5-30 min) and parked (&gt;30 min) buses" aria-pressed="false">
-            <span>Show older buses</span>
-            <span class="filter-count tabular-nums" id="count-older">0</span>
           </button>
         </div>
 
-        <div class="filter-row" id="express-sub-row" style="display:${this.activeFilter === 'express' ? 'flex' : 'none'}; margin-top:4px; gap:6px;" role="tablist" aria-label="Express sub-families">
-          <button class="filter-chip sub-filter-chip active" data-subfilter="all" style="font-size:11px; padding:3px 9px;">All <span class="filter-count tabular-nums" id="subcount-all">0</span></button>
-          <button class="filter-chip sub-filter-chip" data-subfilter="exp" style="font-size:11px; padding:3px 9px;" title="Routes with EX* token">EXP <span class="filter-count tabular-nums" id="subcount-exp">0</span></button>
-          <button class="filter-chip sub-filter-chip" data-subfilter="ring" style="font-size:11px; padding:3px 9px;" title="Non-AC 500-series Ring Road">Ring Road <span class="filter-count tabular-nums" id="subcount-ring">0</span></button>
-          <button class="filter-chip sub-filter-chip" data-subfilter="g" style="font-size:11px; padding:3px 9px;" title="G-series radial routes">G-series <span class="filter-count tabular-nums" id="subcount-g">0</span></button>
-          <button class="filter-chip sub-filter-chip" data-subfilter="kbs" style="font-size:11px; padding:3px 9px;" title="KBS-named routes">KBS <span class="filter-count tabular-nums" id="subcount-kbs">0</span></button>
+        <div class="filter-row" id="express-sub-row" style="display:${this.activeFilter === 'express' ? 'flex' : 'none'}; margin-top:4px; gap:6px;" role="tablist">
+          <button class="filter-chip sub-filter-chip active" data-subfilter="all" style="font-size:11px; padding:3px 9px;"><span class="sub-chip-label">${this.tr('subAll')}</span> <span class="filter-count tabular-nums" id="subcount-all">0</span></button>
+          <button class="filter-chip sub-filter-chip" data-subfilter="exp" style="font-size:11px; padding:3px 9px;"><span class="sub-chip-label">${this.tr('subExp')}</span> <span class="filter-count tabular-nums" id="subcount-exp">0</span></button>
+          <button class="filter-chip sub-filter-chip" data-subfilter="ring" style="font-size:11px; padding:3px 9px;"><span class="sub-chip-label">${this.tr('subRing')}</span> <span class="filter-count tabular-nums" id="subcount-ring">0</span></button>
+          <button class="filter-chip sub-filter-chip" data-subfilter="g" style="font-size:11px; padding:3px 9px;"><span class="sub-chip-label">${this.tr('subG')}</span> <span class="filter-count tabular-nums" id="subcount-g">0</span></button>
+          <button class="filter-chip sub-filter-chip" data-subfilter="kbs" style="font-size:11px; padding:3px 9px;"><span class="sub-chip-label">${this.tr('subKbs')}</span> <span class="filter-count tabular-nums" id="subcount-kbs">0</span></button>
         </div>
 
         <div class="filter-notice" id="filter-notice" style="display:none;">
           <span id="filter-notice-text"></span>
-          <button class="route-banner-clear" id="btn-filter-zoom-out" style="display:none;">zoom out</button>
-          <button class="route-banner-clear" id="btn-filter-show-all">show all</button>
+          <button class="route-banner-clear" id="btn-filter-zoom-out" style="display:none;">${this.tr('zoomOutAction')}</button>
+          <button class="route-banner-clear" id="btn-filter-show-all">${this.tr('showAllAction')}</button>
         </div>
 
         <div class="route-banner" id="route-banner" style="display:none;">
-          <span id="route-banner-text">Showing route <strong id="banner-route-no"></strong></span>
-          <button class="route-banner-clear" id="btn-banner-clear">${ICONS.close} Show all buses</button>
+          <span id="route-banner-text">${this.tr('showingRoute')} <strong id="banner-route-no"></strong></span>
+          <button class="route-banner-clear" id="btn-banner-clear">${ICONS.close} ${this.tr('showAllBuses')}</button>
         </div>
       </div>
 
@@ -243,23 +266,24 @@ class BussinApp {
       <aside class="drawer-panel" id="drawer-panel" aria-hidden="true">
         <div class="drawer-header">
           <div class="drawer-tabs">
-            <button class="drawer-tab-btn ${this.currentTab === 'routes' ? 'active' : ''}" data-tab="routes">${ICONS.route} ${this.t('Routes', 'ಮಾರ್ಗಗಳು')}</button>
-            <button class="drawer-tab-btn ${this.currentTab === 'directions' ? 'active' : ''}" data-tab="directions">${ICONS.directions} ${this.t('Directions', 'ದಿಕ್ಕುಗಳು')}</button>
+            <button class="drawer-tab-btn ${this.currentTab === 'routes' ? 'active' : ''}" data-tab="routes">${ICONS.route} <span class="drawer-tab-label">${this.tr('tabRoutes')}</span></button>
+            <button class="drawer-tab-btn ${this.currentTab === 'directions' ? 'active' : ''}" data-tab="directions">${ICONS.directions} <span class="drawer-tab-label">${this.tr('tabDirections')}</span></button>
+            <button class="drawer-tab-btn ${this.currentTab === 'fare' ? 'active' : ''}" data-tab="fare"><span class="drawer-tab-label">${this.tr('tabFare')}</span></button>
           </div>
-          <button class="drawer-close-btn" id="btn-close-drawer" title="Close">${ICONS.close}</button>
+          <button class="drawer-close-btn" id="btn-close-drawer" title="${this.tr('close')}" aria-label="${this.tr('close')}">${ICONS.close}</button>
         </div>
         <div class="drawer-body" id="drawer-body"></div>
       </aside>
 
       <!-- Bottom-Right Zoom Controls -->
       <div class="zoom-controls">
-        <button class="zoom-btn" id="btn-zoom-in" title="Zoom in" aria-label="Zoom in">${ICONS.plus}</button>
-        <button class="zoom-btn" id="btn-zoom-out" title="Zoom out" aria-label="Zoom out">${ICONS.minus}</button>
+        <button class="zoom-btn" id="btn-zoom-in" title="${this.tr('zoomIn')}" aria-label="${this.tr('zoomIn')}">${ICONS.plus}</button>
+        <button class="zoom-btn" id="btn-zoom-out" title="${this.tr('zoomOut')}" aria-label="${this.tr('zoomOut')}">${ICONS.minus}</button>
       </div>
 
       <!-- Bottom-Left Subtle Disclaimer -->
-      <div class="disclaimer-card">
-        independent community project, not affiliated with BMTC
+      <div class="disclaimer-card" id="disclaimer-card">
+        ${this.tr('disclaimer')}
       </div>
 
       ${this.debugMode ? `
@@ -296,7 +320,7 @@ class BussinApp {
       onFollowBreak: () => {
         this.isFollowingBus = false;
         const btn = document.getElementById('btn-bus-follow');
-        if (btn) btn.innerText = 'Follow bus';
+        if (btn) btn.innerText = this.tr('followBus');
       }
     };
     const { map, provider } = await createMapWithFallback('map-container', mapOpts);
@@ -320,16 +344,19 @@ class BussinApp {
     }
   }
 
-  reportViewportToBackend() {
+  reportViewportToBackend(immediate = false) {
     if (!this.map?.map) return;
     clearTimeout(this._viewportDebounce);
-    this._viewportDebounce = setTimeout(() => {
+    const send = () => {
       if (!this.map?.map) return;
       const b = this.map.map.getBounds();
       if (!b) return;
       const bbox = `${b.getWest().toFixed(4)},${b.getSouth().toFixed(4)},${b.getEast().toFixed(4)},${b.getNorth().toFixed(4)}`;
-      fetch(`/api/viewport?bbox=${encodeURIComponent(bbox)}`, { method: 'POST' }).catch(() => {});
-    }, 250);
+      const followed = this.selectedBus?.id ? `&followedBusId=${encodeURIComponent(this.selectedBus.id)}` : '';
+      fetch(`/api/viewport?bbox=${encodeURIComponent(bbox)}${followed}`, { method: 'POST' }).catch(() => {});
+    };
+    if (immediate) send();
+    else this._viewportDebounce = setTimeout(send, 250);
   }
 
   openDrawer(tab = 'routes') {
@@ -394,22 +421,7 @@ class BussinApp {
     document.getElementById('rail-lang').addEventListener('click', () => {
       this.lang = this.lang === 'en' ? 'kn' : 'en';
       try { localStorage.setItem('bussin_lang', this.lang); } catch {}
-      document.getElementById('rail-lang').innerText = this.lang === 'kn' ? 'ಕ' : 'EN';
-      // Update chip labels
-      const labels = {
-        all: this.t('All', 'ಎಲ್ಲಾ'),
-        standard: this.t('Standard', 'ಸಾಮಾನ್ಯ'),
-        ac: this.t('AC', 'ಎಸಿ'),
-        express: this.t('Express', 'ಎಕ್ಸ್‌ಪ್ರೆಸ್'),
-        feeder: this.t('Feeder', 'ಫೀಡರ್')
-      };
-      document.querySelectorAll('.filter-chip').forEach(chip => {
-        const f = chip.dataset.filter;
-        const spans = chip.querySelectorAll('span');
-        if (spans[1] && labels[f]) spans[1].innerText = labels[f];
-      });
-      if (this.map) this.map.setLanguage(this.lang);
-      if (this.drawerOpen) this.renderDrawerContent();
+      this.applyLanguage();
     });
 
     document.addEventListener('keydown', (e) => {
@@ -429,23 +441,9 @@ class BussinApp {
       });
     });
 
-    const olderBtn = document.getElementById('btn-toggle-older');
-    if (olderBtn) {
-      olderBtn.addEventListener('click', () => {
-        this.showOlderBuses = !this.showOlderBuses;
-        olderBtn.classList.toggle('active', this.showOlderBuses);
-        olderBtn.setAttribute('aria-pressed', String(this.showOlderBuses));
-        if (this.map?.interpolator) {
-          this.map.interpolator.showOlderBuses = this.showOlderBuses;
-          this.map.cachedDeclutteredGeoJson = null;
-        }
-        this.syncUnifiedCounts();
-      });
-    }
-
-    document.querySelectorAll('.filter-chip:not(.sub-filter-chip):not(.parked-toggle-chip)').forEach(chip => {
+    document.querySelectorAll('.filter-chip:not(.sub-filter-chip)').forEach(chip => {
       chip.addEventListener('click', (e) => {
-        document.querySelectorAll('.filter-chip:not(.sub-filter-chip):not(.parked-toggle-chip)').forEach(c => c.classList.remove('active'));
+        document.querySelectorAll('.filter-chip:not(.sub-filter-chip)').forEach(c => c.classList.remove('active'));
         e.currentTarget.classList.add('active');
         this.saveFilter(e.currentTarget.dataset.filter);
         if (this.activeFilter !== 'express') {
@@ -512,6 +510,89 @@ class BussinApp {
     });
   }
 
+  applyLanguage() {
+    if (typeof document === 'undefined') return;
+    document.documentElement.lang = this.lang === 'kn' ? 'kn' : 'en';
+    const setAttr = (id, attr, val) => { const el = document.getElementById(id); if (el) el.setAttribute(attr, val); };
+    const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+
+    const langBtn = document.getElementById('rail-lang');
+    if (langBtn) langBtn.textContent = this.lang === 'kn' ? 'ಕ' : 'EN';
+    setAttr('left-rail', 'aria-label', this.tr('navPrimary'));
+    setAttr('rail-logo', 'title', this.tr('logoTitle'));
+    setAttr('rail-logo', 'aria-label', this.tr('logoAria'));
+    setAttr('rail-routes', 'title', this.tr('routesSearchTitle'));
+    setAttr('rail-routes', 'aria-label', this.tr('routesSearchTitle'));
+    setAttr('rail-directions', 'title', this.tr('directionsTitle'));
+    setAttr('rail-directions', 'aria-label', this.tr('directionsTitle'));
+    setAttr('rail-locate', 'title', this.tr('locateTitle'));
+    setAttr('rail-locate', 'aria-label', this.tr('locateTitle'));
+    setAttr('rail-theme', 'title', this.tr('themeTitle'));
+    setAttr('rail-theme', 'aria-label', this.tr('themeTitle'));
+    setAttr('rail-lang', 'title', this.tr('langTitle'));
+    setAttr('rail-lang', 'aria-label', this.tr('langTitle'));
+    setAttr('btn-manual-refresh', 'title', this.tr('refreshNow'));
+    setAttr('btn-manual-refresh', 'aria-label', this.tr('refreshNow'));
+    setAttr('main-filter-row', 'aria-label', this.tr('catAria'));
+    setTxt('in-view-label', this.tr('inView'));
+    setTxt('btn-filter-zoom-out', this.tr('zoomOutAction'));
+    setTxt('btn-filter-show-all', this.tr('showAllAction'));
+    setAttr('btn-close-drawer', 'title', this.tr('close'));
+    setAttr('btn-close-drawer', 'aria-label', this.tr('close'));
+    setAttr('btn-zoom-in', 'title', this.tr('zoomIn'));
+    setAttr('btn-zoom-in', 'aria-label', this.tr('zoomIn'));
+    setAttr('btn-zoom-out', 'title', this.tr('zoomOut'));
+    setAttr('btn-zoom-out', 'aria-label', this.tr('zoomOut'));
+    setTxt('disclaimer-card', this.tr('disclaimer'));
+
+    const bannerClear = document.getElementById('btn-banner-clear');
+    if (bannerClear) bannerClear.innerHTML = `${ICONS.close} ${this.tr('showAllBuses')}`;
+
+    const filterLabels = {
+      all: [this.tr('all'), this.tr('allTitle')],
+      standard: [this.tr('standard'), this.tr('standardTitle')],
+      ac: [this.tr('ac'), this.tr('acTitle')],
+      express: [this.tr('express'), this.tr('expressTitle')],
+      feeder: [this.tr('feeder'), this.tr('feederTitle')],
+    };
+    document.querySelectorAll('#main-filter-row .filter-chip[data-filter]').forEach(chip => {
+      const f = chip.dataset.filter;
+      const spans = chip.querySelectorAll('span');
+      if (filterLabels[f]) {
+        if (spans[1]) spans[1].textContent = filterLabels[f][0];
+        chip.setAttribute('title', filterLabels[f][1]);
+      }
+    });
+
+    const subLabels = { all: this.tr('subAll'), exp: this.tr('subExp'), ring: this.tr('subRing'), g: this.tr('subG'), kbs: this.tr('subKbs') };
+    document.querySelectorAll('.sub-filter-chip').forEach(chip => {
+      const lbl = chip.querySelector('.sub-chip-label');
+      if (lbl && subLabels[chip.dataset.subfilter]) lbl.textContent = subLabels[chip.dataset.subfilter];
+    });
+
+    document.querySelectorAll('.drawer-tab-btn').forEach(btn => {
+      const lbl = btn.querySelector('.drawer-tab-label');
+      if (!lbl) return;
+      if (btn.dataset.tab === 'directions') lbl.textContent = this.tr('tabDirections');
+      else if (btn.dataset.tab === 'fare') lbl.textContent = this.tr('tabFare');
+      else lbl.textContent = this.tr('tabRoutes');
+    });
+
+    if (this.selectedRoute) {
+      const bText = document.getElementById('route-banner-text');
+      if (bText) {
+        const liveCount = this.selectedRoute.liveBuses?.length || 0;
+        const missingNote = (!this.selectedRoute.points || this.selectedRoute.points.length < 2) ? ` ${this.tr('geometryUnavailable')}` : '';
+        bText.innerHTML = `${this.tr('showingRoute')} <strong>${this.selectedRoute.routeNo}</strong> &middot; ${this.tr('busesLiveCount', { count: liveCount })}${missingNote}`;
+      }
+    }
+
+    if (this.map) this.map.setLanguage(this.lang);
+    this.updateFilterNotice();
+    this.updateStatusDisplay();
+    if (this.drawerOpen || this.currentTab) this.renderDrawerContent();
+  }
+
   toggleTheme() {
     this.theme = this.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', this.theme);
@@ -541,19 +622,31 @@ class BussinApp {
       this.renderBusCard(body);
     } else if (this.currentTab === 'directions') {
       this.renderDirectionsView(body);
+    } else if (this.currentTab === 'fare') {
+      this.renderFareView(body);
     } else {
       this.renderRoutesView(body);
     }
   }
 
   renderRoutesView(container) {
+    const prevSearchEl = document.getElementById('drawer-search-input');
+    const prevQuery = prevSearchEl ? prevSearchEl.value : '';
+    const scope = this.searchScope || 'all';
     let html = `
-      <div class="search-box">
+      <div class="search-box" id="drawer-search-box">
         <div class="search-input-wrap">
           ${ICONS.search}
-          <input type="text" id="drawer-search-input" class="search-input" placeholder="${this.t('Search route, stop or bus...', 'ಮಾರ್ಗ, ನಿಲ್ದಾಣ ಅಥವಾ ಬಸ್ ಹುಡುಕಿ...')}" autocomplete="off" />
+          <input type="text" id="drawer-search-input" class="search-input" placeholder="${this.tr('searchPlaceholder')}" value="${prevQuery.replace(/"/g, '&quot;')}" autocomplete="off" />
+          <button type="button" class="search-clear-btn ${prevQuery ? 'visible' : ''}" id="drawer-search-clear" title="${this.tr('clearSearch')}" aria-label="${this.tr('clearSearch')}">${ICONS.close}</button>
         </div>
-        <div class="autocomplete-list" id="drawer-autocomplete"></div>
+        <div class="search-options-row" role="tablist">
+          <button type="button" class="filter-chip search-opt-chip ${scope === 'all' ? 'active' : ''}" data-scope="all">${this.tr('searchScopeAll')}</button>
+          <button type="button" class="filter-chip search-opt-chip ${scope === 'routes' ? 'active' : ''}" data-scope="routes">${this.tr('searchScopeRoutes')}</button>
+          <button type="button" class="filter-chip search-opt-chip ${scope === 'stops' ? 'active' : ''}" data-scope="stops">${this.tr('searchScopeStops')}</button>
+          <button type="button" class="filter-chip search-opt-chip ${scope === 'buses' ? 'active' : ''}" data-scope="buses">${this.tr('searchScopeBuses')}</button>
+        </div>
+        <div class="autocomplete-list" id="drawer-autocomplete" role="listbox"></div>
       </div>
     `;
 
@@ -561,8 +654,8 @@ class BussinApp {
       const r = this.selectedRoute;
       const upStops = r.upStops || [];
       const downStops = r.downStops || [];
-      const upDest = upStops[upStops.length - 1]?.name || r.destination || 'Terminus';
-      const downDest = downStops[downStops.length - 1]?.name || r.origin || 'Origin';
+      const upDest = upStops[upStops.length - 1]?.name || r.destination || this.tr('terminus');
+      const downDest = downStops[downStops.length - 1]?.name || r.origin || this.tr('originFallback');
       const upCount = (r.liveBuses || []).filter(b => (b.direction || 'UP') === 'UP').length;
       const downCount = (r.liveBuses || []).filter(b => b.direction === 'DOWN').length;
       const stops = this.routeDirection === 'DOWN' && downStops.length ? downStops : upStops;
@@ -572,30 +665,31 @@ class BussinApp {
         <div style="margin-bottom:12px;">
           <div style="display:flex; align-items:center; gap:8px;">
             <span class="route-badge">${r.routeNo}</span>
-            <span style="font-size:13px; font-weight:600; color:var(--text-primary);">Towards ${activeDest}</span>
+            <span style="font-size:13px; font-weight:600; color:var(--text-primary);">${this.tr('towards', { dest: activeDest })}</span>
           </div>
           <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
             <button class="filter-chip ${this.routeDirection === 'UP' ? 'active' : ''}" id="btn-dir-up" style="font-size:11px; padding:4px 10px;">
-              Towards ${upDest} <span class="filter-count tabular-nums">${upCount}</span>
+              ${this.tr('towards', { dest: upDest })} <span class="filter-count tabular-nums">${upCount}</span>
             </button>
             ${downStops.length > 0 ? `
               <button class="filter-chip ${this.routeDirection === 'DOWN' ? 'active' : ''}" id="btn-dir-down" style="font-size:11px; padding:4px 10px;">
-                Towards ${downDest} <span class="filter-count tabular-nums">${downCount}</span>
+                ${this.tr('towards', { dest: downDest })} <span class="filter-count tabular-nums">${downCount}</span>
               </button>
             ` : ''}
           </div>
         </div>
         <div class="bus-stats-grid">
           <div class="bus-stat-box">
-            <div class="bus-stat-label">Live towards ${activeDest}</div>
+            <div class="bus-stat-label">${this.tr('liveTowards', { dest: activeDest })}</div>
             <div class="bus-stat-val tabular-nums">${activeDirCount}</div>
           </div>
           <div class="bus-stat-box">
-            <div class="bus-stat-label">Stops</div>
+            <div class="bus-stat-label">${this.tr('stopsLabel')}</div>
             <div class="bus-stat-val tabular-nums">${stops.length}</div>
           </div>
         </div>
-        <div class="section-label">Stops · Towards ${activeDest}</div>
+        ${(r.liveBuses?.length || 0) === 0 ? `<div style="padding:8px 10px; margin-bottom:10px; border-radius:8px; background:var(--bg-surface-muted); font-size:12px; color:var(--text-secondary);">${this.tr('noLiveBusPositionsBanner')}</div>` : ''}
+        <div class="section-label">${this.tr('stopsTowards', { dest: activeDest })}</div>
         <div>
           ${stops.map(s => `
             <div class="card-item" data-stop-lat="${s.lat}" data-stop-lng="${s.lng}" style="padding:8px 12px; display:flex; justify-content:space-between;">
@@ -624,44 +718,140 @@ class BussinApp {
       }
       const popular = Array.from(counts.values()).sort((a, b) => b.count - a.count).slice(0, 8);
 
-      // Validate recent searches against current live/known routes (drop stale entries)
-      const validRecent = (this.recentSearches || []).filter(s => s && s.id && s.title && (s.type !== 'route' || counts.size === 0 || counts.has(Number(s.id)) || String(s.id).length > 0)).slice(0, 5);
-      if (validRecent.length > 0 && counts.size > 0) {
-        html += `<div class="section-label">Recent</div>`;
-        html += validRecent.map(s => `
-          <div class="card-item recent-item" data-type="${s.type}" data-id="${s.id}" style="display:flex; justify-content:space-between; align-items:center;">
-            <div>
-              <div style="font-weight:600;">${s.title}</div>
-              <div style="font-size:12px; color:var(--text-muted);">${s.subtitle || ''}</div>
+      const validRecent = (this.recentSearches || []).filter(s => s && s.id && s.title).slice(0, 5);
+      if (validRecent.length > 0) {
+        html += `
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+            <div class="section-label" style="margin-bottom:0;">${this.tr('recent')}</div>
+            <button type="button" class="route-banner-clear" id="btn-clear-recent" style="font-size:11px;">${this.tr('clearRecent')}</button>
+          </div>
+        `;
+        html += validRecent.map((s, idx) => `
+          <div class="card-item recent-item" data-recent-idx="${idx}" style="display:flex; justify-content:space-between; align-items:center;">
+            <div style="min-width:0;">
+              <div style="font-weight:600; word-break:break-word;">${s.title}</div>
+              <div style="font-size:12px; color:var(--text-muted); word-break:break-word;">${s.subtitle || ''}</div>
             </div>
           </div>
         `).join('');
       }
 
-      html += `<div class="section-label" style="margin-top:12px;">Active Routes (${counts.size} live &middot; ${liveTotalInRoutes.toLocaleString()} buses)</div>`;
+      html += `<div class="section-label" style="margin-top:12px;">${this.tr('activeRoutesHeader', { routes: counts.size, buses: liveTotalInRoutes.toLocaleString() })}</div>`;
       html += popular.map(r => `
         <div class="card-item popular-route-item" data-route-id="${r.routeParentId}" style="display:flex; justify-content:space-between; align-items:center;">
           <span class="route-badge ${r.typeClass}">${r.routeNo}</span>
-          <span class="tabular-nums" style="font-size:12px; color:var(--text-secondary);">${r.count} buses</span>
+          <span class="tabular-nums" style="font-size:12px; color:var(--text-secondary);">${this.tr('busCountLabel', { count: r.count })}</span>
         </div>
       `).join('');
     }
 
     container.innerHTML = html;
 
+    const searchBox = document.getElementById('drawer-search-box');
     const searchInput = document.getElementById('drawer-search-input');
+    const clearBtn = document.getElementById('drawer-search-clear');
+    const dd = document.getElementById('drawer-autocomplete');
+
+    const closeDd = () => {
+      if (dd) dd.style.display = 'none';
+      if (searchBox) searchBox.classList.remove('ac-open');
+    };
+
+    if (clearBtn && searchInput) {
+      clearBtn.addEventListener('click', () => {
+        searchInput.value = '';
+        clearBtn.classList.remove('visible');
+        closeDd();
+        searchInput.focus();
+      });
+    }
+
+    container.querySelectorAll('.search-opt-chip').forEach(btn => {
+      btn.addEventListener('click', () => {
+        this.searchScope = btn.dataset.scope || 'all';
+        container.querySelectorAll('.search-opt-chip').forEach(b => b.classList.toggle('active', b === btn));
+        const val = searchInput?.value?.trim() || '';
+        if (val.length >= 1) this.performSearch(val);
+      });
+    });
+
     if (searchInput) {
       searchInput.addEventListener('input', (e) => {
         const val = e.target.value.trim();
+        if (clearBtn) clearBtn.classList.toggle('visible', val.length > 0);
         clearTimeout(this.searchDebounceTimer);
         if (val.length >= 1) {
-          this.searchDebounceTimer = setTimeout(() => this.performSearch(val), 200);
+          this.searchDebounceTimer = setTimeout(() => this.performSearch(val), 180);
         } else {
-          const dd = document.getElementById('drawer-autocomplete');
-          if (dd) dd.style.display = 'none';
+          closeDd();
         }
       });
+
+      searchInput.addEventListener('keydown', (e) => {
+        if (!dd || dd.style.display === 'none') return;
+        const items = Array.from(dd.querySelectorAll('.ac-item'));
+        if (!items.length) {
+          if (e.key === 'Escape') { closeDd(); e.stopPropagation(); }
+          return;
+        }
+        let idx = items.findIndex(el => el.classList.contains('active'));
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          idx = (idx + 1) % items.length;
+          items.forEach((el, i) => el.classList.toggle('active', i === idx));
+          items[idx].scrollIntoView({ block: 'nearest' });
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          idx = idx <= 0 ? items.length - 1 : idx - 1;
+          items.forEach((el, i) => el.classList.toggle('active', i === idx));
+          items[idx].scrollIntoView({ block: 'nearest' });
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
+          const target = items[idx >= 0 ? idx : 0];
+          if (target) target.click();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeDd();
+        }
+      });
+
+      if (this._searchOutsideHandler) {
+        document.removeEventListener('mousedown', this._searchOutsideHandler);
+      }
+      this._searchOutsideHandler = (ev) => {
+        const box = document.getElementById('drawer-search-box');
+        if (box && !box.contains(ev.target)) closeDd();
+      };
+      document.addEventListener('mousedown', this._searchOutsideHandler);
     }
+
+    document.getElementById('btn-clear-recent')?.addEventListener('click', () => {
+      this.recentSearches = [];
+      try { localStorage.removeItem(RECENT_SEARCHES_KEY); } catch {}
+      this.renderDrawerContent();
+    });
+
+    container.querySelectorAll('.recent-item').forEach(el => {
+      el.addEventListener('click', () => {
+        const item = (this.recentSearches || [])[Number(el.dataset.recentIdx)];
+        if (!item) return;
+        if (item.type === 'route') {
+          this.selectRouteById(item.id);
+        } else if (item.type === 'stop') {
+          if (!isNaN(item.lat) && !isNaN(item.lng) && this.map?.map) {
+            this.map.map.flyTo({ center: [item.lng, item.lat], zoom: 16, duration: 700 });
+          }
+          this.handleStopClick({ stopid: Number(item.id), name: item.title, lat: item.lat, lng: item.lng });
+        } else if (item.type === 'bus') {
+          const meta = this.map?.activeBusMetadata?.get(Number(item.id));
+          if (meta) {
+            this.map.selectBus(Number(item.id));
+            this.showBusTelemetry(meta);
+          }
+        }
+      });
+    });
 
     const setDir = (dir) => {
       this.routeDirection = dir;
@@ -738,9 +928,10 @@ class BussinApp {
         ? { lat: track.lat, lng: track.lng, s: track.s, matchedPath: b.matchedPath }
         : { lat: b.lat, lng: b.lng, s: b.s, matchedPath: b.matchedPath };
       const srvNow = Date.now() + (this.map?.interpolator?.serverTimeOffsetMs || 0);
-      const fixTsMs = b.fixTs || (track ? track.fixTs : 0);
+      const fixTsMs = Math.max(b.fixTs || 0, track ? (track.fixTs || 0) : 0);
       const fixAgeSec = fixTsMs ? Math.max(0, Math.round((srvNow - fixTsMs) / 1000)) : Math.max(0, Math.round(b.ageSec || 0));
-      const renderLagSec = track && Number.isFinite(track.renderLagSec) ? Math.max(0, Math.round(track.renderLagSec)) : fixAgeSec;
+      const renderLagSec = fixAgeSec;
+      const hasRouteGeom = track ? track.hasRouteGeom !== false : (b.hasRouteGeom !== false);
 
       // Speed strictly from two latest REAL fixes (or upstream speed), NEVER from interpolator; unavailable if age > 90s
       let realSpeedKmH = null;
@@ -801,23 +992,23 @@ class BussinApp {
       }
 
       const nearStop = stops.find(s => haversineM(busPos.lat, busPos.lng, s.lat, s.lng) <= 60);
-      const stopStateLabel = nearStop ? `Stopped, 0 km/h · At ${nearStop.name}` : 'Stopped, 0 km/h';
+      const stopStateLabel = nearStop ? this.tr('stoppedAtStop', { stop: nearStop.name }) : this.tr('stoppedZero');
       const isTripDone = stops.length > 1 && clientEta.nextStopIdx === stops.length - 1 && clientEta.remainingDistM < 60;
       const nextStopName = isTripDone
-        ? 'At terminus (trip completed)'
+        ? this.tr('atTerminus')
         : (b.dirUnclear && !isDetour
-            ? 'Next stop unclear'
-            : (clientEta.nextStopName || b.nextStop || busData?.trip?.nextstop || (stops[0]?.name) || (isLoading ? 'Loading next stop...' : 'Next stop unavailable')));
+            ? this.tr('nextStopUnclear')
+            : (clientEta.nextStopName || b.nextStop || busData?.trip?.nextstop || (stops[0]?.name) || (isLoading ? this.tr('loadingNextStop') : this.tr('nextStopUnavailable'))));
       const rawEta = b.eta || busData?.trip?.eta || '';
-      const baseEtaDisplay = isTripDone ? 'Completed' : (clientEta.etaRangeStr ? `${clientEta.etaRangeStr}` : formatEtaDisplayIst(rawEta, clientEta, isStopped));
+      const baseEtaDisplay = isTripDone ? this.tr('completed') : (clientEta.etaRangeStr ? `${clientEta.etaRangeStr}` : formatEtaDisplayIst(rawEta, clientEta, isStopped));
       const departures = routeData?.departures || [];
-      const schedNote = (!isTripDone && departures.length > 0 && departures[0]?.time) ? ` · sched ${departures[0].time}` : '';
+      const schedNote = (!isTripDone && departures.length > 0 && departures[0]?.time) ? this.tr('schedPrefix', { time: departures[0].time }) : '';
       const etaDisplay = isDetour
-        ? `${baseEtaDisplay}${schedNote} · Detour — ETA less certain`
+        ? `${baseEtaDisplay}${schedNote}${this.tr('detourEtaNote')}`
         : `${baseEtaDisplay}${schedNote}`;
       return {
-        b, origin, stops, otherDir, otherStops, otherDest, dirDest, dirBuses,
-        speedKmh, isEstimatedSpeed, speedUnavailable, speedState, compass, fixAgeSec, renderLagSec, isDelayed, isStaleGps, isStopped, isWaiting,
+        b, origin, stops, otherDir, otherStops, otherDest, dirDest, dirBuses, hasRouteGeom,
+        realSpeedKmH, speedKmh, isEstimatedSpeed, speedUnavailable, speedState, compass, fixAgeSec, renderLagSec, isDelayed, isStaleGps, isStopped, isWaiting,
         stopStateLabel, clientEta, isTripDone, nextStopName, etaDisplay, departures
       };
     };
@@ -842,46 +1033,35 @@ class BussinApp {
         buildSkeleton(st, routeData, skeletonKey);
       }
 
-      setText('bus-card-towards', (st.b.dirUnclear && !st.b.isDetour) ? 'Direction unclear' : `Towards ${st.dirDest}${st.b.isDetour ? ' · Detour' : ''}`);
-      setText('bus-card-origin', `From ${st.origin}`);
-      const noGeomFlag = track && track.hasRouteGeom === false ? ' · no route line' : '';
-      setText('bus-card-stops-live', `${st.stops.length || '--'} stops · ${st.dirBuses} live towards ${st.dirDest}${noGeomFlag}`);
+      setText('bus-card-towards', (st.b.dirUnclear && !st.b.isDetour) ? this.tr('directionUnclear') : `${this.tr('towards', { dest: st.dirDest })}${st.b.isDetour ? this.tr('detourTag') : ''}`);
+      setText('bus-card-origin', this.tr('fromOrigin', { origin: st.origin }));
+      const noGeomFlag = st.hasRouteGeom === false ? this.tr('noRouteLine') : '';
+      setText('bus-card-stops-live', this.tr('stopsLiveTowards', { stops: st.stops.length || '--', live: st.dirBuses, dest: st.dirDest, noGeom: noGeomFlag }));
       setText('bus-card-next-stop', st.nextStopName);
       setText('bus-card-next-eta', st.etaDisplay);
       setText('bus-card-heading', `${Math.round(this.map?.interpolator?.busTracks?.get(st.b.id)?.heading ?? st.b.heading ?? 0)}° ${st.compass}`);
-      setText('btn-bus-follow', this.isFollowingBus ? 'Stop following' : 'Follow bus');
-      const updatedAgeText = st.isDelayed
-        ? `updated ${Math.max(1, Math.round(st.fixAgeSec / 60))} min ago`
-        : `position as of ${st.renderLagSec}s ago`;
-      setText('bus-card-updated-age', updatedAgeText);
+      setText('btn-bus-follow', this.isFollowingBus ? this.tr('stopFollowing') : this.tr('followBus'));
+      const cardDisp = computeCardSpeedDisplay({
+        fixAgeSec: st.fixAgeSec,
+        realSpeedKmH: st.realSpeedKmH,
+        isStopped: st.isStopped,
+        speedState: st.speedState,
+        isEstimatedSpeed: st.isEstimatedSpeed,
+        stopStateLabel: st.stopStateLabel,
+        lang: this.lang,
+      });
+      setText('bus-card-updated-age', cardDisp.updatedText);
 
       const speedEl = document.getElementById('bus-card-live-speed');
       if (speedEl) {
-        const nextColor = st.isStaleGps ? 'var(--text-muted)' : (st.speedKmh >= 10 ? 'var(--speed-healthy)' : 'var(--text-primary)');
-        if (speedEl.style.color !== nextColor) speedEl.style.color = nextColor;
-        const speedKey = st.speedUnavailable
-          ? `unavail:${Math.max(1, Math.round(st.fixAgeSec / 60))}`
-          : (st.isStopped ? `stopped:${st.stopStateLabel}` : `move:${st.speedKmh}:${st.isWaiting ? `wait:${st.fixAgeSec}` : st.speedState}`);
-        if (speedEl.dataset.speedKey !== speedKey) {
-          speedEl.dataset.speedKey = speedKey;
-          if (st.speedUnavailable) {
-            setText('bus-card-speed-main', 'Speed unavailable');
-            setText('bus-card-speed-sub', st.fixAgeSec > 90 ? ` (last seen ${Math.max(1, Math.round(st.fixAgeSec / 60))} min ago)` : '');
-            const mainEl = document.getElementById('bus-card-speed-main');
-            if (mainEl && mainEl.style.fontSize !== '12px') mainEl.style.fontSize = '12px';
-          } else if (st.isStopped) {
-            setText('bus-card-speed-main', st.stopStateLabel);
-            setText('bus-card-speed-sub', st.fixAgeSec > (this.lastBackendCounts?.liveMaxAgeSec || 120) ? ` · Last seen ${Math.max(1, Math.round(st.fixAgeSec / 60))} min ago` : '');
-            const mainEl = document.getElementById('bus-card-speed-main');
-            if (mainEl && mainEl.style.fontSize !== '12px') mainEl.style.fontSize = '12px';
-          } else {
-            const subTxt = st.fixAgeSec > (this.lastBackendCounts?.liveMaxAgeSec || 120)
-              ? ` · Last seen ${Math.max(1, Math.round(st.fixAgeSec / 60))} min ago`
-              : (st.isWaiting ? ` waiting (${st.fixAgeSec}s old)` : (st.isEstimatedSpeed ? ' est.' : ` ${st.speedState}`));
-            setText('bus-card-speed-main', `${st.speedKmh} km/h`);
-            setText('bus-card-speed-sub', subTxt);
-            const mainEl = document.getElementById('bus-card-speed-main');
-            if (mainEl && mainEl.style.fontSize !== '') mainEl.style.fontSize = '';
+        if (speedEl.style.color !== cardDisp.color) speedEl.style.color = cardDisp.color;
+        if (speedEl.dataset.speedKey !== cardDisp.speedKey) {
+          speedEl.dataset.speedKey = cardDisp.speedKey;
+          setText('bus-card-speed-main', cardDisp.mainText);
+          setText('bus-card-speed-sub', cardDisp.subText);
+          const mainEl = document.getElementById('bus-card-speed-main');
+          if (mainEl && mainEl.style.fontSize !== cardDisp.mainFontSize) {
+            mainEl.style.fontSize = cardDisp.mainFontSize;
           }
         }
       }
@@ -903,7 +1083,7 @@ class BussinApp {
           const s = st.stops[idx];
           const isApproaching = !st.isTripDone && idx === st.clientEta.nextStopIdx;
           const isPassed = st.isTripDone || (st.clientEta.nextStopIdx >= 0 && idx < st.clientEta.nextStopIdx);
-          const stopEtaText = isPassed ? '✓ Passed' : (s.eta ? formatEtaDisplayIst(s.eta, null, false) : (st.clientEta.stopEtas[idx]?.label || ''));
+          const stopEtaText = isPassed ? this.tr('passed') : (s.eta ? formatEtaDisplayIst(s.eta, null, false) : (st.clientEta.stopEtas[idx]?.label || ''));
           const row = document.getElementById(`bus-stop-row-${idx}`);
           if (row) {
             const wantCls = `stop-tl-item${isApproaching ? ' approaching' : ''}`;
@@ -921,7 +1101,7 @@ class BussinApp {
             const wantDisp = isApproaching ? '' : 'none';
             if (pillEl.style.display !== wantDisp) pillEl.style.display = wantDisp;
             if (isApproaching) {
-              const wantTxt = `${st.b.plate || st.b.id} approaching next`;
+              const wantTxt = this.tr('approachingNext', { plate: st.b.plate || st.b.id });
               if (pillEl.textContent !== wantTxt) pillEl.textContent = wantTxt;
             }
           }
@@ -962,7 +1142,7 @@ class BussinApp {
 
       const overlapList = Array.isArray(st.b.overlappingBuses) && st.b.overlappingBuses.length > 0
         ? `<div id="bus-card-overlapping" style="margin-bottom:10px; padding:8px 10px; border-radius:10px; background:var(--surface-elevated); border:1px solid var(--border-subtle);">
-             <div class="meta-label-caps" style="margin-bottom:6px;">Also at this spot (${st.b.overlappingBuses.length})</div>
+             <div class="meta-label-caps" style="margin-bottom:6px;">${this.tr('alsoAtSpot', { count: st.b.overlappingBuses.length })}</div>
              <div style="display:flex; flex-wrap:wrap; gap:6px;">
                ${st.b.overlappingBuses.slice(0, 6).map(ob => `<button class="filter-chip overlap-bus-btn" data-bus-id="${ob.id}" style="font-size:11px; padding:3px 8px;">${ob.route || 'BMTC'}</button>`).join('')}
              </div>
@@ -982,7 +1162,7 @@ class BussinApp {
           </div>
 
           <div class="next-stop-tile">
-            <div class="meta-label-caps">Next bus stop</div>
+            <div class="meta-label-caps">${this.tr('nextBusStop')}</div>
             <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
               <div id="bus-card-next-stop" style="font-weight:700; font-size:14px; color:var(--text-primary);"></div>
               <div id="bus-card-next-eta" class="tabular-nums" style="font-weight:700; font-size:13px; color:var(--cat-standard); white-space:nowrap;"></div>
@@ -991,49 +1171,49 @@ class BussinApp {
 
           <div class="bus-stats-grid">
             <div class="bus-stat-box">
-              <div class="meta-label-caps">Live speed</div>
+              <div class="meta-label-caps">${this.tr('liveSpeed')}</div>
               <div id="bus-card-live-speed" class="bus-stat-val tabular-nums"><span id="bus-card-speed-main"></span><span id="bus-card-speed-sub" style="font-size:11px; font-weight:500; color:var(--text-muted);"></span></div>
               <div style="font-size:10px; color:var(--text-muted); margin-top:2px;" id="bus-card-updated-age"></div>
             </div>
             <div class="bus-stat-box">
-              <div class="meta-label-caps">Heading</div>
+              <div class="meta-label-caps">${this.tr('heading')}</div>
               <div id="bus-card-heading" class="bus-stat-val tabular-nums"></div>
             </div>
           </div>
 
           <div class="bus-stats-grid">
             <div class="bus-stat-box">
-              <div class="meta-label-caps">Bus type</div>
+              <div class="meta-label-caps">${this.tr('busType')}</div>
               <div style="display:flex; align-items:center; gap:6px; font-size:12px; font-weight:600; color:var(--text-primary);">
                 ${typeIcon} <span>${typeLabel}</span>
               </div>
             </div>
             <div class="bus-stat-box">
-              <div class="meta-label-caps">Vehicle ID</div>
+              <div class="meta-label-caps">${this.tr('vehicleId')}</div>
               <div style="font-size:13px; font-weight:700; color:var(--text-primary);" class="tabular-nums">${st.b.plate || st.b.id}</div>
             </div>
           </div>
 
           <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:16px;">
-            <button class="btn-primary" id="btn-bus-follow">${this.isFollowingBus ? 'Stop following' : 'Follow bus'}</button>
-            <button class="btn-secondary" id="btn-bus-show-all">Show all buses</button>
+            <button class="btn-primary" id="btn-bus-follow">${this.isFollowingBus ? this.tr('stopFollowing') : this.tr('followBus')}</button>
+            <button class="btn-secondary" id="btn-bus-show-all">${this.tr('showAllBuses')}</button>
           </div>
 
           ${st.departures.length > 0 ? `
-            <div class="meta-label-caps">Today's departures ${routeData?.departuresSource && routeData.departuresSource !== 'upstream' ? `(${routeData.departuresSource})` : ''}</div>
+            <div class="meta-label-caps">${this.tr('todaysDepartures')} ${routeData?.departuresSource && routeData.departuresSource !== 'upstream' ? `(${routeData.departuresSource})` : ''}</div>
             <div class="departures-scroll tabular-nums">
               ${st.departures.slice(0, 16).map(t => {
                 let isNext = false;
                 if (!nextMarked && t >= nowHm) { isNext = true; nextMarked = true; }
-                return `<span class="dep-chip ${isNext ? 'next' : ''}">${t}${isNext ? ' · Next' : ''}</span>`;
+                return `<span class="dep-chip ${isNext ? 'next' : ''}">${t}${isNext ? this.tr('nextDepTag') : ''}</span>`;
               }).join('')}
             </div>
           ` : ''}
 
           ${st.stops.length > 0 ? `
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-              <div class="meta-label-caps" style="margin:0;">Full stop timeline (${st.stops.length})</div>
-              ${st.otherStops.length > 0 && st.otherDest ? `<button class="route-banner-clear" id="btn-bus-other-dir" style="font-size:11px;">Towards ${st.otherDest}</button>` : ''}
+              <div class="meta-label-caps" style="margin:0;">${this.tr('fullStopTimeline', { count: st.stops.length })}</div>
+              ${st.otherStops.length > 0 && st.otherDest ? `<button class="route-banner-clear" id="btn-bus-other-dir" style="font-size:11px;">${this.tr('towards', { dest: st.otherDest })}</button>` : ''}
             </div>
             <div class="stop-timeline" id="bus-stop-timeline">
               ${st.stops.map((s, idx) => `
@@ -1083,7 +1263,8 @@ class BussinApp {
       document.getElementById('btn-bus-follow')?.addEventListener('click', () => {
         this.isFollowingBus = !this.isFollowingBus;
         this.map.setFollowingBus(this.isFollowingBus);
-        setText('btn-bus-follow', this.isFollowingBus ? 'Stop following' : 'Follow bus');
+        setText('btn-bus-follow', this.isFollowingBus ? this.tr('stopFollowing') : this.tr('followBus'));
+        this.reportViewportToBackend(true);
       });
 
       document.getElementById('btn-bus-show-all')?.addEventListener('click', () => {
@@ -1164,195 +1345,603 @@ class BussinApp {
   }
 
   renderDirectionsView(container) {
-    const defaultTime = getCurrentIstHm();
     container.innerHTML = `
-      <div class="section-label">Plan Journey</div>
-      <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;">
-        <div class="search-input-wrap" style="position:relative;">
-          <input type="text" id="dir-from-input" class="search-input" placeholder="From stop (e.g. HSR Layout)" autocomplete="off" />
-          <input type="hidden" id="dir-from-id" />
-          <div class="autocomplete-list" id="dir-from-ac" style="display:none; position:relative; margin-top:4px;"></div>
-        </div>
-        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-          <button class="drawer-close-btn" id="btn-swap-stops" title="Swap stops">${ICONS.swap}</button>
-          <div style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-secondary);">
-            <label for="dir-time-input">Depart (IST):</label>
-            <input type="time" id="dir-time-input" value="${defaultTime}" style="padding:3px 6px; border:1px solid var(--border-subtle); border-radius:6px; background:var(--surface-base); color:var(--text-primary); font-size:12px;" />
+      <div class="section-label">${this.tr('planJourneyTitle')}</div>
+      <div id="dir-form-wrap" style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;">
+        <div class="search-box dir-field" id="dir-from-field">
+          <div class="search-input-wrap">
+            <input type="text" id="dir-from-input" class="search-input" placeholder="${this.tr('fromStopPlaceholder')}" autocomplete="off" />
+            <button type="button" class="search-clear-btn" id="dir-from-clear" title="${this.tr('clearSearch')}" aria-label="${this.tr('clearSearch')}">${ICONS.close}</button>
           </div>
+          <input type="hidden" id="dir-from-id" />
+          <div class="autocomplete-list dir-ac-list" id="dir-from-ac" role="listbox"></div>
         </div>
-        <div class="search-input-wrap" style="position:relative;">
-          <input type="text" id="dir-to-input" class="search-input" placeholder="To stop (e.g. Jain University)" autocomplete="off" />
+        <div style="display:flex; justify-content:flex-start; align-items:center;">
+          <button type="button" class="drawer-close-btn" id="btn-swap-stops" title="${this.tr('swapStops')}" aria-label="${this.tr('swapStops')}">${ICONS.swap}</button>
+        </div>
+        <div class="search-box dir-field" id="dir-to-field">
+          <div class="search-input-wrap">
+            <input type="text" id="dir-to-input" class="search-input" placeholder="${this.tr('toStopPlaceholder')}" autocomplete="off" />
+            <button type="button" class="search-clear-btn" id="dir-to-clear" title="${this.tr('clearSearch')}" aria-label="${this.tr('clearSearch')}">${ICONS.close}</button>
+          </div>
           <input type="hidden" id="dir-to-id" />
-          <div class="autocomplete-list" id="dir-to-ac" style="display:none; position:relative; margin-top:4px;"></div>
+          <div class="autocomplete-list dir-ac-list" id="dir-to-ac" role="listbox"></div>
         </div>
-        <button class="btn-primary" id="btn-find-directions">Find journey options</button>
+        <button type="button" class="btn-primary" id="btn-find-directions">${this.tr('findJourneyOptions')}</button>
       </div>
       <div id="directions-results"></div>
     `;
 
-    const bindStopAc = (inputId, hiddenId, acId) => {
+    const closeAc = (fieldId, acId) => {
+      const f = document.getElementById(fieldId);
+      const a = document.getElementById(acId);
+      if (a) a.style.display = 'none';
+      if (f) f.classList.remove('ac-open');
+    };
+
+    const bindStopAc = (fieldId, inputId, hiddenId, acId, clearId) => {
+      const field = document.getElementById(fieldId);
       const inp = document.getElementById(inputId);
       const hid = document.getElementById(hiddenId);
       const ac = document.getElementById(acId);
+      const clr = document.getElementById(clearId);
       let timer = null;
+      let reqSeq = 0;
+
+      const selectStopItem = (item) => {
+        inp.value = item.dataset.name;
+        hid.value = item.dataset.id;
+        if (clr) clr.classList.add('visible');
+        closeAc(fieldId, acId);
+      };
+
+      if (clr) {
+        clr.addEventListener('click', () => {
+          inp.value = '';
+          hid.value = '';
+          clr.classList.remove('visible');
+          closeAc(fieldId, acId);
+          inp.focus();
+        });
+      }
+
       inp.addEventListener('input', () => {
         hid.value = '';
         const val = inp.value.trim();
+        if (clr) clr.classList.toggle('visible', val.length > 0);
         clearTimeout(timer);
-        if (!val) { ac.style.display = 'none'; return; }
+        if (!val) {
+          closeAc(fieldId, acId);
+          return;
+        }
+        const mySeq = ++reqSeq;
         timer = setTimeout(async () => {
           const stops = await api.searchStops(val);
-          if (!stops.length) {
-            ac.innerHTML = `<div style="padding:8px 10px; font-size:12px; color:var(--text-muted);">No matching stops</div>`;
+          if (mySeq !== reqSeq || inp.value.trim() !== val) return;
+          if (api.lastSearchError) {
+            ac.innerHTML = `<div style="padding:10px 12px; font-size:12px; color:var(--text-muted);">${this.tr('stopSearchError')}</div>`;
+            field.classList.add('ac-open');
             ac.style.display = 'block';
             return;
           }
-          ac.innerHTML = stops.slice(0, 8).map(s => `
-            <div class="ac-item" data-id="${s.id}" data-name="${s.name}" style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-              <span style="font-size:13px; font-weight:500;">${s.name}</span>
-              <span style="font-size:11px; color:var(--text-muted); white-space:nowrap;">${s.hint || 'BMTC Stop'}</span>
+          if (!stops.length) {
+            ac.innerHTML = `<div style="padding:10px 12px; font-size:12px; color:var(--text-muted);">${this.tr('noMatchingStops')}</div>`;
+            field.classList.add('ac-open');
+            ac.style.display = 'block';
+            return;
+          }
+          ac.innerHTML = stops.slice(0, 10).map(s => `
+            <div class="ac-item" role="option" data-id="${s.id}" data-name="${s.name}">
+              <span class="ac-item-name">${s.name}</span>
+              <span class="ac-item-hint">${s.hint || this.tr('bmtcStop')}</span>
             </div>
           `).join('');
+          field.classList.add('ac-open');
           ac.style.display = 'block';
           ac.querySelectorAll('.ac-item').forEach(item => {
-            item.addEventListener('click', () => {
-              inp.value = item.dataset.name;
-              hid.value = item.dataset.id;
-              ac.style.display = 'none';
-            });
+            item.addEventListener('mousedown', (ev) => ev.preventDefault());
+            item.addEventListener('click', () => selectStopItem(item));
           });
         }, 150);
       });
+
+      inp.addEventListener('keydown', (e) => {
+        const isOpen = ac && ac.style.display !== 'none';
+        const items = isOpen ? Array.from(ac.querySelectorAll('.ac-item')) : [];
+        if (e.key === 'ArrowDown' && items.length) {
+          e.preventDefault();
+          let idx = items.findIndex(el => el.classList.contains('active'));
+          idx = (idx + 1) % items.length;
+          items.forEach((el, i) => el.classList.toggle('active', i === idx));
+          items[idx].scrollIntoView({ block: 'nearest' });
+        } else if (e.key === 'ArrowUp' && items.length) {
+          e.preventDefault();
+          let idx = items.findIndex(el => el.classList.contains('active'));
+          idx = idx <= 0 ? items.length - 1 : idx - 1;
+          items.forEach((el, i) => el.classList.toggle('active', i === idx));
+          items[idx].scrollIntoView({ block: 'nearest' });
+        } else if (e.key === 'Enter') {
+          if (isOpen && items.length) {
+            e.preventDefault();
+            const target = items.find(el => el.classList.contains('active')) || items[0];
+            if (target) selectStopItem(target);
+          } else if (document.getElementById('dir-from-id')?.value && document.getElementById('dir-to-id')?.value) {
+            e.preventDefault();
+            document.getElementById('btn-find-directions')?.click();
+          }
+        } else if (e.key === 'Escape' && isOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeAc(fieldId, acId);
+        }
+      });
     };
-    bindStopAc('dir-from-input', 'dir-from-id', 'dir-from-ac');
-    bindStopAc('dir-to-input', 'dir-to-id', 'dir-to-ac');
+
+    bindStopAc('dir-from-field', 'dir-from-input', 'dir-from-id', 'dir-from-ac', 'dir-from-clear');
+    bindStopAc('dir-to-field', 'dir-to-input', 'dir-to-id', 'dir-to-ac', 'dir-to-clear');
+
+    if (this._dirOutsideHandler) {
+      document.removeEventListener('mousedown', this._dirOutsideHandler);
+    }
+    this._dirOutsideHandler = (ev) => {
+      const ff = document.getElementById('dir-from-field');
+      const tf = document.getElementById('dir-to-field');
+      if (ff && !ff.contains(ev.target)) closeAc('dir-from-field', 'dir-from-ac');
+      if (tf && !tf.contains(ev.target)) closeAc('dir-to-field', 'dir-to-ac');
+    };
+    document.addEventListener('mousedown', this._dirOutsideHandler);
 
     document.getElementById('btn-swap-stops').addEventListener('click', () => {
       const fIn = document.getElementById('dir-from-input');
       const tIn = document.getElementById('dir-to-input');
       const fId = document.getElementById('dir-from-id');
       const tId = document.getElementById('dir-to-id');
+      const fClr = document.getElementById('dir-from-clear');
+      const tClr = document.getElementById('dir-to-clear');
       [fIn.value, tIn.value] = [tIn.value, fIn.value];
       [fId.value, tId.value] = [tId.value, fId.value];
+      if (fClr) fClr.classList.toggle('visible', fIn.value.trim().length > 0);
+      if (tClr) tClr.classList.toggle('visible', tIn.value.trim().length > 0);
+      closeAc('dir-from-field', 'dir-from-ac');
+      closeAc('dir-to-field', 'dir-to-ac');
     });
 
-    document.getElementById('btn-find-directions').addEventListener('click', async () => {
-      const fVal = document.getElementById('dir-from-input').value.trim();
-      const tVal = document.getElementById('dir-to-input').value.trim();
+    const planBtn = document.getElementById('btn-find-directions');
+    planBtn.addEventListener('click', async () => {
+      closeAc('dir-from-field', 'dir-from-ac');
+      closeAc('dir-to-field', 'dir-to-ac');
+      const fIn = document.getElementById('dir-from-input');
+      const tIn = document.getElementById('dir-to-input');
+      const fVal = fIn.value.trim();
+      const tVal = tIn.value.trim();
       const fId = document.getElementById('dir-from-id');
       const tId = document.getElementById('dir-to-id');
-      const depTime = document.getElementById('dir-time-input')?.value || '';
+      const depTime = '';
       const results = document.getElementById('directions-results');
+
       if (!fVal || !tVal) {
-        results.innerHTML = `<div style="color:var(--status-cached); font-size:13px;">Enter both origin and destination stops.</div>`;
+        results.innerHTML = `<div style="color:var(--status-cached); font-size:13px;">${this.tr('enterBothStops')}</div>`;
         return;
       }
-      results.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">Planning journey...</div>`;
-      if (!fId.value) {
-        const s = await api.searchStops(fVal);
-        if (s.length) { fId.value = s[0].id; document.getElementById('dir-from-input').value = s[0].name; }
-      }
-      if (!tId.value) {
-        const s = await api.searchStops(tVal);
-        if (s.length) { tId.value = s[0].id; document.getElementById('dir-to-input').value = s[0].name; }
-      }
-      if (!fId.value || !tId.value) {
-        results.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">Stops not found. Select from the dropdown.</div>`;
-        return;
-      }
-      const res = await api.getDirections(fId.value, tId.value, depTime);
-      if (res.error) {
-        results.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">${res.error}</div>`;
-        return;
-      }
-      if (res.options?.length > 0) {
-        results.innerHTML = `<div style="font-size:11px; color:var(--text-muted); margin-bottom:6px;">Departing ${res.depTime || depTime} IST</div>` + res.options.map((opt, oi) => `
-          <div class="card-item" style="margin-bottom:10px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-              <span style="font-weight:700; font-size:14px;">Option ${oi + 1} &middot; ${opt.totalMin} min</span>
-              <span style="font-size:12px; color:var(--text-secondary);">Arr ${opt.arrTime} IST &middot; ${opt.transfers === 0 ? 'Direct' : `${opt.transfers} transfer${opt.transfers > 1 ? 's' : ''}`}${opt.walkM > 0 ? ` &middot; ${opt.walkM} m walk` : ''}</span>
+
+      planBtn.disabled = true;
+      planBtn.style.opacity = '0.65';
+      results.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">${this.tr('planningJourney')}</div>`;
+
+      try {
+        const resolveStop = async (val, inputEl, hiddenEl) => {
+          if (hiddenEl.value) return;
+          const stops = await api.searchStops(val);
+          if (stops.length) {
+            const exact = stops.find(s => String(s.name || '').trim().toLowerCase() === val.toLowerCase()) || stops[0];
+            hiddenEl.value = exact.id;
+            inputEl.value = exact.name;
+          }
+        };
+        await Promise.all([
+          resolveStop(fVal, fIn, fId),
+          resolveStop(tVal, tIn, tId),
+        ]);
+
+        if (!fId.value || !tId.value) {
+          results.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">${this.tr('stopsNotFoundDropdown')}</div>`;
+          return;
+        }
+        if (String(fId.value) === String(tId.value)) {
+          results.innerHTML = `<div style="color:var(--status-cached); font-size:13px;">${this.tr('sameOriginDest')}</div>`;
+          return;
+        }
+
+        const res = await api.getDirections(fId.value, tId.value, depTime);
+        if (res.errorCode || res.error) {
+          const msg = res.errorCode ? this.getFriendlyErrorMsg(res.errorCode) : this.tr('err_http_400');
+          results.innerHTML = `<div style="color:var(--status-offline); font-size:13px;">${escapeHtml(msg)} <button type="button" class="route-banner-clear" id="btn-retry-dir" style="margin-left:6px;">${this.tr('retryBtn')}</button></div>`;
+          document.getElementById('btn-retry-dir')?.addEventListener('click', () => planBtn.click());
+          return;
+        }
+
+        if (Array.isArray(res.options) && res.options.length > 0) {
+          results.innerHTML = res.options.map((opt, oi) => {
+            const transferText = opt.transfers === 0
+              ? this.tr('directLabel')
+              : (opt.transfers === 1 ? this.tr('transferSingular') : this.tr('transferPlural', { n: opt.transfers }));
+            const headerTitle = Number.isFinite(opt.totalMin)
+              ? this.tr('optionNMin', { n: oi + 1, min: opt.totalMin })
+              : `${this.tr('optionLabel', { n: oi + 1 })} &middot; ${this.tr('stopsAwayLabel', { n: opt.totalStops })}`;
+            const headerMeta = `${transferText}${opt.totalDistKm ? ` &middot; ${opt.totalDistKm} km` : ''}`;
+            return `
+            <div class="card-item" style="margin-bottom:10px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; gap:8px;">
+                <span style="font-weight:700; font-size:14px;">${headerTitle}</span>
+                <span style="font-size:12px; color:var(--text-secondary);">${headerMeta}</span>
+              </div>
+              ${opt.legs.map((leg, li) => `
+                ${li > 0 ? `<div style="font-size:11px; color:var(--text-muted); margin:4px 0 2px 4px;">${this.tr('interchangeBadge')}: ${escapeHtml(leg.boardStopName)}</div>` : ''}
+                <div class="dir-leg-row" data-route-id="${leg.routeId}" data-dir="${leg.direction}" style="padding:6px 8px; margin-top:4px; border-radius:8px; background:var(--surface-base); cursor:pointer;">
+                  <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                    <span class="route-badge">${escapeHtml(leg.routeNo)}</span>
+                    <span class="tabular-nums" style="font-size:11px; color:var(--text-muted); font-weight:600;">
+                      ${escapeHtml(leg.direction)} &middot; ${escapeHtml(leg.serviceCategory === 'express' ? 'Express' : (leg.serviceCategory === 'ac' ? 'AC' : 'Standard'))}
+                    </span>
+                  </div>
+                  <div style="font-size:12px; color:var(--text-primary); margin-top:3px;">${escapeHtml(leg.boardStopName)} &rarr; ${escapeHtml(leg.alightStopName)}</div>
+                  <div style="font-size:11px; color:var(--text-muted);">${this.tr('stopsAwayLabel', { n: leg.stopsCount })} &middot; ${leg.distKm} km</div>
+                </div>
+              `).join('')}
             </div>
-            ${opt.legs.map((leg, li) => `
-              ${li > 0 ? `<div style="font-size:11px; color:var(--text-muted); margin:4px 0 2px 4px;">Transfer &middot; wait ~${leg.waitMin ?? 10} min</div>` : ''}
-              <div class="dir-leg-row" data-route-id="${leg.routeId}" data-dir="${leg.direction}" style="padding:6px 8px; margin-top:4px; border-radius:8px; background:var(--surface-base); cursor:pointer;">
-                <div style="display:flex; justify-content:space-between; align-items:center;">
-                  <span class="route-badge">${leg.routeNo}</span>
-                  <span class="tabular-nums" style="font-size:11px; color:${leg.scheduleType === 'live' ? 'var(--speed-healthy)' : 'var(--text-muted)'}; font-weight:600;">
-                    ${leg.scheduleType === 'live' ? `live (${leg.liveBus?.plate || ''})` : leg.scheduleType} &middot; ${leg.depTime} &rarr; ${leg.arrTime}
+          `;
+          }).join('');
+          results.querySelectorAll('.dir-leg-row').forEach(row => {
+            row.addEventListener('click', () => {
+              this.routeDirection = row.dataset.dir || 'UP';
+              this.selectRouteById(row.dataset.routeId);
+            });
+          });
+          return;
+        }
+
+        const directList = Array.isArray(res.directRoutes) && res.directRoutes.length > 0
+          ? res.directRoutes
+          : (Array.isArray(res.routes) ? res.routes : []);
+
+        if (directList.length === 0) {
+          results.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">${this.tr('noBusRoutesFound')}</div>`;
+          return;
+        }
+
+        const fromName = fIn.value.trim();
+        const toName = tIn.value.trim();
+        const fareInfo = await api.getFare(fId.value, tId.value, directList[0]?.routeNo || '');
+        const liveByRouteId = new Map();
+        const liveMax = this.lastBackendCounts?.liveMaxAgeSec || 120;
+        for (const b of this.currentBuses) {
+          if ((b[10] || 0) <= liveMax && b[14]) {
+            liveByRouteId.set(Number(b[14]), (liveByRouteId.get(Number(b[14])) || 0) + 1);
+          }
+        }
+
+        results.innerHTML = `<div style="font-size:11px; color:var(--text-muted); margin-bottom:6px;">${this.tr('directRoutesSummary', { count: directList.length })}</div>` +
+          directList.map(r => {
+            const liveN = r.activeBusesCount ?? (liveByRouteId.get(Number(r.routeId)) || 0);
+            const stopsVal = r.stopsAway ?? r.stopCount ?? '--';
+            const distKm = r.distanceKm ?? fareInfo?.distanceKm;
+            const fare = r.estimatedFare ?? fareInfo?.estimatedFareInr;
+            return `
+              <div class="card-item dir-route-card" data-route-id="${r.routeId}">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px;">
+                  <span class="route-badge">${r.routeNo || 'BMTC'}</span>
+                  <span class="tabular-nums" style="font-size:12px; font-weight:700; color:var(--text-primary);">
+                    ${fare ? `≈ ₹${fare}` : this.tr('directLabel')}
                   </span>
                 </div>
-                <div style="font-size:12px; color:var(--text-primary); margin-top:3px;">${leg.boardStopName} &rarr; ${leg.alightStopName}</div>
-                <div style="font-size:11px; color:var(--text-muted);">Wait ${leg.waitMin ?? 0} min &middot; Ride ${leg.rideMin ?? 0} min &middot; ${leg.stopsCount} stops &middot; ${leg.distKm} km</div>
+                <div style="font-size:12px; color:var(--text-primary); margin-bottom:2px; word-break:break-word;">${this.tr('boardingAlighting', { from: fromName, to: toName })}</div>
+                <div style="font-size:11.5px; color:var(--text-secondary);">
+                  ${this.tr('directLabel')} &middot; ${this.tr('stopsAwayLabel', { n: stopsVal })}${distKm ? ` &middot; ${distKm} km` : ''}${liveN > 0 ? ` &middot; <span style="color:var(--speed-healthy); font-weight:600;">${this.tr('busesLiveCount', { count: liveN })}</span>` : ''}
+                </div>
               </div>
-            `).join('')}
-          </div>
-        `).join('');
-        results.querySelectorAll('.dir-leg-row').forEach(row => {
-          row.addEventListener('click', () => {
-            this.routeDirection = row.dataset.dir || 'UP';
-            this.selectRouteById(row.dataset.routeId);
-          });
+            `;
+          }).join('');
+
+        results.querySelectorAll('.dir-route-card').forEach(c => {
+          c.addEventListener('click', () => this.selectRouteById(c.dataset.routeId));
         });
-        return;
+      } catch {
+        results.innerHTML = `<div style="color:var(--status-offline); font-size:13px;">${this.tr('journeyError')}</div>`;
+      } finally {
+        planBtn.disabled = false;
+        planBtn.style.opacity = '';
       }
-      if (!res.routes?.length) {
-        results.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">No bus routes found between these stops within 2 transfers.</div>`;
-        return;
-      }
-      results.innerHTML = res.routes.map(r => `
-        <div class="card-item dir-route-card" data-route-id="${r.routeId}">
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-            <span class="route-badge">${r.routeNo}</span>
-            <span class="tabular-nums" style="font-weight:700;">${r.isOfficialFare ? `₹${r.estimatedFare}` : `≈ ₹${r.estimatedFare}`}</span>
+    });
+  }
+
+  async renderFareView(container) {
+    container.innerHTML = `
+      <div class="section-label">${this.tr('fareCalcTitle')}</div>
+      <div id="fare-form-wrap" style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;">
+        <div class="search-box dir-field" id="fare-from-field">
+          <div class="search-input-wrap">
+            <input type="text" id="fare-from-input" class="search-input" placeholder="${this.tr('fromStopPlaceholder')}" autocomplete="off" />
+            <button type="button" class="search-clear-btn" id="fare-from-clear" title="${this.tr('clearSearch')}" aria-label="${this.tr('clearSearch')}">${ICONS.close}</button>
           </div>
-          <div style="font-size:12px; color:var(--text-secondary);">${r.stopCount} stops &middot; ${r.distanceKm} km &middot; ~${r.estimatedDurationMin} min &middot; ${r.activeBusesCount} live</div>
+          <input type="hidden" id="fare-from-id" />
+          <div class="autocomplete-list dir-ac-list" id="fare-from-ac" role="listbox"></div>
         </div>
-      `).join('');
-      results.querySelectorAll('.dir-route-card').forEach(c => {
-        c.addEventListener('click', () => this.selectRouteById(c.dataset.routeId));
+        <div class="search-box dir-field" id="fare-to-field">
+          <div class="search-input-wrap">
+            <input type="text" id="fare-to-input" class="search-input" placeholder="${this.tr('toStopPlaceholder')}" autocomplete="off" />
+            <button type="button" class="search-clear-btn" id="fare-to-clear" title="${this.tr('clearSearch')}" aria-label="${this.tr('clearSearch')}">${ICONS.close}</button>
+          </div>
+          <input type="hidden" id="fare-to-id" />
+          <div class="autocomplete-list dir-ac-list" id="fare-to-ac" role="listbox"></div>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--text-secondary);">
+          <label for="fare-service-select">${this.tr('fareServiceLabel')}</label>
+          <select id="fare-service-select" style="padding:8px 10px; border:1px solid var(--border-subtle); border-radius:8px; background:var(--bg-input); color:var(--text-primary); font-size:13px;">
+            <option value="">${this.tr('fareOrdinary')}</option>
+            <option value="V-">${this.tr('fareAc')}</option>
+          </select>
+        </div>
+        <button type="button" class="btn-primary" id="btn-calc-fare">${this.tr('calculateFare')}</button>
+      </div>
+      <div id="fare-results"></div>
+    `;
+
+    const closeAc = (fieldId, acId) => {
+      const f = document.getElementById(fieldId);
+      const a = document.getElementById(acId);
+      if (a) a.style.display = 'none';
+      if (f) f.classList.remove('ac-open');
+    };
+
+    const bindStop = (fieldId, inputId, hiddenId, acId, clearId) => {
+      const field = document.getElementById(fieldId);
+      const inp = document.getElementById(inputId);
+      const hid = document.getElementById(hiddenId);
+      const ac = document.getElementById(acId);
+      const clr = document.getElementById(clearId);
+      let timer = null;
+      let seq = 0;
+
+      const pick = (item) => {
+        inp.value = item.dataset.name;
+        hid.value = item.dataset.id;
+        if (clr) clr.classList.add('visible');
+        closeAc(fieldId, acId);
+      };
+
+      if (clr) {
+        clr.addEventListener('click', () => {
+          inp.value = '';
+          hid.value = '';
+          clr.classList.remove('visible');
+          closeAc(fieldId, acId);
+          inp.focus();
+        });
+      }
+
+      inp.addEventListener('input', () => {
+        hid.value = '';
+        const val = inp.value.trim();
+        if (clr) clr.classList.toggle('visible', val.length > 0);
+        clearTimeout(timer);
+        if (!val) { closeAc(fieldId, acId); return; }
+        const mySeq = ++seq;
+        timer = setTimeout(async () => {
+          const stops = await api.searchStops(val);
+          if (mySeq !== seq || inp.value.trim() !== val) return;
+          if (!stops.length) {
+            ac.innerHTML = `<div style="padding:10px 12px; font-size:12px; color:var(--text-muted);">${this.tr('noMatchingStops')}</div>`;
+            field.classList.add('ac-open');
+            ac.style.display = 'block';
+            return;
+          }
+          ac.innerHTML = stops.slice(0, 8).map(s => `
+            <div class="ac-item" role="option" data-id="${s.id}" data-name="${s.name}">
+              <span class="ac-item-name">${s.name}</span>
+              <span class="ac-item-hint">${s.hint || this.tr('bmtcStop')}</span>
+            </div>
+          `).join('');
+          field.classList.add('ac-open');
+          ac.style.display = 'block';
+          ac.querySelectorAll('.ac-item').forEach(it => {
+            it.addEventListener('mousedown', (ev) => ev.preventDefault());
+            it.addEventListener('click', () => pick(it));
+          });
+        }, 150);
       });
+    };
+
+    bindStop('fare-from-field', 'fare-from-input', 'fare-from-id', 'fare-from-ac', 'fare-from-clear');
+    bindStop('fare-to-field', 'fare-to-input', 'fare-to-id', 'fare-to-ac', 'fare-to-clear');
+
+    document.getElementById('btn-calc-fare').addEventListener('click', async () => {
+      closeAc('fare-from-field', 'fare-from-ac');
+      closeAc('fare-to-field', 'fare-to-ac');
+      const fIn = document.getElementById('fare-from-input');
+      const tIn = document.getElementById('fare-to-input');
+      const fId = document.getElementById('fare-from-id');
+      const tId = document.getElementById('fare-to-id');
+      const svcPrefix = document.getElementById('fare-service-select')?.value || '';
+      const out = document.getElementById('fare-results');
+
+      if (!fIn.value.trim() || !tIn.value.trim()) {
+        out.innerHTML = `<div style="color:var(--status-cached); font-size:13px;">${this.tr('enterBothStops')}</div>`;
+        return;
+      }
+      out.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">${this.tr('calculatingFare')}</div>`;
+
+      try {
+        if (!fId.value) {
+          const s = await api.searchStops(fIn.value.trim());
+          if (s.length) { fId.value = s[0].id; fIn.value = s[0].name; }
+        }
+        if (!tId.value) {
+          const s = await api.searchStops(tIn.value.trim());
+          if (s.length) { tId.value = s[0].id; tIn.value = s[0].name; }
+        }
+        if (!fId.value || !tId.value) {
+          out.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">${this.tr('stopsNotFoundDropdown')}</div>`;
+          return;
+        }
+        if (String(fId.value) === String(tId.value)) {
+          out.innerHTML = `<div style="color:var(--status-cached); font-size:13px;">${this.tr('sameOriginDest')}</div>`;
+          return;
+        }
+
+        const [fareRes, dirRes] = await Promise.all([
+          api.getFare(fId.value, tId.value, svcPrefix),
+          api.getDirections(fId.value, tId.value),
+        ]);
+        if (!fareRes || fareRes.errorCode || fareRes.error) {
+          const msg = fareRes?.errorCode ? this.getFriendlyErrorMsg(fareRes.errorCode) : this.tr('fareUnavailable');
+          out.innerHTML = `<div style="color:var(--text-muted); font-size:13px;">${escapeHtml(msg)} <button type="button" class="route-banner-clear" id="btn-retry-fare" style="margin-left:6px;">${this.tr('retryBtn')}</button></div>`;
+          document.getElementById('btn-retry-fare')?.addEventListener('click', () => document.getElementById('btn-calc-fare')?.click());
+          return;
+        }
+        const directRoutes = Array.isArray(dirRes?.directRoutes) ? dirRes.directRoutes : [];
+        const range = fareRes.officialRangeInr;
+        const rangeText = range
+          ? (range.min != null ? `₹${range.min} – ₹${range.max}` : `Up to ₹${range.max}`)
+          : this.tr('fareUnavailable');
+        const fareHeadline = fareRes.fareAvailable && Number.isFinite(fareRes.estimatedFareInr)
+          ? `₹${fareRes.estimatedFareInr}`
+          : rangeText;
+        out.innerHTML = `
+          <div class="card-item" style="margin-bottom:8px;">
+            <div class="meta-label-caps">${fareRes.fareAvailable ? this.tr('fareEstimatedLabel') : this.tr('fareOfficialRangeLabel')}</div>
+            <div style="display:flex; justify-content:space-between; align-items:baseline; margin:4px 0 6px;">
+              <span class="tabular-nums" style="font-size:20px; font-weight:800; color:var(--text-primary);">${escapeHtml(fareHeadline)}</span>
+              <span style="font-size:12px; color:var(--text-secondary);">${this.tr('fareDistanceLabel')}: ${fareRes.distanceKm} km</span>
+            </div>
+            <div style="font-size:12px; color:var(--text-secondary); margin-bottom:6px;">${svcPrefix === 'V-' ? this.tr('fareAc') : this.tr('fareOrdinary')}</div>
+            ${directRoutes.length > 0 ? `
+              <div style="font-size:11.5px; color:var(--text-muted); margin-bottom:4px;">${this.tr('fareDirectRoutesFound')}</div>
+              <div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+                ${directRoutes.slice(0, 6).map(r => `<span class="route-badge">${escapeHtml(r.routeNo)}</span>`).join('')}
+              </div>
+            ` : ''}
+            <div style="font-size:11px; color:var(--text-muted); line-height:1.4; margin-bottom:4px;">
+              ${escapeHtml(fareRes.source || '')}${fareRes.effectiveDate ? ` (${escapeHtml(fareRes.effectiveDate)})` : ''}
+            </div>
+            <div style="font-size:11px; color:var(--text-muted); line-height:1.4;">${escapeHtml(fareRes.reason || this.tr('fareUnverifiedNote'))}</div>
+          </div>
+        `;
+      } catch {
+        out.innerHTML = `<div style="color:var(--status-offline); font-size:13px;">${this.tr('fareUnavailable')}</div>`;
+      }
     });
   }
 
   async performSearch(query) {
-    const q = query.trim().toUpperCase();
+    const q = query.trim();
+    const normQ = normalizeRouteToken(q);
     const dd = document.getElementById('drawer-autocomplete');
+    const searchBox = document.getElementById('drawer-search-box');
     if (!dd) return;
+    if (searchBox) searchBox.classList.add('ac-open');
     dd.style.display = 'block';
-    dd.innerHTML = `<div style="padding:10px; font-size:12px; color:var(--text-muted);">Searching...</div>`;
+    dd.innerHTML = `<div style="padding:10px 12px; font-size:12px; color:var(--text-muted);">${this.tr('searching')}</div>`;
 
-    const [routes, stops] = await Promise.all([api.searchRoutes(q), api.searchStops(q)]);
+    const scope = this.searchScope || 'all';
+    const wantRoutes = scope === 'all' || scope === 'routes';
+    const wantStops = scope === 'all' || scope === 'stops';
+    const wantBuses = scope === 'all' || scope === 'buses';
+
+    const extraExpQueries = wantRoutes ? expandExpressSearchQueries(q) : [];
+    const [baseRoutes, stops, ...extraRouteSets] = await Promise.all([
+      wantRoutes ? api.searchRoutes(q) : Promise.resolve([]),
+      wantStops ? api.searchStops(q) : Promise.resolve([]),
+      ...extraExpQueries.map(eq => api.searchRoutes(eq)),
+    ]);
+    let routes = rankAndFilterRouteResults([...baseRoutes, ...extraRouteSets.flat()], q);
+    const searchErr = api.lastSearchError;
+
+    let usedPrefixFallback = false;
+    if (wantRoutes && routes.length === 0 && !searchErr && !isExpressQuery(q)) {
+      const prefix = extractRoutePrefix(q);
+      if (prefix) {
+        const prefixRoutes = await api.searchRoutes(prefix);
+        if (prefixRoutes.length > 0) {
+          routes = rankAndFilterRouteResults(prefixRoutes, q);
+          usedPrefixFallback = true;
+        }
+      }
+    }
+
+    const liveCounts = countLiveBusesByRoute(this.currentBuses, this.lastBackendCounts?.liveMaxAgeSec || 120);
+    const matchedBuses = wantBuses ? findMatchingLiveBuses(this.currentBuses, q, scope, 6) : [];
+
     let html = '';
-    for (const r of routes.slice(0, 6)) {
+    if (usedPrefixFallback && routes.length > 0) {
+      html += `<div style="padding:8px 12px; font-size:11px; color:var(--status-cached); border-bottom:1px solid var(--border-subtle);">${escapeHtml(this.tr('noExactRoutePrefixHint', { query: q.toUpperCase() }))}</div>`;
+    }
+    for (const r of routes.slice(0, 8)) {
+      const pid = Number(r.routeParentId || 0);
+      const liveN = (pid > 0 ? liveCounts.byParentId.get(pid) : 0) || liveCounts.byNormRoute.get(normalizeRouteToken(r.routeNo)) || 0;
+      const svcLabel = getRouteServiceLabel(r.routeNo);
+      const liveBadge = liveN > 0
+        ? `<span style="color:var(--speed-healthy); font-weight:600;">${escapeHtml(this.tr('routeLiveTag', { count: liveN }))}</span>`
+        : `<span>${escapeHtml(this.tr('routeNoLiveTag'))}</span>`;
       html += `
-        <div class="ac-item" data-type="route" data-id="${r.routeParentId}" data-no="${r.routeNo}" data-name="${r.routeName || ''}">
-          <span class="route-badge">${r.routeNo}</span>
-          <span style="font-size:12px; color:var(--text-secondary); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:190px;">${r.routeName || ''}</span>
+        <div class="ac-item" role="option" data-type="route" data-id="${escapeHtml(r.routeParentId)}" data-no="${escapeHtml(r.routeNo)}" data-name="${escapeHtml(r.routeName || '')}">
+          <span class="route-badge" style="flex-shrink:0;">${escapeHtml(r.routeNo)}</span>
+          <span class="ac-item-name" style="color:var(--text-secondary); font-size:12px;">${escapeHtml(r.routeName || svcLabel)}</span>
+          <span class="ac-item-hint">${escapeHtml(svcLabel)} &middot; ${liveBadge}</span>
         </div>
       `;
     }
     for (const s of stops.slice(0, 5)) {
       html += `
-        <div class="ac-item" data-type="stop" data-id="${s.id}" data-lat="${s.lat}" data-lng="${s.lng}" data-name="${s.name}">
-          <span style="font-size:13px; font-weight:500;">${s.name}</span>
-          <span style="font-size:11px; color:var(--text-muted);">${s.hint || 'Stop'}</span>
+        <div class="ac-item" role="option" data-type="stop" data-id="${escapeHtml(s.id)}" data-lat="${escapeHtml(s.lat)}" data-lng="${escapeHtml(s.lng)}" data-name="${escapeHtml(s.name)}">
+          <span class="ac-item-name">${escapeHtml(s.name)}</span>
+          <span class="ac-item-hint">${escapeHtml(s.hint || this.tr('bmtcStop'))}</span>
         </div>
       `;
     }
-    if (!html) html = `<div style="padding:12px; font-size:12px; color:var(--text-muted);">No matches found</div>`;
+    for (const bus of matchedBuses) {
+      html += `
+        <div class="ac-item" role="option" data-type="bus" data-id="${escapeHtml(bus.id)}" data-plate="${escapeHtml(bus.plate)}" data-no="${escapeHtml(bus.routeNo)}" data-lat="${escapeHtml(bus.lat)}" data-lng="${escapeHtml(bus.lng)}">
+          <span class="ac-item-name">${escapeHtml(bus.plate)} · <span class="route-badge ${escapeHtml(bus.typeClass)}">${escapeHtml(bus.routeNo)}</span></span>
+          <span class="ac-item-hint">${escapeHtml(this.tr('liveBusHint'))}</span>
+        </div>
+      `;
+    }
+    if (!html) {
+      const errMsg = searchErr ? this.getFriendlyErrorMsg(searchErr) : this.tr('noMatches');
+      html = `<div style="padding:12px; font-size:12px; color:var(--text-muted);">${escapeHtml(errMsg)}${searchErr ? ` <button type="button" class="route-banner-clear" id="btn-retry-search" style="margin-left:6px;">${this.tr('retryBtn')}</button>` : ''}</div>`;
+    }
     dd.innerHTML = html;
+    document.getElementById('btn-retry-search')?.addEventListener('click', () => this.performSearch(query));
 
     dd.querySelectorAll('.ac-item').forEach(item => {
+      item.addEventListener('mousedown', (ev) => ev.preventDefault());
       item.addEventListener('click', () => {
         dd.style.display = 'none';
+        if (searchBox) searchBox.classList.remove('ac-open');
         if (item.dataset.type === 'route') {
           this.saveRecentSearch({ type: 'route', id: item.dataset.id, title: item.dataset.no, subtitle: item.dataset.name });
           this.selectRouteById(item.dataset.id);
         } else if (item.dataset.type === 'stop') {
           const lat = parseFloat(item.dataset.lat);
           const lng = parseFloat(item.dataset.lng);
+          this.saveRecentSearch({ type: 'stop', id: item.dataset.id, title: item.dataset.name, subtitle: this.tr('bmtcStop'), lat, lng });
           if (!isNaN(lat) && !isNaN(lng) && this.map?.map) {
             this.map.map.flyTo({ center: [lng, lat], zoom: 16, duration: 700 });
+          }
+          this.handleStopClick({ stopid: Number(item.dataset.id), name: item.dataset.name, lat, lng });
+        } else if (item.dataset.type === 'bus') {
+          const bid = Number(item.dataset.id);
+          this.saveRecentSearch({ type: 'bus', id: bid, title: item.dataset.plate, subtitle: item.dataset.no });
+          const meta = this.map?.activeBusMetadata?.get(bid);
+          if (meta) {
+            this.map.selectBus(bid);
+            this.showBusTelemetry(meta);
+          } else {
+            const lat = parseFloat(item.dataset.lat);
+            const lng = parseFloat(item.dataset.lng);
+            if (!isNaN(lat) && !isNaN(lng) && this.map?.map) {
+              this.map.map.flyTo({ center: [lng, lat], zoom: 16, duration: 700 });
+            }
           }
         }
       });
@@ -1387,8 +1976,10 @@ class BussinApp {
       const bText = document.getElementById('route-banner-text');
       if (banner && bText) {
         const liveCount = data.liveBuses?.length || 0;
-        const missingNote = (!data.points || data.points.length < 2) ? ' (geometry unavailable)' : '';
-        bText.innerHTML = `Showing route <strong>${data.routeNo}</strong> &middot; ${liveCount} buses live${missingNote}`;
+        const missingNote = (!data.points || data.points.length < 2) ? ` ${this.tr('geometryUnavailable')}` : '';
+        bText.innerHTML = liveCount === 0
+          ? `<strong>${data.routeNo}</strong> &middot; ${this.tr('noLiveBusPositionsBanner')}${missingNote}`
+          : `${this.tr('showingRoute')} <strong>${data.routeNo}</strong> &middot; ${this.tr('busesLiveCount', { count: liveCount })}${missingNote}`;
         banner.style.display = 'inline-flex';
       }
       this.openDrawer('routes');
@@ -1406,8 +1997,8 @@ class BussinApp {
 
     container.innerHTML = `
       <div style="margin-bottom:12px;">
-        <div style="font-weight:700; font-size:16px; color:var(--text-primary);">${cluster.clusterLabel || 'Cluster'}</div>
-        <div style="font-size:12px; color:var(--text-secondary);">${members.length} buses grouped at this spot — select one</div>
+        <div style="font-weight:700; font-size:16px; color:var(--text-primary);">${this.tr('busesAtLocation', { count: members.length })}</div>
+        <div style="font-size:12px; color:var(--text-secondary);">${this.tr('tapBusInspect')}</div>
       </div>
       <div>
         ${members.map(m => `
@@ -1416,10 +2007,10 @@ class BussinApp {
               <span class="route-badge ${m.typeClass || 'standard'}">${m.route || 'BMTC'}</span>
               <div>
                 <div style="font-weight:600; font-size:13px; color:var(--text-primary);">${m.plate || m.id}</div>
-                <div style="font-size:11px; color:var(--text-muted);">${m.nextStop ? `Next: ${m.nextStop}` : (m.direction || 'UP')}</div>
+                <div style="font-size:11px; color:var(--text-muted);">${m.nextStop ? this.tr('clusterNext', { stop: m.nextStop }) : (m.direction || 'UP')}</div>
               </div>
             </div>
-            <span class="tabular-nums" style="font-size:12px; color:var(--text-secondary);">${m.speed ? `${m.speed} km/h` : 'stopped'}</span>
+            <span class="tabular-nums" style="font-size:12px; color:var(--text-secondary);">${m.speed ? `${m.speed} km/h` : this.tr('clusterStopped')}</span>
           </div>
         `).join('')}
       </div>
@@ -1450,6 +2041,7 @@ class BussinApp {
     this.selectedCluster = null;
     this.selectedBus = bus;
     this._lastShownBusDir = bus.direction || 'UP';
+    this.reportViewportToBackend(true);
     if (bus.routeParentId) {
       api.getRouteDetails(bus.routeParentId).then(data => {
         if (this.selectedBus?.id === bus.id) {
@@ -1487,10 +2079,10 @@ class BussinApp {
     container.innerHTML = `
       <div id="stop-card-root">
         <div style="margin-bottom:12px;">
-          <div class="meta-label-caps">Bus Stop</div>
+          <div class="meta-label-caps">${this.tr('busStop')}</div>
           <div id="stop-card-name" style="font-weight:700; font-size:16px; color:var(--text-primary);">${stop.name || 'Stop'}</div>
         </div>
-        <div id="stop-arrivals-list" style="font-size:12px; color:var(--text-secondary);">Loading live arrivals...</div>
+        <div id="stop-arrivals-list" style="font-size:12px; color:var(--text-secondary);">${this.tr('loadingArrivals')}</div>
       </div>
     `;
     try {
@@ -1500,7 +2092,7 @@ class BussinApp {
       if (!listEl || this.selectedStop?.stopid !== stop.stopid) return;
       const arrivals = Array.isArray(data?.arrivals) ? data.arrivals : [];
       if (arrivals.length === 0) {
-        listEl.innerHTML = '<div style="padding:12px 0; color:var(--text-muted);">No live buses currently approaching this stop.</div>';
+        listEl.innerHTML = `<div style="padding:12px 0; color:var(--text-muted);">${this.tr('noLiveArrivals')}</div>`;
         return;
       }
       listEl.innerHTML = arrivals.slice(0, 12).map(a => `
@@ -1509,12 +2101,12 @@ class BussinApp {
             <span class="route-badge" style="margin-right:6px;">${a.routeNo || a.route || 'BMTC'}</span>
             <span style="color:var(--text-primary); font-weight:600;">${a.destination || ''}</span>
           </div>
-          <div class="tabular-nums" style="font-weight:700; color:var(--cat-standard);">${a.etaMin != null ? `${a.etaMin} min` : (a.eta || 'Live')}</div>
+          <div class="tabular-nums" style="font-weight:700; color:var(--cat-standard);">${a.etaMin != null ? this.tr('minShort', { m: a.etaMin }) : (a.eta || this.tr('liveBadge'))}</div>
         </div>
       `).join('');
     } catch {
       const listEl = document.getElementById('stop-arrivals-list');
-      if (listEl) listEl.innerText = 'Unable to load arrivals right now.';
+      if (listEl) listEl.innerText = this.tr('unableLoadArrivals');
     }
   }
 
@@ -1557,7 +2149,7 @@ class BussinApp {
           const istDate = new Date(sinceTs + 5.5 * 3600 * 1000);
           const hhmm = `${String(istDate.getUTCHours()).padStart(2, '0')}:${String(istDate.getUTCMinutes()).padStart(2, '0')}`;
           const agoMin = Math.max(1, Math.round((Date.now() - sinceTs) / 60000));
-          outBanner.textContent = `BMTC live data unavailable since ${hhmm} (last update ${agoMin} min ago)`;
+          outBanner.textContent = this.tr('upstreamOutageMsg', { m: agoMin });
           outBanner.style.display = 'block';
         } else if (outBanner) {
           outBanner.style.display = 'none';
@@ -1568,7 +2160,9 @@ class BussinApp {
         this.map.updateBuses(data.buses, this.activeFilter, data.dropped || [], data.serverTs || data.ts, isCached, Boolean(data.isPartial));
         this.syncUnifiedCounts(false);
         this.prefetchInViewRoutes();
-        if (this.drawerOpen && this.currentTab === 'routes' && !this.selectedRoute) {
+        const searchInp = document.getElementById('drawer-search-input');
+        const userSearching = searchInp && (document.activeElement === searchInp || searchInp.value.trim().length > 0);
+        if (this.drawerOpen && this.currentTab === 'routes' && !this.selectedRoute && !userSearching) {
           this.renderDrawerContent();
         } else if (this.drawerOpen && this.currentTab === 'bus' && this.selectedBus) {
           const updatedMeta = this.map?.activeBusMetadata?.get(this.selectedBus.id);
@@ -1577,7 +2171,7 @@ class BussinApp {
             this.selectedBus = updatedMeta;
             if (updatedMeta.direction !== prevDir) {
               this._lastShownBusDir = updatedMeta.direction;
-              this.showToast('Trip reversed');
+              this.showToast(this.tr('tripReversed'));
               if (this._selectedBusRouteData && this._selectedBusRouteData.routeId === updatedMeta.routeParentId) {
                 const rd = this._selectedBusRouteData;
                 const isDown = updatedMeta.direction === 'DOWN';
@@ -1614,7 +2208,7 @@ class BussinApp {
           banner.style.cssText = 'position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:60;background:#991B1B;color:#FFFFFF;padding:8px 16px;border-radius:999px;font-size:12px;font-weight:700;box-shadow:0 4px 14px rgba(0,0,0,0.25);pointer-events:none;';
           document.body.appendChild(banner);
         }
-        banner.textContent = "Can't reach server — retrying";
+        banner.textContent = this.tr('serverUnreachableMsg');
         banner.style.display = 'block';
       }
       const backoffMs = Math.min(15000, Math.round(3000 * Math.pow(1.5, Math.min(4, this.pollFailureCount))));
@@ -1692,6 +2286,14 @@ class BussinApp {
       this.map?.updateBuses(data.buses, this.activeFilter, data.dropped || [], data.serverTs || data.ts, isCached, Boolean(data.isPartial));
       this.syncUnifiedCounts(false);
       this.prefetchInViewRoutes();
+      if (this.drawerOpen && this.currentTab === 'bus' && this.selectedBus) {
+        const updatedMeta = this.map?.activeBusMetadata?.get(this.selectedBus.id);
+        if (updatedMeta) {
+          this.selectedBus = updatedMeta;
+          const body = document.getElementById('drawer-body');
+          if (body) this.renderBusCard(body, true);
+        }
+      }
     };
     const es = api.connectStream(null, selectedRoute, {
       onSnapshot: handlePayload,
@@ -1878,7 +2480,12 @@ class BussinApp {
       notice.style.display = 'none';
       return;
     }
-    const labels = { standard: 'Standard bus', ac: 'Vajra / Vayu Vajra (AC)', express: 'Express / Ring Road', feeder: 'Metro Feeder (MF)' };
+    const labels = {
+      standard: this.tr('filterStandardLong'),
+      ac: this.tr('filterAcLong'),
+      express: this.tr('filterExpressLong'),
+      feeder: this.tr('filterFeederLong'),
+    };
     const shown = this.activeFilter === 'all'
       ? (this.lastCounts?.live ?? this.totalBusCount)
       : (this.lastCounts?.[this.activeFilter] ?? this.lastUnifiedCounts?.filteredLiveTotal ?? 0);
@@ -1886,10 +2493,10 @@ class BussinApp {
     const label = labels[this.activeFilter] || this.activeFilter;
     const zoomBtn = document.getElementById('btn-filter-zoom-out');
     if (inView === 0 && shown > 0) {
-      txt.innerText = `0 ${label} in view - ${shown.toLocaleString()} total`;
+      txt.innerText = this.tr('filterNoticeZero', { label, total: shown.toLocaleString() });
       if (zoomBtn) zoomBtn.style.display = 'inline-block';
     } else {
-      txt.innerText = `${inView.toLocaleString()} ${label} in view - ${shown.toLocaleString()} total`;
+      txt.innerText = this.tr('filterNoticeCount', { inView: inView.toLocaleString(), label, total: shown.toLocaleString() });
       if (zoomBtn) zoomBtn.style.display = 'none';
     }
     notice.style.display = 'inline-flex';
@@ -1900,16 +2507,32 @@ class BussinApp {
     const timerEl = document.getElementById('update-timer');
     const ageEl = document.getElementById('bus-card-updated-age');
     if (ageEl && this.selectedBus) {
-      const tr = this.map?.interpolator?.busTracks?.get(this.selectedBus.id);
+      const trk = this.map?.interpolator?.busTracks?.get(this.selectedBus.id);
       const srvNow = Date.now() + (this.map?.interpolator?.serverTimeOffsetMs || 0);
-      const fixTsMs = this.selectedBus.fixTs || (tr ? tr.fixTs : 0);
+      const fixTsMs = Math.max(this.selectedBus.fixTs || 0, trk ? (trk.fixTs || 0) : 0);
       const fixSec = fixTsMs ? Math.max(0, Math.round((srvNow - fixTsMs) / 1000)) : Math.max(0, Math.round(this.selectedBus.ageSec || 0));
-      const lagSec = tr && Number.isFinite(tr.renderLagSec) ? Math.max(0, Math.round(tr.renderLagSec)) : fixSec;
-      const nextAgeStr = `position as of ${lagSec}s ago`;
+      const nextAgeStr = formatPositionUpdatedText(fixSec, this.lang);
       if (ageEl.firstChild && ageEl.firstChild.nodeType === 3 && ageEl.childNodes.length === 1) {
         if (ageEl.firstChild.nodeValue !== nextAgeStr) ageEl.firstChild.nodeValue = nextAgeStr;
       } else if (ageEl.textContent !== nextAgeStr) {
         ageEl.textContent = nextAgeStr;
+      }
+      // Keep LIVE SPEED box honest if age crosses 60s or increments minutes while drawer stays open
+      const speedEl = document.getElementById('bus-card-live-speed');
+      if (speedEl && fixSec >= 60) {
+        const lastKnown = Number.isFinite(trk?.realSpeedMs) ? Math.round(trk.realSpeedMs * 3.6) : (Number.isFinite(this.selectedBus.speed) ? Math.round(this.selectedBus.speed) : null);
+        const cardDisp = computeCardSpeedDisplay({ fixAgeSec: fixSec, realSpeedKmH: lastKnown, lang: this.lang });
+        if (speedEl.style.color !== cardDisp.color) speedEl.style.color = cardDisp.color;
+        if (speedEl.dataset.speedKey !== cardDisp.speedKey) {
+          speedEl.dataset.speedKey = cardDisp.speedKey;
+          const mainEl = document.getElementById('bus-card-speed-main');
+          const subEl = document.getElementById('bus-card-speed-sub');
+          if (mainEl) {
+            if (mainEl.textContent !== cardDisp.mainText) mainEl.textContent = cardDisp.mainText;
+            if (mainEl.style.fontSize !== cardDisp.mainFontSize) mainEl.style.fontSize = cardDisp.mainFontSize;
+          }
+          if (subEl && subEl.textContent !== cardDisp.subText) subEl.textContent = cardDisp.subText;
+        }
       }
     }
     const labelEl = document.getElementById('status-label');
@@ -1917,41 +2540,46 @@ class BussinApp {
     if (!timerEl || !dotEl || !labelEl) return;
 
     if (this.errorState === 'backend_unreachable') {
-      labelEl.innerText = 'buses (stale)';
-      timerEl.innerText = 'backend unreachable';
+      labelEl.innerText = this.tr('busesStale');
+      timerEl.innerText = this.tr('backendUnreachable');
       dotEl.className = 'status-dot offline';
     } else if (this.radarStatus === 'upstream_offline' || this.radarStatus === 'cached') {
-      labelEl.innerText = 'buses (stale)';
-      timerEl.innerText = `last update ${Math.max(1, Math.round((this.cachedAgeSec || 0) / 60))}m ago`;
+      labelEl.innerText = this.tr('busesStale');
+      timerEl.innerText = this.tr('lastUpdateMin', { m: Math.max(1, Math.round((this.cachedAgeSec || 0) / 60)) });
       dotEl.className = 'status-dot cached';
     } else if (this.errorState === 'bad_data') {
-      labelEl.innerText = 'buses';
-      timerEl.innerText = 'bad data';
+      labelEl.innerText = this.tr('buses');
+      timerEl.innerText = this.tr('badData');
       dotEl.className = 'status-dot offline';
     } else if (this.errorState === 'server_error') {
-      labelEl.innerText = 'buses';
-      timerEl.innerText = 'reconnecting';
+      labelEl.innerText = this.tr('buses');
+      timerEl.innerText = this.tr('reconnecting');
       dotEl.className = 'status-dot offline';
     } else if (this.radarStatus === 'cached') {
-      labelEl.innerText = `cached data from ${formatAge(this.cachedAgeSec)}`;
-      timerEl.innerText = 'upstream offline';
+      labelEl.innerText = this.tr('cachedDataFrom', { age: formatAge(this.cachedAgeSec, this.lang) });
+      timerEl.innerText = this.tr('upstreamOffline');
       dotEl.className = 'status-dot stale';
     } else if (this.radarStatus === 'upstream_offline') {
-      labelEl.innerText = 'buses cached';
-      timerEl.innerText = 'reconnecting';
+      labelEl.innerText = this.tr('busesCached');
+      timerEl.innerText = this.tr('reconnecting');
       dotEl.className = 'status-dot stale';
     } else if (this.radarStatus === 'warming') {
       const w = this.warmupInfo;
-      labelEl.innerText = w && w.total ? `warming up · ${w.scanned}/${w.total} routes` : 'warming up';
-      timerEl.innerText = 'discovering routes...';
+      labelEl.innerText = w && w.total ? this.tr('warmingUpRoutes', { scanned: w.scanned, total: w.total }) : this.tr('warmingUp');
+      timerEl.innerText = this.tr('discoveringRoutes');
       dotEl.className = 'status-dot stale';
     } else {
-      const labels = { standard: 'Standard', ac: 'AC', express: 'Deluxe/Exp', feeder: 'Small/Feeder' };
+      const labels = {
+        standard: this.tr('standard'),
+        ac: this.tr('ac'),
+        express: this.tr('express'),
+        feeder: this.tr('feeder'),
+      };
       const delayedN = (this.lastBackendCounts?.delayed ?? 0).toLocaleString();
       const parkedN = (this.lastBackendCounts?.parked ?? 0).toLocaleString();
-      const prefix = this.activeFilter === 'all' ? 'live' : `${labels[this.activeFilter] || this.activeFilter} live`;
-      labelEl.innerHTML = `${prefix} <span style="font-size:11px; opacity:0.72; font-weight:500;">· ${delayedN} delayed, ${parkedN} parked</span>`;
-      timerEl.innerText = `Updated ${formatAge(diffSec)}`;
+      const prefix = this.activeFilter === 'all' ? this.tr('liveLabel') : this.tr('filterLiveLabel', { filter: labels[this.activeFilter] || this.activeFilter });
+      labelEl.innerHTML = `${prefix} <span style="font-size:11px; opacity:0.72; font-weight:500;">${this.tr('delayedParkedSummary', { delayed: delayedN, parked: parkedN })}</span>`;
+      timerEl.innerText = this.tr('updatedAgo', { age: formatAge(diffSec, this.lang) });
       dotEl.className = 'status-dot';
     }
 
