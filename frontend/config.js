@@ -17,8 +17,12 @@ function resolveApiBaseUrl() {
     if (window.location.port === '5173') {
       return ''; // Use Vite dev proxy (/api -> :3001, /health -> :3001)
     }
-    const hostname = window.location.hostname;
-    return `http://${hostname}:3001`;
+    if (window.location.protocol === 'http:') {
+      const hostname = window.location.hostname;
+      return `http://${hostname}:3001`;
+    }
+    console.warn('[config] VITE_API_URL / window.BMTC_API_URL is not configured on HTTPS; falling back to same-origin.');
+    return '';
   }
 
   return 'http://localhost:3001';

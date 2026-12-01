@@ -34,8 +34,17 @@
       (function() {
         try {
           performance.mark('bussin_prefetch_start');
-          var base = (window.BMTC_API_URL || (location.port === '5173' ? '' : 'http://' + location.hostname + ':3001')).replace(/\/$/, '');
-          window.__PREFETCH_BUSES__ = fetch(base + '/api/buses').then(function(r) { return r.ok ? r.json() : null; }).catch(function() { return null; });
+          var runtimeBase = window.BMTC_API_URL ? String(window.BMTC_API_URL).replace(/\/$/, '') : '';
+          var isLocalHttp = location.protocol === 'http:';
+          if (runtimeBase) {
+            window.__PREFETCH_BUSES__ = fetch(runtimeBase + '/api/buses').then(function(r) { return r.ok ? r.json() : null; }).catch(function() { return null; });
+          } else if (isLocalHttp) {
+            var localBase = (location.port === '5173' ? '' : 'http://' + location.hostname + ':3001');
+            window.__PREFETCH_BUSES__ = fetch(localBase + '/api/buses').then(function(r) { return r.ok ? r.json() : null; }).catch(function() { return null; });
+          } else {
+            // On HTTPS without runtime-config override, let app.js fetch via import.meta.env.VITE_API_URL
+            window.__PREFETCH_BUSES__ = Promise.resolve(null);
+          }
         } catch (e) { window.__PREFETCH_BUSES__ = Promise.resolve(null); }
       })();
     </script>

@@ -1,4 +1,5 @@
 import * as importedMaplibre from 'maplibre-gl';
+import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { BusInterpolator } from './busInterpolator.js';
 import { registerMapIcons, ensurePillImage, getBadgeCanvas, getPillCanvas, measurePillSize, clearSpriteCaches, CATEGORY_COLORS, SERVICE_NAMES } from './busIcons.js';
 import { MAP_CONFIG, API_BASE_URL } from '../config.js';
@@ -100,6 +101,10 @@ export class RadarMap {
       skel.id = 'map-skeleton';
       skel.style.cssText = 'position:absolute;inset:0;z-index:0;pointer-events:none;background:var(--bg-base);transition:opacity 250ms ease;';
       container.appendChild(skel);
+    }
+
+    if (typeof maplibregl.setWorkerUrl === 'function' && maplibreWorkerUrl) {
+      maplibregl.setWorkerUrl(maplibreWorkerUrl);
     }
 
     this.map = new maplibregl.Map({
