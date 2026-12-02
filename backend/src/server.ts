@@ -1461,7 +1461,12 @@ async function boot() {
   viewportRefresher.start();
 
   // Dedicated 5s priority pinger for pinned routes (O EXP V-213VJ, O EXP-213V, 213-V) + active selectedRoute
+  // Uses Chalo Socket `once` (zero-403) + BMTC route/vehicle polling (when BMTC circuit CLOSED).
+  // Avoids hammering Chalo Vasudha REST API on every 5s tick to prevent Cloudflare/WAF 403 blocks.
   let priorityPingRunning = false;
+  let lastPriorityVasudhaAt = 0;
+  let priorityVasudhaBackoffUntil = 0;
+  let priorityVehicleCursor = 0;
   const runPriorityRoutePing = async () => {
     if (priorityPingRunning) return;
     priorityPingRunning = true;
@@ -1502,8 +1507,8 @@ async function boot() {
         }
       }
 
-      // 2. Per-vehicle ping (BMTC VehicleTripDetails_v2 + Chalo Vasudha) for buses on these routes
-      const targetVehicles: Array<{ plate: string; bvid: number; pid: number; routeNo: string }> = [];
+      // 2. Per-vehicle ping: BMTC VehicleTripDetails_v2 (when circuit CLOSED) + at most 1 Chalo Vasudha check / 15s
+      const targetVehicles: Array<{ plate: string; bvid: number; pid: number; routeNo: string; ageSec: number }> = [];
       for (const slot of busState.idToSlot.values()) {
         if (busState.isCached[slot] === 1) continue;
         const pid = busState.routeParentId[slot];
@@ -1511,17 +1516,42 @@ async function boot() {
         if (!targetPids.has(pid) && !routeNames.has(rNo)) continue;
         const plate = String(busState.plates[slot] || '').trim().toUpperCase().replace(/[\s-]+/g, '');
         const bvid = busState.bmtcVehicleIds[slot] || (plate ? (busState.plateToBmtcVehicleId.get(plate) || 0) : 0);
-        targetVehicles.push({ plate, bvid, pid, routeNo: rNo || '213-V' });
+        const ageSec = (now - busState.fixTs[slot]) / 1000;
+        targetVehicles.push({ plate, bvid, pid, routeNo: rNo || '213-V', ageSec });
       }
 
-      for (const v of targetVehicles.slice(0, 16)) {
-        if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled() && bmtcManager.client.circuitState === 'CLOSED' && v.bvid > 0) {
-          tasks.push(bmtcManager.feed.pollVehicleNow(v.bvid).catch(() => null));
+      if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled() && bmtcManager.client.circuitState === 'CLOSED') {
+        for (const v of targetVehicles.slice(0, 16)) {
+          if (v.bvid > 0) {
+            tasks.push(bmtcManager.feed.pollVehicleNow(v.bvid).catch(() => null));
+          }
         }
-        if (CONFIG.CHALO_ENABLED && CONFIG.CHALO_VASUDHA_ENABLED && !chaloManager.isKilled() && v.plate.length >= 6) {
+      }
+
+      // Gentle Vasudha fallback: at most 1 stale (>15s) vehicle every 15s, and back off 120s on any 403/429
+      if (
+        CONFIG.CHALO_ENABLED &&
+        CONFIG.CHALO_VASUDHA_ENABLED &&
+        !chaloManager.isKilled() &&
+        now >= priorityVasudhaBackoffUntil &&
+        (now - lastPriorityVasudhaAt) >= 15_000
+      ) {
+        const staleWithPlate = targetVehicles.filter(v => v.plate.length >= 6 && v.ageSec >= 15 && v.ageSec <= 1800);
+        if (staleWithPlate.length > 0) {
+          const v = staleWithPlate[priorityVehicleCursor % staleWithPlate.length];
+          priorityVehicleCursor++;
+          lastPriorityVasudhaAt = now;
+          const errBefore = chaloManager.discovery.lastError;
           tasks.push(
-            chaloManager.discovery.lookupVehicleGps(v.plate, v.pid, v.routeNo, 4000)
-              .then((rec) => { if (rec) chaloManager.ingestExternalRecord(rec, v.routeNo); })
+            chaloManager.discovery.lookupVehicleGps(v.plate, v.pid, v.routeNo, 10_000)
+              .then((rec) => {
+                const errAfter = chaloManager.discovery.lastError;
+                if (errAfter && errAfter !== errBefore && (errAfter.includes('403') || errAfter.includes('429'))) {
+                  priorityVasudhaBackoffUntil = Date.now() + 120_000;
+                } else if (rec) {
+                  chaloManager.ingestExternalRecord(rec, v.routeNo);
+                }
+              })
               .catch(() => null)
           );
         }
