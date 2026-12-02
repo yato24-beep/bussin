@@ -418,15 +418,15 @@ export class BusInterpolator {
     this.diagStats.telemetryCalls++;
     this.diagStats.rawUpdatesReceived += busesArray.length;
     const seenIds = new Set();
-    const ingestId = ++this._telemetryIngestId;
-    const CHUNK_SIZE = 400;
+    const CHUNK_SIZE = this.isPhoneDevice ? 500 : 1200;
 
-    if (busesArray.length <= CHUNK_SIZE) {
+    if (isPartial || busesArray.length <= CHUNK_SIZE) {
       this._processTelemetrySlice(busesArray, 0, busesArray.length, now, srvNow, seenIds);
       this._pruneTelemetryTracks(now, seenIds, isPartial);
       return;
     }
 
+    const ingestId = ++this._telemetryIngestId;
     let idx = 0;
     const stepChunk = () => {
       if (this._telemetryIngestId !== ingestId) return;
