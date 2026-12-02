@@ -255,6 +255,7 @@ export class BmtcFeed {
   private inFlightRoutes = new Set<number>();
   private lastVehicleCoords = new Map<number, { lat: number; lng: number; lastrefreshon: string }>();
   private vehicleLastPolled = new Map<number, number>();
+  private missingPlateUntil = new Map<string, number>();
   private inFlightVehicles = new Set<number>();
 
   private coldCursor = 0;
@@ -756,18 +757,59 @@ export class BmtcFeed {
           const now = Date.now();
           const minRePollMs = CONFIG.BMTC_VEHICLE_POLL_INTERVAL_SEC * 1000;
           const candidates: { bvid: number; ageSec: number }[] = [];
+          const missingPlateCandidates: { slot: number; plate: string; ageSec: number }[] = [];
 
           for (const slot of busState.idToSlot.values()) {
             if (busState.isCached[slot] === 1) continue;
-            const bvid = busState.bmtcVehicleIds[slot];
-            if (!bvid) continue;
-            const lastVp = this.vehicleLastPolled.get(bvid) || 0;
-            if ((now - lastVp) < minRePollMs) continue;
             const ageSec = (now - busState.fixTs[slot]) / 1000;
             const onVp = this.viewportRoutes.has(busState.routeParentId[slot]);
-            // Target vehicles that are aging/delayed or on viewport routes so they stay genuinely live (<=120s)
-            if ((ageSec >= 45 && ageSec <= CONFIG.DELAYED_MAX_AGE_SEC) || (onVp && ageSec >= 30)) {
-              candidates.push({ bvid, ageSec });
+            const needsPoll = (ageSec >= 45 && ageSec <= CONFIG.DELAYED_MAX_AGE_SEC) || (onVp && ageSec >= 30);
+            if (!needsPoll) continue;
+
+            const plate = String(busState.plates[slot] || '').trim().toUpperCase().replace(/[\s-]+/g, '');
+            let bvid = busState.bmtcVehicleIds[slot];
+            if (!bvid && plate.length >= 6) {
+              bvid = busState.plateToBmtcVehicleId.get(plate) || 0;
+              if (bvid > 0) busState.bmtcVehicleIds[slot] = bvid;
+            }
+            if (!bvid) {
+              if (/^[A-Z]{2}\d{1,2}[A-Z0-9]{1,6}$/.test(plate)) {
+                const missUntil = this.missingPlateUntil.get(plate) || 0;
+                if (now >= missUntil) {
+                  missingPlateCandidates.push({ slot, plate, ageSec });
+                }
+              }
+              continue;
+            }
+            const lastVp = this.vehicleLastPolled.get(bvid) || 0;
+            if ((now - lastVp) < minRePollMs) continue;
+            candidates.push({ bvid, ageSec });
+          }
+
+          // Resolve up to 4 Chalo-only aging vehicles per cycle to BMTC vehicleIds
+          if (missingPlateCandidates.length > 0) {
+            missingPlateCandidates.sort((a, b) => a.ageSec - b.ageSec);
+            for (const mc of missingPlateCandidates.slice(0, 4)) {
+              if (!this.running || this.client.killed) break;
+              try {
+                const list = await this.client.listVehicles(mc.plate);
+                let resolved = 0;
+                for (const item of list) {
+                  const reg = String(item?.vehicleregno || '').trim().toUpperCase().replace(/[\s-]+/g, '');
+                  const vid = Number(item?.vehicleid || 0);
+                  if (reg && vid > 0) {
+                    busState.registerBmtcPlateMapping(reg, vid);
+                    if (reg === mc.plate) resolved = vid;
+                  }
+                }
+                if (!resolved && list[0]?.vehicleid) resolved = Number(list[0].vehicleid) || 0;
+                if (resolved > 0) {
+                  busState.bmtcVehicleIds[mc.slot] = resolved;
+                  candidates.push({ bvid: resolved, ageSec: mc.ageSec });
+                } else {
+                  this.missingPlateUntil.set(mc.plate, now + 30 * 60_000);
+                }
+              } catch {}
             }
           }
 

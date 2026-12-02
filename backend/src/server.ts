@@ -309,8 +309,20 @@ app.get('/api/bus/:id', async (req) => {
   const routeNo = slot !== undefined ? busState.routeNos[slot] : '';
   const dir = slot !== undefined && busState.direction[slot] === 1 ? 'DOWN' : 'UP';
   const bvid = slot !== undefined ? busState.bmtcVehicleIds[slot] : 0;
+  const plate = slot !== undefined ? busState.plates[slot] : '';
   if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled()) {
-    if (bvid > 0) bmtcManager.feed.pollVehicleNow(bvid).catch(() => {});
+    if (bvid > 0) {
+      bmtcManager.feed.pollVehicleNow(bvid).catch(() => {});
+    } else if (plate && plate.length >= 6) {
+      bmtcManager.lookupVehicleIdByPlate(plate)
+        .then((resolved) => {
+          if (resolved && resolved > 0) {
+            if (slot !== undefined) busState.bmtcVehicleIds[slot] = resolved;
+            return bmtcManager.feed.pollVehicleNow(resolved);
+          }
+        })
+        .catch(() => {});
+    }
     if (routeParentId > 0) bmtcManager.feed.pollRouteNow(routeParentId).catch(() => {});
   }
   const tripStops: any[] = [];
@@ -462,8 +474,21 @@ app.get('/api/route/:id', async (req) => {
     if (busState.routeParentId[slot] !== id) continue;
     const ageSec = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
     if (ageSec > CONFIG.DELAYED_MAX_AGE_SEC) continue;
-    if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled() && ageSec >= 30 && busState.bmtcVehicleIds[slot] > 0 && liveBuses.length < 12) {
-      bmtcManager.feed.pollVehicleNow(busState.bmtcVehicleIds[slot]).catch(() => {});
+    if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled() && ageSec >= 30 && liveBuses.length < 12) {
+      const bvid = busState.bmtcVehicleIds[slot];
+      const plate = busState.plates[slot];
+      if (bvid > 0) {
+        bmtcManager.feed.pollVehicleNow(bvid).catch(() => {});
+      } else if (plate && plate.length >= 6) {
+        bmtcManager.lookupVehicleIdByPlate(plate)
+          .then((resolved) => {
+            if (resolved && resolved > 0) {
+              busState.bmtcVehicleIds[slot] = resolved;
+              return bmtcManager.feed.pollVehicleNow(resolved);
+            }
+          })
+          .catch(() => {});
+      }
     }
     liveBuses.push({
       id: busState.ids[slot],
