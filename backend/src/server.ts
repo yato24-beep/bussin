@@ -71,6 +71,14 @@ interface SseClient {
 
 const sseClients = new Map<number, SseClient>();
 let nextClientId = 1;
+const activeSelectedRoutes = new Map<string, number>();
+const PRIORITY_PINNED_ROUTES = ['O EXP V-213VJ', 'O EXP-213V', '213-V'];
+const PRIORITY_PINNED_PIDS = [8931, 8436, 1399];
+
+function markSelectedRouteActive(routeNo: string): void {
+  const clean = String(routeNo || '').trim().toUpperCase();
+  if (clean) activeSelectedRoutes.set(clean, Date.now() + 30_000);
+}
 
 function parseBbox(bboxStr?: string, viewerKey?: string, followedBusId?: number | null): [number, number, number, number] | null {
   if (!bboxStr) return null;
@@ -235,6 +243,7 @@ app.get('/api/buses', (req, reply) => {
   const bbox = parseBbox(q.bbox);
   const sinceTs = q.since ? parseInt(String(q.since), 10) : 0;
   const selectedRoute = q.selectedRoute ? String(q.selectedRoute) : '';
+  if (selectedRoute) markSelectedRouteActive(selectedRoute);
   reply.header('Cache-Control', 'no-store');
 
   if (!bbox && !sinceTs && !selectedRoute && preSerializedFullJson) {
@@ -1451,11 +1460,89 @@ async function boot() {
   await Promise.allSettled(starts);
   viewportRefresher.start();
 
+  // Dedicated 5s priority pinger for pinned routes (O EXP V-213VJ, O EXP-213V, 213-V) + active selectedRoute
+  let priorityPingRunning = false;
+  const runPriorityRoutePing = async () => {
+    if (priorityPingRunning) return;
+    priorityPingRunning = true;
+    try {
+      const now = Date.now();
+      for (const [k, exp] of activeSelectedRoutes.entries()) {
+        if (exp < now) activeSelectedRoutes.delete(k);
+      }
+      const routeNames = new Set<string>(PRIORITY_PINNED_ROUTES);
+      for (const k of activeSelectedRoutes.keys()) routeNames.add(k);
+      for (const c of sseClients.values()) {
+        if (c.selectedRoute) routeNames.add(c.selectedRoute.trim().toUpperCase());
+      }
+
+      const targetPids = new Set<number>(PRIORITY_PINNED_PIDS);
+      for (const rName of routeNames) {
+        const sibs = routeStore.routesByNo?.get(rName.toUpperCase());
+        if (sibs) {
+          for (const pid of sibs) {
+            if (Number(pid) > 0) targetPids.add(Number(pid));
+          }
+        }
+      }
+
+      // 1. Chalo Socket `once` + BMTC route poll in parallel
+      const tasks: Promise<unknown>[] = [];
+      if (CONFIG.CHALO_ENABLED && !chaloManager.isKilled()) {
+        for (const rName of routeNames) {
+          const chaloRoutes = chaloManager.catalogue.findRoutesByName(rName);
+          for (const cr of chaloRoutes) {
+            chaloManager.socketFeed.requestOnce(`routes:${cr.routeId}`);
+          }
+        }
+      }
+      if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled() && bmtcManager.client.circuitState === 'CLOSED') {
+        for (const pid of targetPids) {
+          tasks.push(bmtcManager.feed.pollRouteNow(pid).catch(() => null));
+        }
+      }
+
+      // 2. Per-vehicle ping (BMTC VehicleTripDetails_v2 + Chalo Vasudha) for buses on these routes
+      const targetVehicles: Array<{ plate: string; bvid: number; pid: number; routeNo: string }> = [];
+      for (const slot of busState.idToSlot.values()) {
+        if (busState.isCached[slot] === 1) continue;
+        const pid = busState.routeParentId[slot];
+        const rNo = String(busState.routeNos[slot] || '').toUpperCase();
+        if (!targetPids.has(pid) && !routeNames.has(rNo)) continue;
+        const plate = String(busState.plates[slot] || '').trim().toUpperCase().replace(/[\s-]+/g, '');
+        const bvid = busState.bmtcVehicleIds[slot] || (plate ? (busState.plateToBmtcVehicleId.get(plate) || 0) : 0);
+        targetVehicles.push({ plate, bvid, pid, routeNo: rNo || '213-V' });
+      }
+
+      for (const v of targetVehicles.slice(0, 16)) {
+        if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled() && bmtcManager.client.circuitState === 'CLOSED' && v.bvid > 0) {
+          tasks.push(bmtcManager.feed.pollVehicleNow(v.bvid).catch(() => null));
+        }
+        if (CONFIG.CHALO_ENABLED && CONFIG.CHALO_VASUDHA_ENABLED && !chaloManager.isKilled() && v.plate.length >= 6) {
+          tasks.push(
+            chaloManager.discovery.lookupVehicleGps(v.plate, v.pid, v.routeNo, 4000)
+              .then((rec) => { if (rec) chaloManager.ingestExternalRecord(rec, v.routeNo); })
+              .catch(() => null)
+          );
+        }
+      }
+
+      await Promise.allSettled(tasks);
+    } finally {
+      priorityPingRunning = false;
+    }
+  };
+  runPriorityRoutePing().catch(() => {});
+  const priorityPingTimer = setInterval(() => {
+    runPriorityRoutePing().catch(() => {});
+  }, 5000);
+
   setInterval(() => busState.refreshStatesAndCleanup(), 10000);
   setInterval(() => busState.saveSnapshot(), 60000);
 
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.on(sig, async () => {
+      clearInterval(priorityPingTimer);
       viewportRefresher.stop();
       bmtcManager.stop();
       chaloManager.stop();
