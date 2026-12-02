@@ -528,6 +528,7 @@ export class BusInterpolator {
             isWaitingUpdate: false,
             lastMovingSpeedMs: speedMs > 0.5 ? Math.min(MAX_SPEED_MS, speedMs) : 0,
             maxAllowedSpeedMs: speedMs > 0.5 ? Math.min(MAX_SPEED_MS, speedMs * 1.15) : MAX_SPEED_MS,
+            drSpeedMs: speedMs > 1.0 ? Math.min(MAX_SPEED_MS, speedMs) : 0,
             extrapStartAt: now,
             intervalSec: 16,
             interpFixMonoT: now - ageSec * 1000,
@@ -591,6 +592,9 @@ export class BusInterpolator {
         track.isParkedAge = b[27] === 1;
         track.hasRouteGeom = b[30] !== 0;
         track.lastFixReceivedTime = now;
+        if ((!track.drSpeedMs || track.drSpeedMs <= 1.0) && speedMs > 1.0 && !track.isStopped && !track.isParkedAge) {
+          track.drSpeedMs = Math.min(MAX_SPEED_MS, speedMs);
+        }
 
         // Retarget animation when a genuinely newer device timestamp arrives, or when coords changed >= 5m at same timestamp
         const rawMovedFromPrevM = haversineMeters(track.rawLat, track.rawLng, newLat, newLng);
@@ -1103,17 +1107,20 @@ export class BusInterpolator {
           }
         }
 
-        // Bounded micro dead-reckoning (strictly <= 12s & <= 80m) ONLY while actively moving on corridor,
-        // otherwise always converge to the genuine latest GPS point (track.rawLat, track.rawLng).
+        // Bounded micro dead-reckoning (strictly <= 20s & <= 250m) while actively moving
+        // (both snapped on corridor and off-corridor/detour heading), otherwise converge to latest GPS point.
         const elapsedSec = track.fixTs ? Math.max(0, (srvNow - track.fixTs) / 1000) : (track.ageSec || 0);
         const predElapsedSec = track.predStartAt ? Math.max(0, (now - track.predStartAt) / 1000) : elapsedSec;
         const hasRealSpeed = Number.isFinite(track.drSpeedMs) && track.drSpeedMs > 1.0;
-        const canMicroBridge = !track.isParkedAge && !track.isStopped && totalAge <= 30 && predElapsedSec <= 12 && corridor && track.isSnapped && hasRealSpeed;
+        const canMicroBridge = !track.isParkedAge && !track.isStopped && totalAge <= 60 && predElapsedSec <= 25 && hasRealSpeed;
         if (canMicroBridge) {
-          const clampedSec = Math.min(12, predElapsedSec);
+          const maxBridgeSec = track.drSpeedMs > 0 ? Math.min(20, 250 / track.drSpeedMs) : 20;
+          const clampedSec = Math.min(maxBridgeSec, predElapsedSec);
           const drPos = this.computeDeadReckonPos(track, corridor, clampedSec, track.rawS);
-          const advM = Number.isFinite(drPos.s) && Number.isFinite(track.rawS) ? (drPos.s - track.rawS) : 0;
-          if (Number.isFinite(drPos.lat) && Number.isFinite(drPos.lng) && advM >= 0 && advM <= 80) {
+          const distFromRaw = Number.isFinite(drPos.lat) && Number.isFinite(drPos.lng)
+            ? haversineMeters(track.rawLat, track.rawLng, drPos.lat, drPos.lng)
+            : Infinity;
+          if (Number.isFinite(drPos.lat) && Number.isFinite(drPos.lng) && distFromRaw <= 260) {
             track.s = drPos.s;
             track.segIdx = drPos.segIdx;
             nextLat = drPos.lat;

@@ -1074,9 +1074,9 @@ export class ChaloSocketFeed {
         const rs = this.routeStats.get(id);
         const acked = Boolean(sm && sm.ackReceivedAt > 0);
         const lastActivity = sm ? Math.max(sm.lastPushAt, sm.lastOnceAt) : 0;
-        const silentActive = acked && rs && rs.lastBusCount > 0 && (now - lastActivity) > 25_000;
+        const silentActive = acked && rs && rs.lastBusCount > 0 && (now - lastActivity) > 5_000;
         const emptyRefresh = allowEmptyRefresh && acked && (now - Math.max(lastActivity, sm!.ackReceivedAt)) > 45_000;
-        const recentlyQueried = rs && (now - rs.lastQueriedAt) < 12_000;
+        const recentlyQueried = rs && (now - rs.lastQueriedAt) < 5_000;
         if ((!acked || silentActive || emptyRefresh) && !recentlyQueried) {
           onceBatch.push(id);
         }

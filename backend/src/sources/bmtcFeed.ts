@@ -756,14 +756,14 @@ export class BmtcFeed {
         if (!this.client.killed && CONFIG.BMTC_VEHICLE_POLL_ENABLED && this.client.circuitState === 'CLOSED') {
           const now = Date.now();
           const minRePollMs = CONFIG.BMTC_VEHICLE_POLL_INTERVAL_SEC * 1000;
-          const candidates: { bvid: number; ageSec: number }[] = [];
+          const candidates: { bvid: number; ageSec: number; onVp: boolean }[] = [];
           const missingPlateCandidates: { slot: number; plate: string; ageSec: number }[] = [];
 
           for (const slot of busState.idToSlot.values()) {
             if (busState.isCached[slot] === 1) continue;
             const ageSec = (now - busState.fixTs[slot]) / 1000;
             const onVp = this.viewportRoutes.has(busState.routeParentId[slot]);
-            const needsPoll = (ageSec >= 45 && ageSec <= CONFIG.DELAYED_MAX_AGE_SEC) || (onVp && ageSec >= 30);
+            const needsPoll = (onVp && ageSec >= 5) || (ageSec >= 10 && ageSec <= CONFIG.DELAYED_MAX_AGE_SEC);
             if (!needsPoll) continue;
 
             const plate = String(busState.plates[slot] || '').trim().toUpperCase().replace(/[\s-]+/g, '');
@@ -783,7 +783,7 @@ export class BmtcFeed {
             }
             const lastVp = this.vehicleLastPolled.get(bvid) || 0;
             if ((now - lastVp) < minRePollMs) continue;
-            candidates.push({ bvid, ageSec });
+            candidates.push({ bvid, ageSec, onVp });
           }
 
           // Resolve up to 4 Chalo-only aging vehicles per cycle to BMTC vehicleIds
@@ -805,7 +805,7 @@ export class BmtcFeed {
                 if (!resolved && list[0]?.vehicleid) resolved = Number(list[0].vehicleid) || 0;
                 if (resolved > 0) {
                   busState.bmtcVehicleIds[mc.slot] = resolved;
-                  candidates.push({ bvid: resolved, ageSec: mc.ageSec });
+                  candidates.push({ bvid: resolved, ageSec: mc.ageSec, onVp: this.viewportRoutes.has(busState.routeParentId[mc.slot]) });
                 } else {
                   this.missingPlateUntil.set(mc.plate, now + 30 * 60_000);
                 }
@@ -813,10 +813,11 @@ export class BmtcFeed {
             }
           }
 
-          // Prioritize recently active aging vehicles (45s-480s) ahead of long-parked depot buses (>480s)
+          // Prioritize viewport buses first, then active moving buses (<=180s), then aging/parked buses
           candidates.sort((a, b) => {
-            const aRecent = a.ageSec <= 480 ? 0 : 1;
-            const bRecent = b.ageSec <= 480 ? 0 : 1;
+            if (a.onVp !== b.onVp) return a.onVp ? -1 : 1;
+            const aRecent = a.ageSec <= 180 ? 0 : 1;
+            const bRecent = b.ageSec <= 180 ? 0 : 1;
             if (aRecent !== bRecent) return aRecent - bRecent;
             return b.ageSec - a.ageSec;
           });

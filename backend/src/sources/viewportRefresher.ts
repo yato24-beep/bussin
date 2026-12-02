@@ -289,7 +289,7 @@ export class ViewportVehicleRefresher {
       this.recordReq(reqNow);
       this.chaloRequests++;
       const errBefore = this.deps.chaloLastError();
-      const cacheMs = c.isFollowed ? 2500 : 9000;
+      const cacheMs = c.isFollowed ? 2500 : 4500;
       const rec = await this.deps.chaloLookup(c.plate, c.routeParentId, c.routeNo, cacheMs).catch(() => null);
       busState.recordSourceRoutePoll('chalo', 'chalo_vasudha', c.routeParentId, rec ? 1 : 0, undefined, c.vehicleId);
 
@@ -369,7 +369,7 @@ export class ViewportVehicleRefresher {
     return gotNewerFix;
   }
 
-  async runCycleOnce(maxBatch = 6): Promise<number> {
+  async runCycleOnce(maxBatch = 12): Promise<number> {
     if (this.killed) return 0;
     const now = Date.now();
     this.lastCycleAt = now;
@@ -379,7 +379,7 @@ export class ViewportVehicleRefresher {
     const queue = candidates.slice(0, maxBatch);
     let idx = 0;
     let executed = 0;
-    const concurrency = Math.min(2, queue.length);
+    const concurrency = Math.min(4, queue.length);
     await Promise.all(
       Array.from({ length: concurrency }, async () => {
         while (idx < queue.length && !this.killed && this.running) {
@@ -399,7 +399,7 @@ export class ViewportVehicleRefresher {
       if (!this.running) return;
       try {
         if (!this.killed) {
-          await this.runCycleOnce(6);
+          await this.runCycleOnce(12);
         }
       } catch {} finally {
         if (this.running) {
@@ -431,7 +431,7 @@ export class ViewportVehicleRefresher {
     return {
       enabled: CONFIG.VIEWPORT_REFRESH_ENABLED,
       killed: this.killed,
-      maxRpsCap: Math.min(5, CONFIG.VIEWPORT_REFRESH_MAX_RPS),
+      maxRpsCap: CONFIG.VIEWPORT_REFRESH_MAX_RPS,
       staleThresholdSec: CONFIG.VIEWPORT_REFRESH_STALE_SEC,
       normalCooldownMs: CONFIG.VIEWPORT_REFRESH_COOLDOWN_MS,
       followedCooldownMs: CONFIG.VIEWPORT_REFRESH_FOLLOWED_MS,

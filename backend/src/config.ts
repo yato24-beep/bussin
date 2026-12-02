@@ -78,17 +78,17 @@ export const CONFIG = {
   BMTC_CONCURRENCY: Math.min(24, Math.max(1, parseInt(process.env.BMTC_CONCURRENCY || process.env.BMTC_REQUEST_CONCURRENCY || '10', 10))),
   BMTC_REQUEST_TIMEOUT_MS: parseInt(process.env.BMTC_REQUEST_TIMEOUT_MS || '10000', 10),
   BMTC_RETRY_COUNT: Math.max(0, parseInt(process.env.BMTC_RETRY_COUNT || '1', 10)),
-  BMTC_VIEWPORT_INTERVAL_SEC: Math.max(8, parseInt(process.env.BMTC_VIEWPORT_INTERVAL_SEC || '15', 10)),
+  BMTC_VIEWPORT_INTERVAL_SEC: Math.max(5, parseInt(process.env.BMTC_VIEWPORT_INTERVAL_SEC || '5', 10)),
   BMTC_HOT_INTERVAL_SEC: Math.max(15, parseInt(process.env.BMTC_HOT_INTERVAL_SEC || process.env.BMTC_POLL_INTERVAL_SEC || '35', 10)),
   BMTC_DISCOVERY_INTERVAL_SEC: Math.max(300, parseInt(process.env.BMTC_DISCOVERY_INTERVAL_SEC || '1200', 10)),
   BMTC_VEHICLE_POLL_ENABLED: process.env.BMTC_VEHICLE_POLL_ENABLED !== 'false',
-  BMTC_VEHICLE_POLL_INTERVAL_SEC: Math.max(10, parseInt(process.env.BMTC_VEHICLE_POLL_INTERVAL_SEC || '20', 10)),
+  BMTC_VEHICLE_POLL_INTERVAL_SEC: Math.max(5, parseInt(process.env.BMTC_VEHICLE_POLL_INTERVAL_SEC || '5', 10)),
 
   // Bounded per-viewport-vehicle refresh queue (Chalo Vasudha first, BMTC VehicleTripDetails_v2 second)
   VIEWPORT_REFRESH_ENABLED: process.env.VIEWPORT_REFRESH_KILL_SWITCH !== 'true' && process.env.VIEWPORT_REFRESH_ENABLED !== 'false',
   VIEWPORT_REFRESH_MAX_RPS: Math.min(15, Math.max(1, parseFloat(process.env.VIEWPORT_REFRESH_MAX_RPS || '12'))),
-  VIEWPORT_REFRESH_STALE_SEC: Math.max(5, parseInt(process.env.VIEWPORT_REFRESH_STALE_SEC || '12', 10)),
-  VIEWPORT_REFRESH_COOLDOWN_MS: Math.max(4000, parseInt(process.env.VIEWPORT_REFRESH_COOLDOWN_MS || '8000', 10)),
+  VIEWPORT_REFRESH_STALE_SEC: Math.max(3, parseInt(process.env.VIEWPORT_REFRESH_STALE_SEC || '5', 10)),
+  VIEWPORT_REFRESH_COOLDOWN_MS: Math.max(3000, parseInt(process.env.VIEWPORT_REFRESH_COOLDOWN_MS || '5000', 10)),
   VIEWPORT_REFRESH_FOLLOWED_MS: Math.max(2000, parseInt(process.env.VIEWPORT_REFRESH_FOLLOWED_MS || '3000', 10)),
 
   // Chalo public live-tracking config (no credentials required)
