@@ -22,6 +22,7 @@ export class ChaloCatalogue {
   public byNormName = new Map<string, ChaloRouteMeta[]>();
   public stopsById = new Map<string, ChaloStop>();
   public routeDetailsCache = new Map<string, { fetchedAt: number; data: any }>();
+  private directionCache = new Map<string, 'UP' | 'DOWN' | null>();
   public lastLoadedAt = 0;
   public lastStopsLoadedAt = 0;
 
@@ -177,6 +178,52 @@ export class ChaloCatalogue {
     }
     if (bestId > 0) return { routeId: bestId, lowConfidence: bestDist > 120 };
     return { routeId: Number(Array.from(matches)[0]) || 0, lowConfidence: true };
+  }
+
+  /**
+   * Resolves a Chalo directional route ID to BMTC 'UP' or 'DOWN' by comparing
+   * its terminal stops (firstStop / lastStop) against routeStore.routeStops.
+   */
+  resolveRouteDirection(chaloRouteId: string, routeParentId: number): 'UP' | 'DOWN' | undefined {
+    if (!chaloRouteId || !routeParentId) return undefined;
+    const cacheKey = `${chaloRouteId}:${routeParentId}`;
+    if (this.directionCache.has(cacheKey)) {
+      return this.directionCache.get(cacheKey) || undefined;
+    }
+
+    const meta = this.byRouteId.get(chaloRouteId);
+    const rs = routeStore.routeStops?.get(routeParentId);
+    if (!meta || !rs) {
+      this.directionCache.set(cacheKey, null);
+      return undefined;
+    }
+
+    const norm = (s: string) => String(s || '')
+      .toLowerCase()
+      .replace(/\([^)]*\)/g, '')
+      .replace(/\bbus\s*(station|stand)\b/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+    const match = (a: string, b: string) => Boolean(a && b && (a === b || a.includes(b) || b.includes(a)));
+
+    const cFirst = norm(meta.firstStop || '');
+    const cLast = norm(meta.lastStop || '');
+    const upStops = Array.isArray(rs.up) ? rs.up : [];
+    const downStops = Array.isArray(rs.down) ? rs.down : [];
+    const upOrigin = upStops.length ? norm(upStops[0]?.name || '') : '';
+    const upDest = upStops.length ? norm(upStops[upStops.length - 1]?.name || '') : '';
+    const downOrigin = downStops.length ? norm(downStops[0]?.name || '') : upDest;
+    const downDest = downStops.length ? norm(downStops[downStops.length - 1]?.name || '') : upOrigin;
+
+    const hitsUp = match(cLast, upDest) || (match(cFirst, upOrigin) && !match(cLast, downDest));
+    const hitsDown = match(cLast, downDest) || (match(cFirst, downOrigin) && !match(cLast, upDest));
+
+    let res: 'UP' | 'DOWN' | null = null;
+    if (hitsUp && !hitsDown) res = 'UP';
+    else if (hitsDown && !hitsUp) res = 'DOWN';
+
+    this.directionCache.set(cacheKey, res);
+    return res || undefined;
   }
 
   /**

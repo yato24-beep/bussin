@@ -1274,6 +1274,7 @@ export class ChaloSocketFeed {
       }
 
       const { routeId, lowConfidence } = this.catalogue.resolveRouteParentId(routeName, v.lat, v.lng);
+      const direction = this.catalogue.resolveRouteDirection(chaloRouteId, routeId);
 
       const deliveryKind = parsed.requestId?.startsWith('sub-')
         ? 'sub_ack'
@@ -1288,6 +1289,7 @@ export class ChaloSocketFeed {
         plate: v.plate,
         routeId,
         routeNo: routeName || undefined,
+        direction,
         lat: v.lat,
         lng: v.lng,
         fixTs: v.fixTs,

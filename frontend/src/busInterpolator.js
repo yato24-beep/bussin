@@ -867,6 +867,16 @@ export class BusInterpolator {
       const dirMatched = !this.selectedDirectionFilter || (track.direction || 'UP') === this.selectedDirectionFilter;
       const isRouteMatch = routeMatched && dirMatched;
 
+      // Temporarily hide unrelated buses when a bus or route/opposite-direction is selected
+      if (this.selectedBusId !== null && !this.selectedRouteParentId && !this.selectedDirectionFilter && !isSelected) {
+        hidden.filtered++;
+        continue;
+      }
+      if ((this.selectedRouteParentId || this.selectedDirectionFilter) && !isRouteMatch && !isSelected) {
+        hidden.filtered++;
+        continue;
+      }
+
       const liveMax = this.liveMaxAgeSec || 120;
       const delayedMax = this.delayedMaxAgeSec || 1800;
       const hideMax = delayedMax;
@@ -907,12 +917,6 @@ export class BusInterpolator {
         track.opacity = Math.min(1.0, 0.1 + 0.9 * ((now - track.fadeInStartAt) / 1000));
       } else {
         track.opacity = 1.0;
-      }
-
-      const hasActiveRouteFilter = Boolean(this.selectedRouteNo || this.selectedRouteParentId || this.selectedDirectionFilter);
-      const isDimmed = hasActiveRouteFilter && !isRouteMatch && !isSelected;
-      if (isDimmed) {
-        track.opacity = Math.min(track.opacity, 0.14);
       }
 
       if (now < this._tabResumeFadeUntil) {
@@ -1103,7 +1107,7 @@ export class BusInterpolator {
           subFamily: track.subFamily || 'std',
           isSelected: isSelected ? 1 : 0,
           isRouteMatch: isRouteMatch ? 1 : 0,
-          isDimmed: (Boolean(this.selectedRouteNo || this.selectedRouteParentId || this.selectedDirectionFilter) && !isRouteMatch && !isSelected) ? 1 : 0,
+          isDimmed: 0,
           isStale5m: track.isStale5m ? 1 : 0,
           isParkedDisplay: track.isParkedDisplay ? 1 : 0,
           hasRouteGeom: track.hasRouteGeom ? 1 : 0,
