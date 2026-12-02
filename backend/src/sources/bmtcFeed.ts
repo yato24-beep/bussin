@@ -766,26 +766,26 @@ export class BmtcFeed {
             const ageSec = (now - busState.fixTs[slot]) / 1000;
             const onVp = this.viewportRoutes.has(busState.routeParentId[slot]);
             // Target vehicles that are aging/delayed or on viewport routes so they stay genuinely live (<=120s)
-            if ((ageSec >= 60 && ageSec <= CONFIG.DELAYED_MAX_AGE_SEC) || (onVp && ageSec >= 40)) {
+            if ((ageSec >= 45 && ageSec <= CONFIG.DELAYED_MAX_AGE_SEC) || (onVp && ageSec >= 30)) {
               candidates.push({ bvid, ageSec });
             }
           }
 
-          // Prioritize recently active aging vehicles (90s-480s) ahead of long-parked depot buses (>480s)
+          // Prioritize recently active aging vehicles (45s-480s) ahead of long-parked depot buses (>480s)
           candidates.sort((a, b) => {
             const aRecent = a.ageSec <= 480 ? 0 : 1;
             const bRecent = b.ageSec <= 480 ? 0 : 1;
             if (aRecent !== bRecent) return aRecent - bRecent;
             return b.ageSec - a.ageSec;
           });
-          for (const c of candidates.slice(0, 12)) {
+          for (const c of candidates.slice(0, 24)) {
             if (!this.running || this.client.killed) break;
             await this.pollVehicleNow(c.bvid);
           }
         }
       } catch {} finally {
         if (this.running) {
-          this.vehiclePollTimer = setTimeout(run, 4000);
+          this.vehiclePollTimer = setTimeout(run, 2500);
         }
       }
     };

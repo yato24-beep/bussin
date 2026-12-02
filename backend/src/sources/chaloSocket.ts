@@ -1074,21 +1074,21 @@ export class ChaloSocketFeed {
         const rs = this.routeStats.get(id);
         const acked = Boolean(sm && sm.ackReceivedAt > 0);
         const lastActivity = sm ? Math.max(sm.lastPushAt, sm.lastOnceAt) : 0;
-        const silentActive = acked && rs && rs.lastBusCount > 0 && (now - lastActivity) > 30_000;
-        const emptyRefresh = allowEmptyRefresh && acked && (now - Math.max(lastActivity, sm!.ackReceivedAt)) > 120_000;
-        const recentlyQueried = rs && (now - rs.lastQueriedAt) < 15_000;
+        const silentActive = acked && rs && rs.lastBusCount > 0 && (now - lastActivity) > 25_000;
+        const emptyRefresh = allowEmptyRefresh && acked && (now - Math.max(lastActivity, sm!.ackReceivedAt)) > 45_000;
+        const recentlyQueried = rs && (now - rs.lastQueriedAt) < 12_000;
         if ((!acked || silentActive || emptyRefresh) && !recentlyQueried) {
           onceBatch.push(id);
         }
       };
 
       if (this.hotQueue.length > 0) {
-        const count = Math.min(32, this.hotQueue.length);
-        for (let steps = 0; steps < count && this.hotQueue.length > 0 && onceBatch.length < 8; steps++) {
+        const count = Math.min(40, this.hotQueue.length);
+        for (let steps = 0; steps < count && this.hotQueue.length > 0 && onceBatch.length < 10; steps++) {
           const idx = this.hotCursor % this.hotQueue.length;
           const id = this.hotQueue[idx];
           const lastHit = this.lastRouteHit.get(id) || 0;
-          if (lastHit > 0 && (now - lastHit) > 900_000) {
+          if (lastHit > 0 && (now - lastHit) > 1_800_000) {
             this.hotSet.delete(id);
             this.hotQueue.splice(idx, 1);
             if (!this.warmSet.has(id)) {
@@ -1100,25 +1100,25 @@ export class ChaloSocketFeed {
             continue;
           }
           this.hotCursor = (idx + 1) % this.hotQueue.length;
-          considerOnce(id, 8, false);
+          considerOnce(id, 10, false);
         }
       }
 
-      if (this.warmQueue.length > 0 && onceBatch.length < 11) {
-        const count = Math.min(16, this.warmQueue.length);
-        for (let i = 0; i < count && onceBatch.length < 11; i++) {
+      if (this.warmQueue.length > 0 && onceBatch.length < 16) {
+        const count = Math.min(32, this.warmQueue.length);
+        for (let i = 0; i < count && onceBatch.length < 16; i++) {
           const id = this.warmQueue[this.warmCursor % this.warmQueue.length];
           this.warmCursor = (this.warmCursor + 1) % this.warmQueue.length;
-          if (!this.hotSet.has(id)) considerOnce(id, 11, true);
+          if (!this.hotSet.has(id)) considerOnce(id, 16, true);
         }
       }
 
-      if (this.coldQueue.length > 0 && onceBatch.length < 12) {
-        const count = Math.min(8, this.coldQueue.length);
-        for (let i = 0; i < count && onceBatch.length < 12; i++) {
+      if (this.coldQueue.length > 0 && onceBatch.length < 18) {
+        const count = Math.min(12, this.coldQueue.length);
+        for (let i = 0; i < count && onceBatch.length < 18; i++) {
           const id = this.coldQueue[this.coldCursor % this.coldQueue.length];
           this.coldCursor = (this.coldCursor + 1) % this.coldQueue.length;
-          if (!this.hotSet.has(id) && !this.warmSet.has(id)) considerOnce(id, 12, true);
+          if (!this.hotSet.has(id) && !this.warmSet.has(id)) considerOnce(id, 18, true);
         }
       }
 
