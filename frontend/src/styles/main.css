@@ -656,9 +656,10 @@ body {
 
 .ac-item {
   display: flex;
-  align-items: flex-start;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 4px 8px;
   width: 100%;
   padding: 10px 12px;
   cursor: pointer;
@@ -677,20 +678,20 @@ body {
 }
 
 .ac-item-name {
-  flex: 1 1 0%;
+  flex: 1 1 90px;
   min-width: 0;
   font-size: 13px;
   font-weight: 500;
   color: var(--text-primary);
-  white-space: normal;
-  overflow-wrap: break-word;
-  word-break: normal;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   line-height: 1.35;
 }
 
 .ac-item-hint {
-  flex: 0 1 auto;
-  max-width: 38%;
+  flex: 0 0 auto;
+  max-width: 100%;
   min-width: 0;
   font-size: 11px;
   color: var(--text-muted);
@@ -698,7 +699,7 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   text-align: right;
-  padding-top: 2px;
+  margin-left: auto;
 }
 
 @media (max-width: 420px) {
