@@ -23,6 +23,7 @@ export interface ProjectionResult {
   s: number;
   perpDist: number;
   isSnapped: boolean;
+  angleDiff?: number;
   lookahead: [number, number][];
 }
 
@@ -247,6 +248,7 @@ export class GeometryStore {
       s: Math.round(bestS),
       perpDist: Math.round(bestD),
       isSnapped,
+      angleDiff: hasHeading ? Math.round(bestAngleDiff) : 0,
       lookahead
     };
   }

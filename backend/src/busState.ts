@@ -1119,11 +1119,18 @@ export class BusStateStore {
 
     // 5. Heading-aware polyline projection & detour state
     const headingHint = rec.heading !== undefined ? rec.heading : (prevSlot !== undefined ? this.heading[prevSlot] : null);
+    const movedHintM = prevSlot !== undefined ? haversineMeters(prevLat, prevLng, rec.lat, rec.lng) : 0;
+    const speedHintMs = rec.speedKmh !== undefined ? (rec.speedKmh * 1000) / 3600 : (prevSlot !== undefined ? this.obsSpeedMs[prevSlot] : 0);
+    const isMovingWithHeading = headingHint !== null && Number.isFinite(headingHint) && (speedHintMs > 1.5 || movedHintM > 15);
     let proj = geometryStore.project(effectiveRouteId, dirStr, rec.lat, rec.lng, prevS, headingHint);
-    if (!rec.direction && effectiveRouteId > 0 && (!proj.isSnapped || proj.perpDist > 60)) {
+    if (effectiveRouteId > 0 && (
+      (!rec.direction && (!proj.isSnapped || proj.perpDist > 60)) ||
+      (isMovingWithHeading && (!proj.isSnapped || (proj.angleDiff ?? 0) > 120))
+    )) {
       const altDir: 'UP' | 'DOWN' = dirStr === 'UP' ? 'DOWN' : 'UP';
       const altProj = geometryStore.project(effectiveRouteId, altDir, rec.lat, rec.lng, null, headingHint);
-      if (altProj.isSnapped && (!proj.isSnapped || altProj.perpDist < proj.perpDist)) {
+      const altAligned = altProj.isSnapped && altProj.perpDist <= 60 && (!isMovingWithHeading || (altProj.angleDiff ?? 0) < 65);
+      if (altAligned && (!proj.isSnapped || (proj.angleDiff ?? 0) > 120 || altProj.perpDist < proj.perpDist)) {
         dirStr = altDir;
         proj = altProj;
       }
