@@ -2040,11 +2040,12 @@ class BussinApp {
       const firstBus = this.currentBuses.find(b => b[14] === Number(routeId));
       const tc = firstBus ? firstBus[20] : 'standard';
       const catColor = tc === 'express' ? '#C94605' : (tc === 'ac' ? '#157A4B' : (tc === 'feeder' ? '#7A4FD6' : '#2F5FD0'));
-      const usableBuses = Array.isArray(data.liveBuses) ? data.liveBuses.filter(b => b.lat && b.lng && b.ageSec <= (this.lastBackendCounts?.liveMaxAgeSec || 120)) : [];
+      const maxVisibleAge = this.lastBackendCounts?.delayedMaxAgeSec || 1800;
+      const usableBuses = Array.isArray(data.liveBuses) ? data.liveBuses.filter(b => b.lat && b.lng && (b.ageSec || 0) <= maxVisibleAge) : [];
       const dirBuses = directionFilter ? usableBuses.filter(b => (b.direction || 'UP') === directionFilter) : usableBuses;
       const routeBusIds = dirBuses.map(b => b.id);
       this.map.selectRoute(data.routeNo, Number(routeId), routeBusIds, directionFilter);
-      // Immediately ingest any liveBuses from /api/route/:id so all buses on the selected route draw immediately
+      // Immediately ingest any liveBuses from /api/route/:id (as partial update!) so all buses on the selected route draw immediately
       if (usableBuses.length > 0 && this.map?.interpolator) {
         const compact = usableBuses
           .map(b => [
@@ -2053,7 +2054,7 @@ class BussinApp {
             b.isExpress ? 1 : 0, Number(routeId), b.direction || 'UP', b.s || 0, b.speedMs || 0,
             b.fixTs || Date.now(), b.isSnapped ? 1 : 0, b.typeClass || tc
           ]);
-        this.map.interpolator.updateTelemetry(compact, [], Date.now(), false);
+        this.map.interpolator.updateTelemetry(compact, [], Date.now(), false, true);
       }
       this.map.showRoutePath(data.routeNo, pts, stops, catColor, dirBuses);
 
