@@ -1017,8 +1017,8 @@ export class RadarMap {
     inViewList.sort((a, c) => (a.p.sortKey || 0) - (c.p.sortKey || 0));
 
     const isPhone = isPhoneViewport();
-    const dotOnlyMode = (isPhone && (zoom < 12.5 || inViewList.length > 150)) || perfLevel >= 2;
-    const maxPills = perfLevel >= 3 ? 60 : (perfLevel >= 2 ? 120 : (isPhone ? 150 : Infinity));
+    const dotOnlyMode = isPhone && zoom < 10.0;
+    const maxPills = Infinity;
 
     const now = performance.now();
     const filterKey = `${this.selectedBusId}|${this.selectedRouteNo}|${this.activeFilter}|${perfLevel}|${this.theme}|${this.interpolator?.showOlderBuses ? 1 : 0}`;
