@@ -771,8 +771,14 @@ export class BmtcFeed {
             }
           }
 
-          candidates.sort((a, b) => b.ageSec - a.ageSec);
-          for (const c of candidates.slice(0, 3)) {
+          // Prioritize recently active aging vehicles (90s-480s) ahead of long-parked depot buses (>480s)
+          candidates.sort((a, b) => {
+            const aRecent = a.ageSec <= 480 ? 0 : 1;
+            const bRecent = b.ageSec <= 480 ? 0 : 1;
+            if (aRecent !== bRecent) return aRecent - bRecent;
+            return b.ageSec - a.ageSec;
+          });
+          for (const c of candidates.slice(0, 12)) {
             if (!this.running || this.client.killed) break;
             await this.pollVehicleNow(c.bvid);
           }

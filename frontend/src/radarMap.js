@@ -1241,17 +1241,18 @@ export class RadarMap {
     }
   }
 
-  selectRoute(routeNo, routeParentId = null, routeBusIds = null) {
+  selectRoute(routeNo, routeParentId = null, routeBusIds = null, directionFilter = null) {
     this.selectedRouteNo = routeNo;
     this.selectedRouteParentId = routeParentId ? Number(routeParentId) : null;
-    this.interpolator.setSelectedBus(this.selectedBusId, routeNo, this.selectedRouteParentId, routeBusIds);
+    this.selectedDirectionFilter = (directionFilter === 'UP' || directionFilter === 'DOWN') ? directionFilter : null;
+    this.interpolator.setSelectedBus(this.selectedBusId, routeNo, this.selectedRouteParentId, routeBusIds, this.selectedDirectionFilter);
     this.cachedDeclutteredGeoJson = null;
   }
 
   showRoutePath(routeNo, points, stops = [], color = '#2F5FD0', liveBuses = []) {
     this.lastRouteData = { routeNo, points, stops, color, liveBuses };
     this.selectedRouteNo = routeNo;
-    this.interpolator.setSelectedBus(this.selectedBusId, routeNo, this.selectedRouteParentId);
+    this.interpolator.setSelectedBus(this.selectedBusId, routeNo, this.selectedRouteParentId, null, this.selectedDirectionFilter);
     this.cachedDeclutteredGeoJson = null;
     if (!this.map || !this.isStyleReady) return;
 

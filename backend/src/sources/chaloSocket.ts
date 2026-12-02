@@ -1009,11 +1009,18 @@ export class ChaloSocketFeed {
       this.hasConnectedOnce = true;
       console.log(`[chalo-socket] Connected to ${conn.baseUrl}${conn.path} (id=${sock.id})`);
 
-      // Pace-restore all active continuous subscriptions after reconnect
+      // Pace-restore all active continuous subscriptions after reconnect (viewport & hot routes first)
       this.inFlightAcks.clear();
       this.pendingSubscribeQueue = [];
       this.pendingSubscribeSet.clear();
+      const hotRefs: string[] = [];
+      const otherRefs: string[] = [];
       for (const ref of this.subscribedRefs) {
+        const rid = ref.startsWith('routes:') ? ref.slice(7) : '';
+        if (this.viewportRefs.has(ref) || (rid && this.hotSet.has(rid))) hotRefs.push(ref);
+        else otherRefs.push(ref);
+      }
+      for (const ref of [...hotRefs, ...otherRefs]) {
         this.pendingSubscribeSet.add(ref);
         this.pendingSubscribeQueue.push(ref);
       }
@@ -1061,13 +1068,14 @@ export class ChaloSocketFeed {
       const onceBatch: string[] = [];
 
       const considerOnce = (id: string) => {
-        if (onceBatch.length >= 4) return;
+        if (onceBatch.length >= 6) return;
         const ref = `routes:${id}`;
         const sm = this.subscriptionMeta.get(ref);
         const rs = this.routeStats.get(id);
         const acked = Boolean(sm && sm.ackReceivedAt > 0);
+        // Re-poll active subscribed routes with `once` if pushes went silent (>35s)
         const silentActive = acked && rs && rs.lastBusCount > 0 &&
-          (now - Math.max(sm!.lastPushAt, sm!.lastOnceAt, sm!.ackReceivedAt)) > 90_000;
+          (now - Math.max(sm!.lastPushAt, sm!.lastOnceAt)) > 35_000;
         const recentlyQueried = rs && (now - rs.lastQueriedAt) < 15_000;
         if ((!acked || silentActive) && !recentlyQueried) {
           onceBatch.push(id);
@@ -1075,7 +1083,7 @@ export class ChaloSocketFeed {
       };
 
       if (this.hotQueue.length > 0) {
-        const count = Math.min(8, this.hotQueue.length);
+        const count = Math.min(16, this.hotQueue.length);
         for (let steps = 0; steps < count && this.hotQueue.length > 0; steps++) {
           const idx = this.hotCursor % this.hotQueue.length;
           const id = this.hotQueue[idx];
@@ -1096,9 +1104,9 @@ export class ChaloSocketFeed {
         }
       }
 
-      if (onceBatch.length < 4 && this.warmQueue.length > 0) {
-        const count = Math.min(6, this.warmQueue.length);
-        for (let i = 0; i < count && onceBatch.length < 4; i++) {
+      if (onceBatch.length < 6 && this.warmQueue.length > 0) {
+        const count = Math.min(12, this.warmQueue.length);
+        for (let i = 0; i < count && onceBatch.length < 6; i++) {
           const id = this.warmQueue[this.warmCursor % this.warmQueue.length];
           this.warmCursor = (this.warmCursor + 1) % this.warmQueue.length;
           if (!this.hotSet.has(id)) considerOnce(id);

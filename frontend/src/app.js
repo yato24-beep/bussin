@@ -1191,10 +1191,13 @@ class BussinApp {
             </div>
           </div>
 
-          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:16px;">
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:${st.otherStops.length > 0 && st.otherDest ? '8px' : '16px'};">
             <button class="btn-primary" id="btn-bus-follow">${this.isFollowingBus ? this.tr('stopFollowing') : this.tr('followBus')}</button>
             <button class="btn-secondary" id="btn-bus-show-all">${this.tr('showAllBuses')}</button>
           </div>
+          ${st.otherStops.length > 0 && st.otherDest ? `
+            <button class="btn-secondary" id="btn-bus-opposite-buses" style="margin-bottom:16px;">${this.tr('oppositeDirectionBuses', { dest: st.otherDest })}</button>
+          ` : ''}
 
           ${st.departures.length > 0 ? `
             <div class="meta-label-caps">${this.tr('todaysDepartures')} ${routeData?.departuresSource && routeData.departuresSource !== 'upstream' ? `(${routeData.departuresSource})` : ''}</div>
@@ -1254,7 +1257,15 @@ class BussinApp {
 
       document.getElementById('btn-bus-other-dir')?.addEventListener('click', () => {
         this.routeDirection = st.otherDir;
-        if (st.b.routeParentId) this.selectRouteById(st.b.routeParentId);
+        if (st.b.routeParentId) this.selectRouteById(st.b.routeParentId, st.otherDir);
+      });
+
+      document.getElementById('btn-bus-opposite-buses')?.addEventListener('click', () => {
+        this.isFollowingBus = false;
+        this.map.setFollowingBus(false);
+        this.map.selectBus(null);
+        this.routeDirection = st.otherDir;
+        if (st.b.routeParentId) this.selectRouteById(st.b.routeParentId, st.otherDir);
       });
 
       document.getElementById('btn-bus-follow')?.addEventListener('click', () => {
@@ -1945,17 +1956,19 @@ class BussinApp {
     });
   }
 
-  async selectRouteById(routeId) {
+  async selectRouteById(routeId, directionFilter = null) {
     try {
       const data = await api.getRouteDetails(routeId);
       this.selectedRoute = data;
       const stops = this.routeDirection === 'DOWN' && data.downStops?.length ? data.downStops : data.upStops;
+      const pts = this.routeDirection === 'DOWN' && data.downPoints?.length ? data.downPoints : data.points;
       const firstBus = this.currentBuses.find(b => b[14] === Number(routeId));
       const tc = firstBus ? firstBus[20] : 'standard';
       const catColor = tc === 'express' ? '#C94605' : (tc === 'ac' ? '#157A4B' : (tc === 'feeder' ? '#7A4FD6' : '#2F5FD0'));
       const usableBuses = Array.isArray(data.liveBuses) ? data.liveBuses.filter(b => b.lat && b.lng && b.ageSec <= (this.lastBackendCounts?.liveMaxAgeSec || 120)) : [];
-      const routeBusIds = usableBuses.map(b => b.id);
-      this.map.selectRoute(data.routeNo, Number(routeId), routeBusIds);
+      const dirBuses = directionFilter ? usableBuses.filter(b => (b.direction || 'UP') === directionFilter) : usableBuses;
+      const routeBusIds = dirBuses.map(b => b.id);
+      this.map.selectRoute(data.routeNo, Number(routeId), routeBusIds, directionFilter);
       // Immediately ingest any liveBuses from /api/route/:id so all buses on the selected route draw immediately
       if (usableBuses.length > 0 && this.map?.interpolator) {
         const compact = usableBuses
@@ -1967,7 +1980,7 @@ class BussinApp {
           ]);
         this.map.interpolator.updateTelemetry(compact, [], Date.now(), false);
       }
-      this.map.showRoutePath(data.routeNo, data.points, stops, catColor, data.liveBuses || []);
+      this.map.showRoutePath(data.routeNo, pts, stops, catColor, dirBuses);
 
       const banner = document.getElementById('route-banner');
       const bText = document.getElementById('route-banner-text');
