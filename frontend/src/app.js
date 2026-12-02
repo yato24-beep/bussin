@@ -86,7 +86,7 @@ class BussinApp {
       document.fonts.load('16px "Bricolage Grotesque"');
       document.fonts.load('14px "Instrument Sans"');
       document.fonts.load('14px "Barlow Semi Condensed"');
-    } catch {}
+    } catch { }
 
     this.renderShell();
     await this.initMap();
@@ -109,9 +109,9 @@ class BussinApp {
           try {
             performance.mark('bussin_first_buses_drawn');
             window.__perfLoadMs = Math.round(performance.now());
-          } catch {}
+          } catch { }
         }
-      } catch {}
+      } catch { }
     }
 
     this.startPolling();
@@ -143,7 +143,7 @@ class BussinApp {
   saveFilter(filter) {
     const valid = ['all', 'standard', 'ac', 'express', 'feeder'];
     this.activeFilter = valid.includes(filter) ? filter : 'all';
-    try { sessionStorage.setItem('bussin_filter_session', this.activeFilter); } catch {}
+    try { sessionStorage.setItem('bussin_filter_session', this.activeFilter); } catch { }
     this.updateFilterNotice();
   }
 
@@ -162,7 +162,7 @@ class BussinApp {
       filtered.unshift(item);
       this.recentSearches = filtered.slice(0, 5);
       localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(this.recentSearches));
-    } catch {}
+    } catch { }
   }
 
   t(en, kn) {
@@ -352,7 +352,11 @@ class BussinApp {
       const b = this.map.map.getBounds();
       if (!b) return;
       const bbox = `${b.getWest().toFixed(4)},${b.getSouth().toFixed(4)},${b.getEast().toFixed(4)},${b.getNorth().toFixed(4)}`;
-      api.reportViewport(bbox, this.selectedBus?.id || null);
+      const selId = this.selectedBus?.id || null;
+      if (!immediate && bbox === this._lastReportedBbox && selId === this._lastReportedSelId) return;
+      this._lastReportedBbox = bbox;
+      this._lastReportedSelId = selId;
+      api.reportViewport(bbox, selId);
     };
     if (immediate) send();
     else this._viewportDebounce = setTimeout(send, 250);
@@ -401,25 +405,41 @@ class BussinApp {
     });
 
     document.getElementById('rail-locate').addEventListener('click', () => {
-      if (navigator.geolocation) {
-        navigator.geolocation.getCurrentPosition(
-          (pos) => {
-            if (this.map?.map) {
-              this.map.map.flyTo({ center: [pos.coords.longitude, pos.coords.latitude], zoom: 15, duration: 800 });
-            }
-          },
-          () => this.map.recenter()
-        );
-      } else {
-        this.map.recenter();
+      if (!navigator.geolocation) {
+        this.showToast('Location is not supported on this browser');
+        return;
       }
+      const onPos = (pos) => {
+        const { longitude, latitude } = pos.coords;
+        if (this.map?.map && Number.isFinite(latitude) && Number.isFinite(longitude)) {
+          this.map.showUserLocation(longitude, latitude);
+          this.map.map.flyTo({ center: [longitude, latitude], zoom: 15, duration: 800 });
+        }
+      };
+      const onErr = (err) => {
+        if (err && err.code === 1) {
+          this.showToast('Location permission denied — allow location in browser settings');
+          return;
+        }
+        // Fallback to network/coarse location if high-accuracy GPS timed out indoors
+        navigator.geolocation.getCurrentPosition(
+          onPos,
+          () => this.showToast('Unable to get your current location'),
+          { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
+        );
+      };
+      navigator.geolocation.getCurrentPosition(
+        onPos,
+        onErr,
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 30000 }
+      );
     });
 
     document.getElementById('rail-theme').addEventListener('click', () => this.toggleTheme());
 
     document.getElementById('rail-lang').addEventListener('click', () => {
       this.lang = this.lang === 'en' ? 'kn' : 'en';
-      try { localStorage.setItem('bussin_lang', this.lang); } catch {}
+      try { localStorage.setItem('bussin_lang', this.lang); } catch { }
       this.applyLanguage();
     });
 
@@ -444,12 +464,16 @@ class BussinApp {
       chip.addEventListener('click', (e) => {
         document.querySelectorAll('.filter-chip:not(.sub-filter-chip)').forEach(c => c.classList.remove('active'));
         e.currentTarget.classList.add('active');
+        e.currentTarget.scrollIntoView?.({ inline: 'center', block: 'nearest', behavior: 'smooth' });
         this.saveFilter(e.currentTarget.dataset.filter);
         if (this.activeFilter !== 'express') {
           this.activeSubFilter = 'all';
           this.map?.interpolator?.setSubFilter('all');
         }
-        this.map.updateBuses(this.currentBuses, this.activeFilter, [], null, this.radarStatus === 'cached');
+        if (this.map) {
+          this.map.activeFilter = this.activeFilter;
+          this.map.interpolator?.setFilter(this.activeFilter);
+        }
         this.syncUnifiedCounts(true);
       });
     });
@@ -595,7 +619,7 @@ class BussinApp {
   toggleTheme() {
     this.theme = this.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', this.theme);
-    try { localStorage.setItem('bussin_theme', this.theme); } catch {}
+    try { localStorage.setItem('bussin_theme', this.theme); } catch { }
     const icon = document.getElementById('theme-icon');
     if (icon) icon.innerHTML = this.theme === 'dark' ? ICONS.sun : ICONS.moon;
     if (this.map) this.map.setTheme(this.theme);
@@ -743,11 +767,12 @@ class BussinApp {
           </div>
         `;
         html += validRecent.map((s, idx) => `
-          <div class="card-item recent-item" data-recent-idx="${idx}" style="display:flex; justify-content:space-between; align-items:center;">
-            <div style="min-width:0;">
+          <div class="card-item recent-item" data-recent-idx="${idx}" style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <div style="min-width:0; flex:1;">
               <div style="font-weight:600; word-break:break-word;">${s.title}</div>
               <div style="font-size:12px; color:var(--text-muted); word-break:break-word;">${s.subtitle || ''}</div>
             </div>
+            <button type="button" class="recent-del-btn" data-recent-idx="${idx}" aria-label="Remove recent search" title="Remove" style="flex:0 0 auto; width:28px; height:28px; border:none; background:transparent; color:var(--text-muted); font-size:16px; line-height:1; border-radius:999px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center;">&times;</button>
           </div>
         `).join('');
       }
@@ -844,8 +869,20 @@ class BussinApp {
 
     document.getElementById('btn-clear-recent')?.addEventListener('click', () => {
       this.recentSearches = [];
-      try { localStorage.removeItem(RECENT_SEARCHES_KEY); } catch {}
+      try { localStorage.removeItem(RECENT_SEARCHES_KEY); } catch { }
       this.renderDrawerContent();
+    });
+
+    container.querySelectorAll('.recent-del-btn').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.recentIdx);
+        if (Number.isFinite(idx) && idx >= 0 && idx < (this.recentSearches || []).length) {
+          this.recentSearches.splice(idx, 1);
+          try { localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(this.recentSearches)); } catch {}
+          this.renderDrawerContent();
+        }
+      });
     });
 
     container.querySelectorAll('.recent-item').forEach(el => {
@@ -1029,8 +1066,8 @@ class BussinApp {
       const nextStopName = isTripDone
         ? this.tr('atTerminus')
         : (b.dirUnclear && !isDetour
-            ? this.tr('nextStopUnclear')
-            : (clientEta.nextStopName || b.nextStop || busData?.trip?.nextstop || (stops[0]?.name) || (isLoading ? this.tr('loadingNextStop') : this.tr('nextStopUnavailable'))));
+          ? this.tr('nextStopUnclear')
+          : (clientEta.nextStopName || b.nextStop || busData?.trip?.nextstop || (stops[0]?.name) || (isLoading ? this.tr('loadingNextStop') : this.tr('nextStopUnavailable'))));
       const rawEta = b.eta || busData?.trip?.eta || '';
       const baseEtaDisplay = isTripDone ? this.tr('completed') : (clientEta.etaRangeStr ? `${clientEta.etaRangeStr}` : formatEtaDisplayIst(rawEta, clientEta, isStopped));
       const departures = routeData?.departures || [];
@@ -1238,10 +1275,10 @@ class BussinApp {
             <div class="meta-label-caps">${this.tr('todaysDepartures')} ${routeData?.departuresSource && routeData.departuresSource !== 'upstream' ? `(${routeData.departuresSource})` : ''}</div>
             <div class="departures-scroll tabular-nums">
               ${st.departures.slice(0, 16).map(t => {
-                let isNext = false;
-                if (!nextMarked && t >= nowHm) { isNext = true; nextMarked = true; }
-                return `<span class="dep-chip ${isNext ? 'next' : ''}">${t}${isNext ? this.tr('nextDepTag') : ''}</span>`;
-              }).join('')}
+        let isNext = false;
+        if (!nextMarked && t >= nowHm) { isNext = true; nextMarked = true; }
+        return `<span class="dep-chip ${isNext ? 'next' : ''}">${t}${isNext ? this.tr('nextDepTag') : ''}</span>`;
+      }).join('')}
             </div>
           ` : ''}
 
@@ -1384,7 +1421,7 @@ class BussinApp {
         .catch(() => null);
 
       await Promise.all([routePromise, busPromise]);
-    } catch {}
+    } catch { }
   }
 
   renderDirectionsView(container) {
@@ -2106,7 +2143,7 @@ class BussinApp {
             banner.style.display = 'inline-flex';
           }
         }
-      }).catch(() => {});
+      }).catch(() => { });
     }
     this.openDrawer('bus');
   }
@@ -2288,7 +2325,7 @@ class BussinApp {
               this.map.interpolator.setRouteGeom(rid, g.up, g.down || []);
             }
           }
-        } catch {}
+        } catch { }
       }
     } finally {
       for (const rid of needed) this._routePrefetchInFlight.delete(rid);
@@ -2351,11 +2388,15 @@ class BussinApp {
       this.fetchAndRenderBuses();
     } else {
       if (!this._autoRefreshTimer) {
+        const saveData = typeof navigator !== 'undefined' && navigator.connection?.saveData;
+        const refreshMs = (saveData || (typeof window !== 'undefined' && window.innerWidth <= 960)) ? 20000 : 12000;
         this._autoRefreshTimer = setInterval(() => {
           if (typeof document !== 'undefined' && document.hidden) return;
+          // Skip redundant full /api/buses poll while SSE is actively delivering updates
+          if (this._lastSseAt && Date.now() - this._lastSseAt < 12000) return;
           this.reportViewportToBackend();
           this.fetchAndRenderBuses(true);
-        }, 5000);
+        }, refreshMs);
       }
       if (!this._sseWatchdog) {
         this._sseWatchdog = setInterval(() => {
@@ -2412,8 +2453,8 @@ class BussinApp {
     const filteredLiveTotal = this.activeFilter === 'all'
       ? (counts.all ?? trackFiltered)
       : (this.activeFilter === 'express' && (this.activeSubFilter || 'all') !== 'all'
-          ? (subCounts?.[this.activeSubFilter] ?? trackFiltered)
-          : (counts[this.activeFilter] ?? trackFiltered));
+        ? (subCounts?.[this.activeSubFilter] ?? trackFiltered)
+        : (counts[this.activeFilter] ?? trackFiltered));
 
     this.lastUnifiedCounts = { counts, subCounts, filteredLiveTotal, inViewLiveCount };
     this.totalBusCount = counts.all;
@@ -2521,8 +2562,9 @@ class BussinApp {
       notice.style.display = 'none';
       return;
     }
+    const inView = this.lastUnifiedCounts?.inViewLiveCount ?? 0;
     const labels = {
-      standard: this.tr('filterStandardLong'),
+      standard: inView === 1 ? this.tr('filterStandardLong') : (this.lang === 'en' ? 'Standard buses' : this.tr('filterStandardLong')),
       ac: this.tr('filterAcLong'),
       express: this.tr('filterExpressLong'),
       feeder: this.tr('filterFeederLong'),
@@ -2530,7 +2572,6 @@ class BussinApp {
     const shown = this.activeFilter === 'all'
       ? (this.lastCounts?.live ?? this.totalBusCount)
       : (this.lastCounts?.[this.activeFilter] ?? this.lastUnifiedCounts?.filteredLiveTotal ?? 0);
-    const inView = this.lastUnifiedCounts?.inViewLiveCount ?? 0;
     const label = labels[this.activeFilter] || this.activeFilter;
     const zoomBtn = document.getElementById('btn-filter-zoom-out');
     if (inView === 0 && shown > 0) {
@@ -2637,7 +2678,7 @@ class BussinApp {
       if (dbgDeclutter && ds) {
         const h = ds.hidden || {};
         const hidTotal = (h.stale || 0) + (h.filtered || 0) + (h.unverified || 0);
-        dbgDeclutter.innerText = `${ds.inView}/${ds.drawn}/${ds.clustered}/${hidTotal}(s:${h.stale||0},f:${h.filtered||0},u:${h.unverified||0})`;
+        dbgDeclutter.innerText = `${ds.inView}/${ds.drawn}/${ds.clustered}/${hidTotal}(s:${h.stale || 0},f:${h.filtered || 0},u:${h.unverified || 0})`;
       }
       document.getElementById('dbg-interp').innerText = `${m.interpMs}ms`;
       document.getElementById('dbg-setdata').innerText = `${m.sourceUpdateMs}ms`;
