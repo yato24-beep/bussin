@@ -973,10 +973,9 @@ export class BusInterpolator {
 
       const isSelected = track.id === this.selectedBusId;
       const routeMatched = (this.selectedRouteNo && track.route === this.selectedRouteNo) ||
-        (this.selectedRouteParentId && track.routeParentId === this.selectedRouteParentId) ||
-        this.selectedRouteBusIds.has(track.id);
+        (this.selectedRouteParentId && track.routeParentId === this.selectedRouteParentId);
       const dirMatched = !this.selectedDirectionFilter || (track.direction || 'UP') === this.selectedDirectionFilter;
-      const isRouteMatch = routeMatched && dirMatched;
+      const isRouteMatch = this.selectedRouteBusIds.has(track.id) || (routeMatched && dirMatched);
 
       // Temporarily hide unrelated buses when a bus or route/direction is selected
       const hasActiveSelection = this.selectedBusId !== null || Boolean(this.selectedRouteNo || this.selectedRouteParentId || this.selectedDirectionFilter);
@@ -1020,7 +1019,7 @@ export class BusInterpolator {
         track.fadeInStartAt = now;
       }
 
-      if (!this.showOlderBuses && track.olderHidden && !isSelected) {
+      if (!this.showOlderBuses && track.olderHidden && !isSelected && !this.selectedRouteBusIds.has(track.id)) {
         hidden.stale++;
         continue;
       }

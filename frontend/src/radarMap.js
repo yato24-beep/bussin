@@ -1459,7 +1459,10 @@ export class RadarMap {
   showRoutePath(routeNo, points, stops = [], color = '#2F5FD0', liveBuses = []) {
     this.lastRouteData = { routeNo, points, stops, color, liveBuses };
     this.selectedRouteNo = routeNo;
-    this.interpolator.setSelectedBus(this.selectedBusId, routeNo, this.selectedRouteParentId, null, this.selectedDirectionFilter);
+    const busIds = Array.isArray(liveBuses) && liveBuses.length > 0
+      ? liveBuses.map(b => b.id)
+      : Array.from(this.interpolator.selectedRouteBusIds || []);
+    this.interpolator.setSelectedBus(this.selectedBusId, routeNo, this.selectedRouteParentId, busIds, this.selectedDirectionFilter);
     this.cachedDeclutteredGeoJson = null;
     if (!this.map || !this.isStyleReady) return;
 

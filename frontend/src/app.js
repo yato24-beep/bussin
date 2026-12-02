@@ -353,9 +353,11 @@ class BussinApp {
       if (!b) return;
       const bbox = `${b.getWest().toFixed(4)},${b.getSouth().toFixed(4)},${b.getEast().toFixed(4)},${b.getNorth().toFixed(4)}`;
       const selId = this.selectedBus?.id || null;
-      if (!immediate && bbox === this._lastReportedBbox && selId === this._lastReportedSelId) return;
+      const nowMs = Date.now();
+      if (!immediate && bbox === this._lastReportedBbox && selId === this._lastReportedSelId && (nowMs - (this._lastViewportSentAt || 0)) < 15000) return;
       this._lastReportedBbox = bbox;
       this._lastReportedSelId = selId;
+      this._lastViewportSentAt = nowMs;
       api.reportViewport(bbox, selId);
     };
     if (immediate) send();
@@ -1392,6 +1394,13 @@ class BussinApp {
           }
           this._routeDetailsCache.set(bus.routeParentId, routeData);
           if (this.selectedBus?.id === bus.id && this.currentTab === 'bus') {
+            if (Array.isArray(routeData.liveBuses) && this.map) {
+              const busDir = bus.direction || 'UP';
+              const dirBusIds = routeData.liveBuses
+                .filter(x => (x.direction || 'UP') === busDir)
+                .map(x => x.id);
+              this.map.selectRoute(routeData.routeNo || bus.route, bus.routeParentId || routeData.routeId, dirBusIds, busDir);
+            }
             patchCard(resolvedBusData, resolvedRouteData, false);
           }
           return routeData;
