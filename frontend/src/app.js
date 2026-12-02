@@ -1389,10 +1389,23 @@ class BussinApp {
           this._routeDetailsCache.set(bus.routeParentId, routeData);
           if (this.selectedBus?.id === bus.id && this.currentTab === 'bus') {
             if (Array.isArray(routeData.liveBuses) && this.map) {
+              const maxVis = this.lastBackendCounts?.delayedMaxAgeSec || 1800;
+              const usable = routeData.liveBuses.filter(x => x.lat && x.lng && (x.ageSec || 0) <= maxVis);
               const busDir = bus.direction || 'UP';
-              const dirBusIds = routeData.liveBuses
+              const dirBusIds = usable
                 .filter(x => (x.direction || 'UP') === busDir)
                 .map(x => x.id);
+              if (usable.length > 0 && this.map.interpolator) {
+                const tc = bus.typeClass || 'standard';
+                const compact = usable.map(x => [
+                  x.id, x.plate || `BMTC-${x.id}`, x.route || routeData.routeNo || bus.route, x.lat, x.lng,
+                  x.heading || 0, x.speed || 0, x.typeCode || 0, x.nextStop || '', x.eta || '',
+                  x.ageSec || 0, x.isOffRoute ? 1 : 0, [], x.isExpress ? 1 : 0,
+                  Number(bus.routeParentId || routeData.routeId || 0), x.direction || 'UP',
+                  x.s || 0, x.speedMs || 0, x.fixTs || Date.now(), x.isSnapped ? 1 : 0, x.typeClass || tc
+                ]);
+                this.map.interpolator.updateTelemetry(compact, [], Date.now(), false, true);
+              }
               this.map.selectRoute(routeData.routeNo || bus.route, bus.routeParentId || routeData.routeId, dirBusIds, busDir);
             }
             patchCard(resolvedBusData, resolvedRouteData, false);
@@ -2201,7 +2214,8 @@ class BussinApp {
     const refBtn = document.getElementById('btn-manual-refresh');
     if (manualRefresh && refBtn) refBtn.style.opacity = '0.5';
     try {
-      const bbox = manualRefresh ? null : (this.map ? this.map.getBBoxString() : null);
+      const isInitialLoad = !this.map?.interpolator?.busTracks?.size;
+      const bbox = (manualRefresh || isInitialLoad) ? null : (this.map ? this.map.getBBoxString() : null);
       const zoom = this.map?.map ? this.map.map.getZoom() : null;
       const selectedRoute = this.selectedRoute?.routeParentId || this.selectedBus?.routeParentId || null;
       const data = await api.fetchBuses(bbox, null, zoom, selectedRoute);
