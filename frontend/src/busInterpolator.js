@@ -909,6 +909,12 @@ export class BusInterpolator {
         track.opacity = 1.0;
       }
 
+      const hasActiveRouteFilter = Boolean(this.selectedRouteNo || this.selectedRouteParentId || this.selectedDirectionFilter);
+      const isDimmed = hasActiveRouteFilter && !isRouteMatch && !isSelected;
+      if (isDimmed) {
+        track.opacity = Math.min(track.opacity, 0.14);
+      }
+
       if (now < this._tabResumeFadeUntil) {
         track.isRespawnFrame = true;
         track.respawnFadeAt = now;
@@ -1097,7 +1103,7 @@ export class BusInterpolator {
           subFamily: track.subFamily || 'std',
           isSelected: isSelected ? 1 : 0,
           isRouteMatch: isRouteMatch ? 1 : 0,
-          isDimmed: 0,
+          isDimmed: (Boolean(this.selectedRouteNo || this.selectedRouteParentId || this.selectedDirectionFilter) && !isRouteMatch && !isSelected) ? 1 : 0,
           isStale5m: track.isStale5m ? 1 : 0,
           isParkedDisplay: track.isParkedDisplay ? 1 : 0,
           hasRouteGeom: track.hasRouteGeom ? 1 : 0,

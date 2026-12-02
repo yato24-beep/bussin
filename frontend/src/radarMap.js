@@ -858,7 +858,7 @@ export class RadarMap {
 
     const pillPriorityList = [...inViewList].sort((a, c) => {
       const pa = a.f.properties, pc = c.f.properties;
-      const prio = (p) => p.isSelected ? 3 : (!p.isStale5m && !p.isStopped ? 2 : (!p.isStale5m ? 1 : 0));
+      const prio = (p) => p.isSelected ? 4 : (p.isRouteMatch ? 3 : (!p.isStale5m && !p.isStopped ? 2 : (!p.isStale5m ? 1 : 0)));
       const diff = prio(pc) - prio(pa);
       return diff !== 0 ? diff : (pc.sortKey || 0) - (pa.sortKey || 0);
     });
@@ -874,7 +874,7 @@ export class RadarMap {
       const pt = this.map.project([lng, lat]);
       projectedPts.set(p.id, pt);
 
-      const suffix = p.isSelected ? '_selected' : (p.isStale5m ? '_stale' : (p.isStopped ? '_stopped' : ''));
+      const suffix = (p.isSelected || p.isRouteMatch) ? '_selected' : (p.isStale5m ? '_stale' : (p.isStopped ? '_stopped' : ''));
       const sc = p.serviceClass || 'standard';
       const baseLabel = p.routeLabel || p.shortRoute || p.route || '?';
       const label = (this.interpolator?.showOlderBuses && (p.isParkedDisplay || (p.isStale5m && p.ageMin >= 5))) ? `${baseLabel} · last seen ${p.ageMin}m ago` : baseLabel;
@@ -922,7 +922,7 @@ export class RadarMap {
       const pt = projectedPts.get(p.id);
       if (!pt) continue;
 
-      const suffix = p.isSelected ? '_selected' : (p.isStale5m ? '_stale' : (p.isStopped ? '_stopped' : ''));
+      const suffix = (p.isSelected || p.isRouteMatch) ? '_selected' : (p.isStale5m ? '_stale' : (p.isStopped ? '_stopped' : ''));
       const sc = p.serviceClass || 'standard';
       const baseLabel = p.routeLabel || p.shortRoute || p.route || '?';
       const label = (this.interpolator?.showOlderBuses && (p.isParkedDisplay || (p.isStale5m && p.ageMin >= 5))) ? `${baseLabel} · last seen ${p.ageMin}m ago` : baseLabel;

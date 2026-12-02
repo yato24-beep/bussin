@@ -687,7 +687,24 @@ class BussinApp {
             <div class="bus-stat-val tabular-nums">${stops.length}</div>
           </div>
         </div>
-        ${(r.liveBuses?.length || 0) === 0 ? `<div style="padding:8px 10px; margin-bottom:10px; border-radius:8px; background:var(--bg-surface-muted); font-size:12px; color:var(--text-secondary);">${this.tr('noLiveBusPositionsBanner')}</div>` : ''}
+        ${(() => {
+          const dirBuses = (r.liveBuses || []).filter(b => (b.direction || 'UP') === this.routeDirection);
+          if (dirBuses.length === 0) return `<div style="padding:8px 10px; margin-bottom:10px; border-radius:8px; background:var(--bg-surface-muted); font-size:12px; color:var(--text-secondary);">${this.tr('noLiveBusPositionsBanner')}</div>`;
+          return `
+            <div class="section-label">${this.tr('liveTowards', { dest: activeDest })} (${dirBuses.length})</div>
+            <div style="margin-bottom:12px;">
+              ${dirBuses.map(b => `
+                <div class="card-item dir-live-bus-item" data-bus-id="${b.id}" data-lat="${b.lat}" data-lng="${b.lng}" style="padding:8px 12px; display:flex; justify-content:space-between; align-items:center; cursor:pointer;">
+                  <div>
+                    <div style="font-size:13px; font-weight:700; color:var(--text-primary);" class="tabular-nums">${escapeHtml(b.plate || String(b.id))}</div>
+                    <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(b.route || r.routeNo)} &middot; ${b.speed > 0 ? `${b.speed} km/h` : this.tr('stoppedZero')}</div>
+                  </div>
+                  <span class="tabular-nums" style="font-size:11px; font-weight:600; color:${b.ageSec <= 120 ? 'var(--speed-healthy)' : 'var(--status-cached)'};">${formatAge(b.ageSec || 0, this.lang)}</span>
+                </div>
+              `).join('')}
+            </div>
+          `;
+        })()}
         <div class="section-label">${this.tr('stopsTowards', { dest: activeDest })}</div>
         <div>
           ${stops.map(s => `
@@ -857,12 +874,30 @@ class BussinApp {
       if (this.selectedRoute) {
         const stops = dir === 'DOWN' && this.selectedRoute.downStops?.length ? this.selectedRoute.downStops : this.selectedRoute.upStops;
         const pts = dir === 'DOWN' && this.selectedRoute.downPoints?.length ? this.selectedRoute.downPoints : this.selectedRoute.points;
-        this.map.showRoutePath(this.selectedRoute.routeNo, pts, stops);
+        const dirBuses = (this.selectedRoute.liveBuses || []).filter(b => (b.direction || 'UP') === dir);
+        this.map.selectRoute(this.selectedRoute.routeNo, Number(this.selectedRoute.routeId), dirBuses.map(b => b.id), dir);
+        this.map.showRoutePath(this.selectedRoute.routeNo, pts, stops, '#2F5FD0', dirBuses);
       }
       this.renderDrawerContent();
     };
     document.getElementById('btn-dir-up')?.addEventListener('click', () => setDir('UP'));
     document.getElementById('btn-dir-down')?.addEventListener('click', () => setDir('DOWN'));
+
+    container.querySelectorAll('.dir-live-bus-item').forEach(el => {
+      el.addEventListener('click', () => {
+        const bid = Number(el.dataset.busId);
+        const lat = parseFloat(el.dataset.lat);
+        const lng = parseFloat(el.dataset.lng);
+        const meta = this.map?.activeBusMetadata?.get(bid);
+        if (meta) {
+          this.map.selectBus(bid);
+          this.showBusTelemetry(meta);
+        }
+        if (!isNaN(lat) && !isNaN(lng) && this.map?.map) {
+          this.map.map.flyTo({ center: [lng, lat], zoom: Math.max(15, this.map.map.getZoom()), duration: 600 });
+        }
+      });
+    });
 
     container.querySelectorAll('.popular-route-item').forEach(el => {
       el.addEventListener('click', () => this.selectRouteById(el.dataset.routeId));
