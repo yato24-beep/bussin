@@ -778,14 +778,15 @@ export class BmtcFeed {
             if (aRecent !== bRecent) return aRecent - bRecent;
             return b.ageSec - a.ageSec;
           });
-          for (const c of candidates.slice(0, 24)) {
+          const batch = candidates.slice(0, 30);
+          for (let i = 0; i < batch.length; i += 6) {
             if (!this.running || this.client.killed) break;
-            await this.pollVehicleNow(c.bvid);
+            await Promise.allSettled(batch.slice(i, i + 6).map(c => this.pollVehicleNow(c.bvid)));
           }
         }
       } catch {} finally {
         if (this.running) {
-          this.vehiclePollTimer = setTimeout(run, 2500);
+          this.vehiclePollTimer = setTimeout(run, 2000);
         }
       }
     };

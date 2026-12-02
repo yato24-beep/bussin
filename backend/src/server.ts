@@ -462,6 +462,9 @@ app.get('/api/route/:id', async (req) => {
     if (busState.routeParentId[slot] !== id) continue;
     const ageSec = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
     if (ageSec > CONFIG.DELAYED_MAX_AGE_SEC) continue;
+    if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled() && ageSec >= 30 && busState.bmtcVehicleIds[slot] > 0 && liveBuses.length < 12) {
+      bmtcManager.feed.pollVehicleNow(busState.bmtcVehicleIds[slot]).catch(() => {});
+    }
     liveBuses.push({
       id: busState.ids[slot],
       plate: busState.plates[slot],
