@@ -462,13 +462,18 @@ app.get('/api/route/:id', async (req) => {
     bmtcManager.recordViewportRoutes([id]);
     routePollPromise = bmtcManager.feed.pollRouteNow(id).catch(() => null);
   }
+  let chaloTriggered = false;
   if (CONFIG.CHALO_ENABLED && routeForTrigger?.routeNo) {
     for (const m of chaloManager.catalogue.findRoutesByName(routeForTrigger.routeNo)) {
       chaloManager.socketFeed.requestOnce(`routes:${m.routeId}`);
+      chaloTriggered = true;
     }
   }
-  if (routePollPromise) {
-    await Promise.race([routePollPromise, new Promise(r => setTimeout(r, 1200))]);
+  const waitTasks: Promise<any>[] = [];
+  if (routePollPromise) waitTasks.push(routePollPromise);
+  if (chaloTriggered) waitTasks.push(new Promise(r => setTimeout(r, 350)));
+  if (waitTasks.length > 0) {
+    await Promise.race([Promise.allSettled(waitTasks), new Promise(r => setTimeout(r, 1200))]);
   }
   const g = await ensureRouteGeometry(id);
   const route = routeStore.getRoute(id);
@@ -477,10 +482,12 @@ app.get('/api/route/:id', async (req) => {
   const downStops = (rs?.down?.length) ? rs.down : ensureRouteStops(id, route?.routeNo || '', 'DOWN', g.down || []);
   const gtfsMeta = gtfsLookup.getRouteOriginDest(route?.routeNo || '');
   const now = Date.now();
+  const normTargetRoute = String(route?.routeNo || '').trim().toUpperCase().replace(/\s+/g, ' ');
   const liveBuses: any[] = [];
   for (const slot of busState.getDeduplicatedSlots()) {
     if (busState.isCached[slot] === 1) continue;
-    if (busState.routeParentId[slot] !== id) continue;
+    const slotRoute = String(busState.routeNos[slot] || '').trim().toUpperCase().replace(/\s+/g, ' ');
+    if (busState.routeParentId[slot] !== id && (!normTargetRoute || slotRoute !== normTargetRoute)) continue;
     const ageSec = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
     if (ageSec > CONFIG.DELAYED_MAX_AGE_SEC) continue;
     if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled() && ageSec >= 30 && liveBuses.length < 12) {
