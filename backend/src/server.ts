@@ -56,6 +56,31 @@ await app.register(cors, {
     cb(null, allowedOrigins.includes(origin));
   },
 });
+app.addHook('onSend', async (req, reply, payload) => {
+  const corsOrigin = resolveCorsOrigin(req.headers.origin);
+  if (corsOrigin && !reply.hasHeader('access-control-allow-origin')) {
+    reply.header('Access-Control-Allow-Origin', corsOrigin);
+    reply.header('Vary', 'Origin');
+  }
+  return payload;
+});
+app.setNotFoundHandler((req, reply) => {
+  const corsOrigin = resolveCorsOrigin(req.headers.origin);
+  if (corsOrigin) {
+    reply.header('Access-Control-Allow-Origin', corsOrigin);
+    reply.header('Vary', 'Origin');
+  }
+  return reply.code(404).send({ error: 'Not Found' });
+});
+app.setErrorHandler((err, req, reply) => {
+  const corsOrigin = resolveCorsOrigin(req.headers.origin);
+  if (corsOrigin) {
+    reply.header('Access-Control-Allow-Origin', corsOrigin);
+    reply.header('Vary', 'Origin');
+  }
+  const status = (err as any)?.statusCode || 500;
+  return reply.code(status).send({ error: (err as any)?.message || 'Internal Server Error' });
+});
 await app.register(compress, { threshold: 1024 });
 
 // SSE client registry with backpressure & cap
@@ -503,6 +528,19 @@ app.get('/api/stops', (req) => {
   }
   const stops = routeStore.searchStops(q, 25);
   return { query: q, total: stops.length, stops };
+});
+
+app.get('/api/road-distance', (req, reply) => {
+  const q = req.query as any;
+  const fromLat = parseFloat(q.fromLat);
+  const fromLng = parseFloat(q.fromLng);
+  const toLat = parseFloat(q.toLat);
+  const toLng = parseFloat(q.toLng);
+  if (![fromLat, fromLng, toLat, toLng].every(Number.isFinite)) {
+    return reply.code(400).send({ error: 'Invalid coordinates' });
+  }
+  const straightM = haversineDistanceKm(fromLat, fromLng, toLat, toLng) * 1000;
+  return { distanceM: Math.round(straightM * 1.25), straightM: Math.round(straightM) };
 });
 
 app.get('/api/fare', async (req, reply) => {
