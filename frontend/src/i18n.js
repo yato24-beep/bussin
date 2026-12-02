@@ -106,6 +106,7 @@ export const TRANSLATIONS = {
 
     // Route Card
     towards: 'Towards {dest}',
+    both: 'Both',
     terminus: 'Terminus',
     originFallback: 'Origin',
     liveTowards: 'Live towards {dest}',
@@ -330,6 +331,7 @@ export const TRANSLATIONS = {
 
     // Route Card
     towards: '{dest} ಕಡೆಗೆ',
+    both: 'ಎರಡೂ',
     terminus: 'ಅಂತಿಮ ನಿಲ್ದಾಣ',
     originFallback: 'ಪ್ರಾರಂಭ',
     liveTowards: '{dest} ಕಡೆಗೆ ಲೈವ್',

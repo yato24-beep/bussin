@@ -1711,15 +1711,22 @@ export class BusStateStore {
       if (onlyDirty && !this.dirty[slot]) continue;
       if (sinceTs > 0 && this.lastSeen[slot] <= sinceTs) continue;
 
-      const isSel = selectedRoute && (String(this.routeParentId[slot]) === selectedRoute || this.routeNos[slot] === selectedRoute);
+      const selParts = selectedRoute ? selectedRoute.split(':') : [];
+      const selIdOrNo = selParts[0] || '';
+      const selNo = selParts[1] || '';
+      const selDir = selParts[2] === 'UP' || selParts[2] === 'DOWN' ? selParts[2] : '';
+      const dirStr: 'UP' | 'DOWN' = this.direction[slot] === 1 ? 'DOWN' : 'UP';
+      const isSel = Boolean(
+        selectedRoute &&
+        (String(this.routeParentId[slot]) === selIdOrNo || this.routeNos[slot] === selIdOrNo || (selNo && this.routeNos[slot] === selNo)) &&
+        (!selDir || dirStr === selDir)
+      );
       if (bbox && !isSel) {
         if (this.lng[slot] < bbox[0] - marginLng || this.lng[slot] > bbox[2] + marginLng ||
             this.lat[slot] < bbox[1] - marginLat || this.lat[slot] > bbox[3] + marginLat) {
           continue;
         }
       }
-
-      const dirStr: 'UP' | 'DOWN' = this.direction[slot] === 1 ? 'DOWN' : 'UP';
       const stateStr = st === STATE_PARKED ? 'parked' : (st === STATE_DELAYED ? 'delayed' : 'live');
       const hasGeom = geometryStore.getCorridor(this.routeParentId[slot], dirStr) ? 1 : 0;
 

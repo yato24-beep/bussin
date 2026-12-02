@@ -35,6 +35,7 @@ export class BmtcClient {
 
   private consecutiveFailures = 0;
   private circuitOpenedAt = 0;
+  private halfOpenProbeInFlight = false;
   private cooldownUntil = 0;
   private lastThrottleAt = 0;
   private lastRecoverAt = Date.now();
@@ -102,10 +103,17 @@ export class BmtcClient {
   private checkCircuit(): void {
     if (this.circuitState === 'OPEN') {
       if ((Date.now() - this.circuitOpenedAt) >= 30_000) {
+        if (this.halfOpenProbeInFlight) {
+          throw new Error('BMTC circuit breaker HALF_OPEN probe in flight');
+        }
         this.circuitState = 'HALF_OPEN';
+        this.halfOpenProbeInFlight = true;
+        this.consecutiveFailures = 0;
       } else {
         throw new Error('BMTC circuit breaker OPEN');
       }
+    } else if (this.circuitState === 'HALF_OPEN' && this.halfOpenProbeInFlight) {
+      throw new Error('BMTC circuit breaker HALF_OPEN probe in flight');
     }
   }
 
@@ -184,6 +192,7 @@ export class BmtcClient {
         this.consecutiveFailures = 0;
         if (this.circuitState === 'HALF_OPEN') {
           this.circuitState = 'CLOSED';
+          this.halfOpenProbeInFlight = false;
         }
         busState.arbiter.recordSuccess('bmtc', latencyMs);
         return parsed;
@@ -205,7 +214,11 @@ export class BmtcClient {
     }
 
     this.consecutiveFailures++;
-    if (this.consecutiveFailures >= 12) {
+    if (this.circuitState === 'HALF_OPEN') {
+      this.halfOpenProbeInFlight = false;
+      this.circuitState = 'OPEN';
+      this.circuitOpenedAt = Date.now();
+    } else if (this.consecutiveFailures >= 12) {
       this.circuitState = 'OPEN';
       this.circuitOpenedAt = Date.now();
     }

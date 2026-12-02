@@ -434,15 +434,19 @@ app.get('/api/route-geom/:id', async (req) => {
 
 app.get('/api/route/:id', async (req) => {
   const id = Number((req.params as any).id);
+  const reqDir = String((req.query as any)?.direction || 'BOTH').trim().toUpperCase();
   const routeForTrigger = routeStore.getRoute(id);
   if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled() && id > 0) {
     bmtcManager.recordViewportRoutes([id]);
     bmtcManager.feed.pollRouteNow(id).catch(() => {});
   }
-  if (CONFIG.CHALO_ENABLED && routeForTrigger?.routeNo) {
-    for (const m of chaloManager.catalogue.findRoutesByName(routeForTrigger.routeNo)) {
-      chaloManager.socketFeed.requestOnce(`routes:${m.routeId}`);
-    }
+  const chaloMatches = (CONFIG.CHALO_ENABLED && routeForTrigger?.routeNo)
+    ? chaloManager.catalogue.findRoutesByName(routeForTrigger.routeNo)
+    : [];
+  const familyChaloIds = new Set<string>();
+  for (const m of chaloMatches) {
+    familyChaloIds.add(m.routeId);
+    if (CONFIG.CHALO_ENABLED) chaloManager.socketFeed.requestOnce(`routes:${m.routeId}`);
   }
   const g = await ensureRouteGeometry(id);
   const route = routeStore.getRoute(id);
@@ -450,14 +454,51 @@ app.get('/api/route/:id', async (req) => {
   const upStops = (rs?.up?.length) ? rs.up : ensureRouteStops(id, route?.routeNo || '', 'UP', g.up || []);
   const downStops = (rs?.down?.length) ? rs.down : ensureRouteStops(id, route?.routeNo || '', 'DOWN', g.down || []);
   const gtfsMeta = gtfsLookup.getRouteOriginDest(route?.routeNo || '');
+
+  const normStop = (s: string) => String(s || '').toLowerCase().replace(/\([^)]*\)/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  const upOrigin = normStop(upStops?.[0]?.name || gtfsMeta?.origin || '');
+  const upDest = normStop(upStops?.[upStops.length - 1]?.name || gtfsMeta?.destination || '');
+  const downOrigin = normStop(downStops?.[0]?.name || upDest);
+  const downDest = normStop(downStops?.[downStops.length - 1]?.name || upOrigin);
+  const stopMatches = (a: string, b: string) => Boolean(a && b && (a === b || a.includes(b) || b.includes(a)));
+
+  const chaloRoutes = chaloMatches.map(m => {
+    const cFirst = normStop(m.firstStop || '');
+    const cLast = normStop(m.lastStop || '');
+    const matchesUp = stopMatches(cLast, upDest) || (stopMatches(cFirst, upOrigin) && !stopMatches(cLast, downDest));
+    const matchesDown = stopMatches(cLast, downDest) || (stopMatches(cFirst, downOrigin) && !stopMatches(cLast, upDest));
+    let mappedDirection: 'UP' | 'DOWN' | 'UNCERTAIN' = 'UNCERTAIN';
+    let directionConfidence: 'matched' | 'uncertain' = 'uncertain';
+    if (matchesUp && !matchesDown) {
+      mappedDirection = 'UP';
+      directionConfidence = 'matched';
+    } else if (matchesDown && !matchesUp) {
+      mappedDirection = 'DOWN';
+      directionConfidence = 'matched';
+    }
+    return {
+      chaloRouteId: m.routeId,
+      routeName: m.routeName,
+      firstStopName: m.firstStop,
+      lastStopName: m.lastStop,
+      direction: mappedDirection,
+      directionConfidence,
+    };
+  });
+
+  const routeNoNorm = String(route?.routeNo || '').trim().toUpperCase().replace(/[\s\-_]+/g, '');
   const now = Date.now();
-  const liveBuses: any[] = [];
+  const allFamilyBuses: any[] = [];
   for (const slot of busState.getDeduplicatedSlots()) {
     if (busState.isCached[slot] === 1) continue;
-    if (busState.routeParentId[slot] !== id) continue;
+    const slotRouteNorm = String(busState.routeNos[slot] || '').trim().toUpperCase().replace(/[\s\-_]+/g, '');
+    const inFamily = busState.routeParentId[slot] === id ||
+      (busState.chaloRouteIds[slot] && familyChaloIds.has(busState.chaloRouteIds[slot])) ||
+      (routeNoNorm && slotRouteNorm === routeNoNorm);
+    if (!inFamily) continue;
     const ageSec = Math.max(0, Math.floor((now - busState.fixTs[slot]) / 1000));
     if (ageSec > CONFIG.DELAYED_MAX_AGE_SEC) continue;
-    liveBuses.push({
+    allFamilyBuses.push({
       id: busState.ids[slot],
       plate: busState.plates[slot],
       route: busState.routeNos[slot] || route?.routeNo || '',
@@ -474,6 +515,12 @@ app.get('/api/route/:id', async (req) => {
       isOffRoute: busState.isDetour[slot] === 1,
     });
   }
+  const upCount = allFamilyBuses.filter(b => b.direction === 'UP').length;
+  const downCount = allFamilyBuses.filter(b => b.direction === 'DOWN').length;
+  const liveBuses = (reqDir === 'UP' || reqDir === 'DOWN')
+    ? allFamilyBuses.filter(b => b.direction === reqDir)
+    : allFamilyBuses;
+
   return {
     routeId: id,
     routeNo: route?.routeNo || `Route ${id}`,
@@ -483,6 +530,8 @@ app.get('/api/route/:id', async (req) => {
     downPoints: g.down || [],
     upStops,
     downStops,
+    directionCounts: { up: upCount, down: downCount, total: allFamilyBuses.length },
+    routeFamily: { parentId: id, routeNo: route?.routeNo || '', chaloRoutes },
     liveBuses,
   };
 });

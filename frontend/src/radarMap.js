@@ -461,6 +461,27 @@ export class RadarMap {
       });
     }
 
+    if (!this.map.getSource('selected-route-down')) {
+      this.map.addSource('selected-route-down', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] }
+      });
+    }
+
+    if (!this.map.getLayer('selected-route-down-line')) {
+      this.map.addLayer({
+        id: 'selected-route-down-line',
+        type: 'line',
+        source: 'selected-route-down',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#14B8A6',
+          'line-width': 3.5,
+          'line-opacity': 0.9
+        }
+      });
+    }
+
     if (!this.map.hasImage('route_arrow')) {
       const c = document.createElement('canvas');
       c.width = 16; c.height = 16;
@@ -1241,17 +1262,18 @@ export class RadarMap {
     }
   }
 
-  selectRoute(routeNo, routeParentId = null, routeBusIds = null) {
+  selectRoute(routeNo, routeParentId = null, routeBusIds = null, directionFilter = 'BOTH') {
     this.selectedRouteNo = routeNo;
     this.selectedRouteParentId = routeParentId ? Number(routeParentId) : null;
-    this.interpolator.setSelectedBus(this.selectedBusId, routeNo, this.selectedRouteParentId, routeBusIds);
+    this.selectedDirectionFilter = directionFilter || 'BOTH';
+    this.interpolator.setSelectedBus(this.selectedBusId, routeNo, this.selectedRouteParentId, routeBusIds, this.selectedDirectionFilter);
     this.cachedDeclutteredGeoJson = null;
   }
 
-  showRoutePath(routeNo, points, stops = [], color = '#2F5FD0', liveBuses = []) {
-    this.lastRouteData = { routeNo, points, stops, color, liveBuses };
+  showRoutePath(routeNo, points, stops = [], color = '#2F5FD0', liveBuses = [], downPoints = null, downColor = '#14B8A6') {
+    this.lastRouteData = { routeNo, points, stops, color, liveBuses, downPoints, downColor };
     this.selectedRouteNo = routeNo;
-    this.interpolator.setSelectedBus(this.selectedBusId, routeNo, this.selectedRouteParentId);
+    this.interpolator.setSelectedBus(this.selectedBusId, routeNo, this.selectedRouteParentId, null, this.selectedDirectionFilter || 'BOTH');
     this.cachedDeclutteredGeoJson = null;
     if (!this.map || !this.isStyleReady) return;
 
@@ -1261,6 +1283,9 @@ export class RadarMap {
     }
     if (this.map.getLayer('selected-route-line')) {
       this.map.setPaintProperty('selected-route-line', 'line-color', color || '#2F5FD0');
+    }
+    if (this.map.getLayer('selected-route-down-line')) {
+      this.map.setPaintProperty('selected-route-down-line', 'line-color', downColor || '#14B8A6');
     }
 
     const source = this.map.getSource('selected-route');
@@ -1282,6 +1307,29 @@ export class RadarMap {
         if (lat < minLat) minLat = lat;
         if (lat > maxLat) maxLat = lat;
       }
+    } else if (source) {
+      source.setData({ type: 'FeatureCollection', features: [] });
+    }
+
+    const downSource = this.map.getSource('selected-route-down');
+    if (downSource && Array.isArray(downPoints) && downPoints.length > 0) {
+      const dCoords = downPoints.map(p => [p[1], p[0]]);
+      downSource.setData({
+        type: 'FeatureCollection',
+        features: [{
+          type: 'Feature',
+          geometry: { type: 'LineString', coordinates: dCoords },
+          properties: { routeNo }
+        }]
+      });
+      for (const [lng, lat] of dCoords) {
+        if (lng < minLng) minLng = lng;
+        if (lng > maxLng) maxLng = lng;
+        if (lat < minLat) minLat = lat;
+        if (lat > maxLat) maxLat = lat;
+      }
+    } else if (downSource) {
+      downSource.setData({ type: 'FeatureCollection', features: [] });
     }
 
     if (Array.isArray(liveBuses)) {
@@ -1325,6 +1373,9 @@ export class RadarMap {
 
     const source = this.map.getSource('selected-route');
     if (source) source.setData({ type: 'FeatureCollection', features: [] });
+
+    const downSource = this.map.getSource('selected-route-down');
+    if (downSource) downSource.setData({ type: 'FeatureCollection', features: [] });
 
     const stopSource = this.map.getSource('selected-stops');
     if (stopSource) stopSource.setData({ type: 'FeatureCollection', features: [] });

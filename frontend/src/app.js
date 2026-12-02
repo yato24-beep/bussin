@@ -54,7 +54,7 @@ class BussinApp {
     this.drawerOpen = false;
 
     this.selectedRoute = null;
-    this.routeDirection = 'UP';
+    this.routeDirection = 'BOTH';
     this.selectedBus = null;
     this.isFollowingBus = false;
     this.showUnverified = true;
@@ -655,18 +655,25 @@ class BussinApp {
       const downStops = r.downStops || [];
       const upDest = upStops[upStops.length - 1]?.name || r.destination || this.tr('terminus');
       const downDest = downStops[downStops.length - 1]?.name || r.origin || this.tr('originFallback');
-      const upCount = (r.liveBuses || []).filter(b => (b.direction || 'UP') === 'UP').length;
-      const downCount = (r.liveBuses || []).filter(b => b.direction === 'DOWN').length;
+      const upCount = r.directionCounts?.up ?? (r.liveBuses || []).filter(b => (b.direction || 'UP') === 'UP').length;
+      const downCount = r.directionCounts?.down ?? (r.liveBuses || []).filter(b => b.direction === 'DOWN').length;
+      const totalDirCount = upCount + downCount;
+      const isBoth = this.routeDirection === 'BOTH';
       const stops = this.routeDirection === 'DOWN' && downStops.length ? downStops : upStops;
-      const activeDest = this.routeDirection === 'DOWN' ? downDest : upDest;
-      const activeDirCount = this.routeDirection === 'DOWN' ? downCount : upCount;
+      const activeDest = isBoth ? `${downDest} ↔ ${upDest}` : (this.routeDirection === 'DOWN' ? downDest : upDest);
+      const activeDirCount = isBoth ? totalDirCount : (this.routeDirection === 'DOWN' ? downCount : upCount);
       html += `
         <div style="margin-bottom:12px;">
           <div style="display:flex; align-items:center; gap:8px;">
             <span class="route-badge">${r.routeNo}</span>
-            <span style="font-size:13px; font-weight:600; color:var(--text-primary);">${this.tr('towards', { dest: activeDest })}</span>
+            <span style="font-size:13px; font-weight:600; color:var(--text-primary);">${isBoth ? this.tr('both') : this.tr('towards', { dest: activeDest })}</span>
           </div>
           <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
+            ${downStops.length > 0 ? `
+              <button class="filter-chip ${isBoth ? 'active' : ''}" id="btn-dir-both" style="font-size:11px; padding:4px 10px;">
+                ${this.tr('both')} <span class="filter-count tabular-nums">${totalDirCount}</span>
+              </button>
+            ` : ''}
             <button class="filter-chip ${this.routeDirection === 'UP' ? 'active' : ''}" id="btn-dir-up" style="font-size:11px; padding:4px 10px;">
               ${this.tr('towards', { dest: upDest })} <span class="filter-count tabular-nums">${upCount}</span>
             </button>
@@ -679,7 +686,7 @@ class BussinApp {
         </div>
         <div class="bus-stats-grid">
           <div class="bus-stat-box">
-            <div class="bus-stat-label">${this.tr('liveTowards', { dest: activeDest })}</div>
+            <div class="bus-stat-label">${isBoth ? this.tr('both') : this.tr('liveTowards', { dest: activeDest })}</div>
             <div class="bus-stat-val tabular-nums">${activeDirCount}</div>
           </div>
           <div class="bus-stat-box">
@@ -855,12 +862,16 @@ class BussinApp {
     const setDir = (dir) => {
       this.routeDirection = dir;
       if (this.selectedRoute) {
-        const stops = dir === 'DOWN' && this.selectedRoute.downStops?.length ? this.selectedRoute.downStops : this.selectedRoute.upStops;
-        const pts = dir === 'DOWN' && this.selectedRoute.downPoints?.length ? this.selectedRoute.downPoints : this.selectedRoute.points;
-        this.map.showRoutePath(this.selectedRoute.routeNo, pts, stops);
+        const r = this.selectedRoute;
+        const stops = dir === 'DOWN' && r.downStops?.length ? r.downStops : r.upStops;
+        const pts = dir === 'DOWN' && r.downPoints?.length ? r.downPoints : r.points;
+        const downPts = dir === 'BOTH' ? (r.downPoints || []) : null;
+        this.map.selectRoute(r.routeNo, Number(r.routeId), null, dir);
+        this.map.showRoutePath(r.routeNo, pts, stops, '#2F5FD0', r.liveBuses || [], downPts, '#14B8A6');
       }
       this.renderDrawerContent();
     };
+    document.getElementById('btn-dir-both')?.addEventListener('click', () => setDir('BOTH'));
     document.getElementById('btn-dir-up')?.addEventListener('click', () => setDir('UP'));
     document.getElementById('btn-dir-down')?.addEventListener('click', () => setDir('DOWN'));
 
@@ -1950,12 +1961,14 @@ class BussinApp {
       const data = await api.getRouteDetails(routeId);
       this.selectedRoute = data;
       const stops = this.routeDirection === 'DOWN' && data.downStops?.length ? data.downStops : data.upStops;
+      const pts = this.routeDirection === 'DOWN' && data.downPoints?.length ? data.downPoints : data.points;
+      const downPts = this.routeDirection === 'BOTH' ? (data.downPoints || []) : null;
       const firstBus = this.currentBuses.find(b => b[14] === Number(routeId));
       const tc = firstBus ? firstBus[20] : 'standard';
       const catColor = tc === 'express' ? '#C94605' : (tc === 'ac' ? '#157A4B' : (tc === 'feeder' ? '#7A4FD6' : '#2F5FD0'));
       const usableBuses = Array.isArray(data.liveBuses) ? data.liveBuses.filter(b => b.lat && b.lng && b.ageSec <= (this.lastBackendCounts?.liveMaxAgeSec || 120)) : [];
       const routeBusIds = usableBuses.map(b => b.id);
-      this.map.selectRoute(data.routeNo, Number(routeId), routeBusIds);
+      this.map.selectRoute(data.routeNo, Number(routeId), routeBusIds, this.routeDirection);
       // Immediately ingest any liveBuses from /api/route/:id so all buses on the selected route draw immediately
       if (usableBuses.length > 0 && this.map?.interpolator) {
         const compact = usableBuses
@@ -1967,7 +1980,7 @@ class BussinApp {
           ]);
         this.map.interpolator.updateTelemetry(compact, [], Date.now(), false);
       }
-      this.map.showRoutePath(data.routeNo, data.points, stops, catColor, data.liveBuses || []);
+      this.map.showRoutePath(data.routeNo, pts, stops, catColor, data.liveBuses || [], downPts, '#14B8A6');
 
       const banner = document.getElementById('route-banner');
       const bText = document.getElementById('route-banner-text');

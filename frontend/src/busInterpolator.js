@@ -90,6 +90,7 @@ export class BusInterpolator {
     this.selectedRouteNo = null;
     this.selectedRouteParentId = null;
     this.selectedRouteBusIds = new Set();
+    this.selectedDirectionFilter = 'BOTH';
     this.filter = 'all';
     this.subFilter = 'all';
     this.serverTimeOffsetMs = 0;
@@ -169,7 +170,7 @@ export class BusInterpolator {
     // Kept as no-op for backwards compatibility; all valid buses < 5 min are always shown
   }
 
-  setSelectedBus(id, routeNo = null, routeParentId = null, routeBusIds = null) {
+  setSelectedBus(id, routeNo = null, routeParentId = null, routeBusIds = null, directionFilter = 'BOTH') {
     const newId = id ? Number(id) : null;
     if (this.selectedBusId !== newId) {
       this.selectedBusTrail = [];
@@ -178,6 +179,7 @@ export class BusInterpolator {
     this.selectedRouteNo = routeNo;
     this.selectedRouteParentId = routeParentId ? Number(routeParentId) : null;
     this.selectedRouteBusIds = Array.isArray(routeBusIds) ? new Set(routeBusIds.map(Number)) : new Set();
+    this.selectedDirectionFilter = (directionFilter === 'UP' || directionFilter === 'DOWN') ? directionFilter : 'BOTH';
   }
 
   start() {
@@ -859,9 +861,11 @@ export class BusInterpolator {
       track.ageSec = Math.round(totalAge);
 
       const isSelected = track.id === this.selectedBusId;
-      const isRouteMatch = (this.selectedRouteNo && track.route === this.selectedRouteNo) ||
+      const routeMatched = (this.selectedRouteNo && track.route === this.selectedRouteNo) ||
         (this.selectedRouteParentId && track.routeParentId === this.selectedRouteParentId) ||
         this.selectedRouteBusIds.has(track.id);
+      const dirMatched = this.selectedDirectionFilter === 'BOTH' || (track.direction || 'UP') === this.selectedDirectionFilter;
+      const isRouteMatch = routeMatched && dirMatched;
 
       const liveMax = this.liveMaxAgeSec || 120;
       const delayedMax = this.delayedMaxAgeSec || 1800;

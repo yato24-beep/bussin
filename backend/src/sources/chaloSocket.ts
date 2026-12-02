@@ -1009,11 +1009,18 @@ export class ChaloSocketFeed {
       this.hasConnectedOnce = true;
       console.log(`[chalo-socket] Connected to ${conn.baseUrl}${conn.path} (id=${sock.id})`);
 
-      // Pace-restore all active continuous subscriptions after reconnect
+      // Pace-restore all active continuous subscriptions after reconnect (viewport & hot routes first)
       this.inFlightAcks.clear();
       this.pendingSubscribeQueue = [];
       this.pendingSubscribeSet.clear();
+      const hotRefs: string[] = [];
+      const otherRefs: string[] = [];
       for (const ref of this.subscribedRefs) {
+        const rid = ref.startsWith('routes:') ? ref.slice(7) : '';
+        if (this.viewportRefs.has(ref) || (rid && this.hotSet.has(rid))) hotRefs.push(ref);
+        else otherRefs.push(ref);
+      }
+      for (const ref of [...hotRefs, ...otherRefs]) {
         this.pendingSubscribeSet.add(ref);
         this.pendingSubscribeQueue.push(ref);
       }
