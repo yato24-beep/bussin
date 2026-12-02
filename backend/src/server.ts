@@ -457,14 +457,18 @@ app.get('/api/route-geom/:id', async (req) => {
 app.get('/api/route/:id', async (req) => {
   const id = Number((req.params as any).id);
   const routeForTrigger = routeStore.getRoute(id);
+  let routePollPromise: Promise<any> | null = null;
   if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled() && id > 0) {
     bmtcManager.recordViewportRoutes([id]);
-    bmtcManager.feed.pollRouteNow(id).catch(() => {});
+    routePollPromise = bmtcManager.feed.pollRouteNow(id).catch(() => null);
   }
   if (CONFIG.CHALO_ENABLED && routeForTrigger?.routeNo) {
     for (const m of chaloManager.catalogue.findRoutesByName(routeForTrigger.routeNo)) {
       chaloManager.socketFeed.requestOnce(`routes:${m.routeId}`);
     }
+  }
+  if (routePollPromise) {
+    await Promise.race([routePollPromise, new Promise(r => setTimeout(r, 1200))]);
   }
   const g = await ensureRouteGeometry(id);
   const route = routeStore.getRoute(id);
