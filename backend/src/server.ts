@@ -310,18 +310,23 @@ app.get('/api/bus/:id', async (req) => {
   const dir = slot !== undefined && busState.direction[slot] === 1 ? 'DOWN' : 'UP';
   const bvid = slot !== undefined ? busState.bmtcVehicleIds[slot] : 0;
   const plate = slot !== undefined ? busState.plates[slot] : '';
+  const curAgeSec = slot !== undefined ? Math.floor((Date.now() - busState.fixTs[slot]) / 1000) : 0;
   if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled()) {
-    if (bvid > 0) {
-      bmtcManager.feed.pollVehicleNow(bvid).catch(() => {});
-    } else if (plate && plate.length >= 6) {
-      bmtcManager.lookupVehicleIdByPlate(plate)
-        .then((resolved) => {
-          if (resolved && resolved > 0) {
-            if (slot !== undefined) busState.bmtcVehicleIds[slot] = resolved;
-            return bmtcManager.feed.pollVehicleNow(resolved);
-          }
-        })
-        .catch(() => {});
+    const refreshTask = (async () => {
+      let targetVid = bvid;
+      if (!targetVid && plate && plate.length >= 6) {
+        const resolved = await bmtcManager.lookupVehicleIdByPlate(plate).catch(() => null);
+        if (resolved && resolved > 0) {
+          targetVid = resolved;
+          if (slot !== undefined) busState.bmtcVehicleIds[slot] = resolved;
+        }
+      }
+      if (targetVid > 0) {
+        await bmtcManager.feed.pollVehicleNow(targetVid).catch(() => {});
+      }
+    })();
+    if (curAgeSec >= 30) {
+      await Promise.race([refreshTask, new Promise(r => setTimeout(r, 1200))]);
     }
     if (routeParentId > 0) bmtcManager.feed.pollRouteNow(routeParentId).catch(() => {});
   }
