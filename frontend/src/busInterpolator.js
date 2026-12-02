@@ -867,12 +867,9 @@ export class BusInterpolator {
       const dirMatched = !this.selectedDirectionFilter || (track.direction || 'UP') === this.selectedDirectionFilter;
       const isRouteMatch = routeMatched && dirMatched;
 
-      // Temporarily hide unrelated buses when a bus or route/opposite-direction is selected
-      if (this.selectedBusId !== null && !this.selectedRouteParentId && !this.selectedDirectionFilter && !isSelected) {
-        hidden.filtered++;
-        continue;
-      }
-      if ((this.selectedRouteParentId || this.selectedDirectionFilter) && !isRouteMatch && !isSelected) {
+      // Temporarily hide unrelated buses when a bus or route/direction is selected
+      const hasActiveSelection = this.selectedBusId !== null || Boolean(this.selectedRouteNo || this.selectedRouteParentId || this.selectedDirectionFilter);
+      if (hasActiveSelection && !isRouteMatch && !isSelected) {
         hidden.filtered++;
         continue;
       }

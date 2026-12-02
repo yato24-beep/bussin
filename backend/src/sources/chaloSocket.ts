@@ -1067,24 +1067,24 @@ export class ChaloSocketFeed {
       const now = Date.now();
       const onceBatch: string[] = [];
 
-      const considerOnce = (id: string) => {
-        if (onceBatch.length >= 6) return;
+      const considerOnce = (id: string, maxBatch: number, allowEmptyRefresh = false) => {
+        if (onceBatch.length >= maxBatch) return;
         const ref = `routes:${id}`;
         const sm = this.subscriptionMeta.get(ref);
         const rs = this.routeStats.get(id);
         const acked = Boolean(sm && sm.ackReceivedAt > 0);
-        // Re-poll active subscribed routes with `once` if pushes went silent (>35s)
-        const silentActive = acked && rs && rs.lastBusCount > 0 &&
-          (now - Math.max(sm!.lastPushAt, sm!.lastOnceAt)) > 35_000;
+        const lastActivity = sm ? Math.max(sm.lastPushAt, sm.lastOnceAt) : 0;
+        const silentActive = acked && rs && rs.lastBusCount > 0 && (now - lastActivity) > 30_000;
+        const emptyRefresh = allowEmptyRefresh && acked && (now - Math.max(lastActivity, sm!.ackReceivedAt)) > 120_000;
         const recentlyQueried = rs && (now - rs.lastQueriedAt) < 15_000;
-        if ((!acked || silentActive) && !recentlyQueried) {
+        if ((!acked || silentActive || emptyRefresh) && !recentlyQueried) {
           onceBatch.push(id);
         }
       };
 
       if (this.hotQueue.length > 0) {
-        const count = Math.min(16, this.hotQueue.length);
-        for (let steps = 0; steps < count && this.hotQueue.length > 0; steps++) {
+        const count = Math.min(32, this.hotQueue.length);
+        for (let steps = 0; steps < count && this.hotQueue.length > 0 && onceBatch.length < 8; steps++) {
           const idx = this.hotCursor % this.hotQueue.length;
           const id = this.hotQueue[idx];
           const lastHit = this.lastRouteHit.get(id) || 0;
@@ -1100,16 +1100,25 @@ export class ChaloSocketFeed {
             continue;
           }
           this.hotCursor = (idx + 1) % this.hotQueue.length;
-          considerOnce(id);
+          considerOnce(id, 8, false);
         }
       }
 
-      if (onceBatch.length < 6 && this.warmQueue.length > 0) {
-        const count = Math.min(12, this.warmQueue.length);
-        for (let i = 0; i < count && onceBatch.length < 6; i++) {
+      if (this.warmQueue.length > 0 && onceBatch.length < 11) {
+        const count = Math.min(16, this.warmQueue.length);
+        for (let i = 0; i < count && onceBatch.length < 11; i++) {
           const id = this.warmQueue[this.warmCursor % this.warmQueue.length];
           this.warmCursor = (this.warmCursor + 1) % this.warmQueue.length;
-          if (!this.hotSet.has(id)) considerOnce(id);
+          if (!this.hotSet.has(id)) considerOnce(id, 11, true);
+        }
+      }
+
+      if (this.coldQueue.length > 0 && onceBatch.length < 12) {
+        const count = Math.min(8, this.coldQueue.length);
+        for (let i = 0; i < count && onceBatch.length < 12; i++) {
+          const id = this.coldQueue[this.coldCursor % this.coldQueue.length];
+          this.coldCursor = (this.coldCursor + 1) % this.coldQueue.length;
+          if (!this.hotSet.has(id) && !this.warmSet.has(id)) considerOnce(id, 12, true);
         }
       }
 

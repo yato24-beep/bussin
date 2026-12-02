@@ -1918,7 +1918,7 @@ class BussinApp {
     if (usedPrefixFallback && routes.length > 0) {
       html += `<div style="padding:8px 12px; font-size:11px; color:var(--status-cached); border-bottom:1px solid var(--border-subtle);">${escapeHtml(this.tr('noExactRoutePrefixHint', { query: q.toUpperCase() }))}</div>`;
     }
-    for (const r of routes.slice(0, 8)) {
+    for (const r of routes.slice(0, 12)) {
       const pid = Number(r.routeParentId || 0);
       const liveN = (pid > 0 ? liveCounts.byParentId.get(pid) : 0) || liveCounts.byNormRoute.get(normalizeRouteToken(r.routeNo)) || 0;
       const svcLabel = getRouteServiceLabel(r.routeNo);

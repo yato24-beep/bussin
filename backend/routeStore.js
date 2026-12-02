@@ -297,17 +297,22 @@ class RouteStore {
     }
 
     const sortStandardFirst = (arr) => arr.sort((a, b) => {
+      const na = a.routeNo.toUpperCase().replace(/[\s\-_]+/g, '');
+      const nb = b.routeNo.toUpperCase().replace(/[\s\-_]+/g, '');
+      const baseA = na.replace(/^(?:O)?EXP(?:V)?/, '');
+      const baseB = nb.replace(/^(?:O)?EXP(?:V)?/, '');
+      const exactBaseA = (na === qNorm || baseA === qNorm) ? 0 : 1;
+      const exactBaseB = (nb === qNorm || baseB === qNorm) ? 0 : 1;
+      if (exactBaseA !== exactBaseB) return exactBaseA - exactBaseB;
       const expA = a.serviceCategory === 'express' ? 1 : 0;
       const expB = b.serviceCategory === 'express' ? 1 : 0;
       if (expA !== expB) return expA - expB;
       return a.routeNo.length - b.routeNo.length;
     });
 
-    sortStandardFirst(exact);
-    sortStandardFirst(starts);
-    sortStandardFirst(contains);
-
-    return [...exact, ...starts, ...contains].slice(0, limit);
+    const combined = [...exact, ...starts, ...contains];
+    sortStandardFirst(combined);
+    return combined.slice(0, limit);
   }
 
   _buildJourneyGraph() {

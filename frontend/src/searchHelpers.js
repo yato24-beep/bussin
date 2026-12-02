@@ -103,11 +103,18 @@ export function rankAndFilterRouteResults(routes = [], rawQuery = '') {
   }
 
   deduped.sort((a, b) => {
+    const na = normalizeRouteToken(a.routeNo);
+    const nb = normalizeRouteToken(b.routeNo);
+    const baseA = na.replace(/^(?:O)?EXP(?:V)?/, '');
+    const baseB = nb.replace(/^(?:O)?EXP(?:V)?/, '');
+    const exactBaseA = (na === normQ || baseA === normQ) ? 0 : 1;
+    const exactBaseB = (nb === normQ || baseB === normQ) ? 0 : 1;
+    if (exactBaseA !== exactBaseB) return exactBaseA - exactBaseB;
     const expA = isExpressRouteNo(a.routeNo) ? 1 : 0;
     const expB = isExpressRouteNo(b.routeNo) ? 1 : 0;
     if (expA !== expB) return expA - expB;
-    const exactA = normalizeRouteToken(a.routeNo) === normQ ? 0 : 1;
-    const exactB = normalizeRouteToken(b.routeNo) === normQ ? 0 : 1;
+    const exactA = na === normQ ? 0 : 1;
+    const exactB = nb === normQ ? 0 : 1;
     if (exactA !== exactB) return exactA - exactB;
     return a.routeNo.length - b.routeNo.length;
   });

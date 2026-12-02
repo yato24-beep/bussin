@@ -1189,7 +1189,9 @@ export class RadarMap {
     this.selectedBusId = id;
     const bus = id ? this.activeBusMetadata.get(id) : null;
     this.selectedRouteNo = bus ? bus.route : null;
-    this.interpolator.setSelectedBus(id, this.selectedRouteNo);
+    this.selectedRouteParentId = bus?.routeParentId ? Number(bus.routeParentId) : null;
+    this.selectedDirectionFilter = bus?.direction || null;
+    this.interpolator.setSelectedBus(id, this.selectedRouteNo, this.selectedRouteParentId, null, this.selectedDirectionFilter);
     if (!id && this.isFollowingBus) {
       this.setFollowingBus(false);
     } else if (id && changed && this.isFollowingBus) {

@@ -765,8 +765,8 @@ export class BmtcFeed {
             if ((now - lastVp) < minRePollMs) continue;
             const ageSec = (now - busState.fixTs[slot]) / 1000;
             const onVp = this.viewportRoutes.has(busState.routeParentId[slot]);
-            // Target vehicles that are delayed/stale or on viewport routes with aging GPS
-            if ((ageSec >= 90 && ageSec <= CONFIG.DELAYED_MAX_AGE_SEC) || (onVp && ageSec >= 45)) {
+            // Target vehicles that are aging/delayed or on viewport routes so they stay genuinely live (<=120s)
+            if ((ageSec >= 60 && ageSec <= CONFIG.DELAYED_MAX_AGE_SEC) || (onVp && ageSec >= 40)) {
               candidates.push({ bvid, ageSec });
             }
           }
