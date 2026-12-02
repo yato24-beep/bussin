@@ -1407,6 +1407,16 @@ class BussinApp {
                 this.map.interpolator.updateTelemetry(compact, [], Date.now(), false, true);
               }
               this.map.selectRoute(routeData.routeNo || bus.route, bus.routeParentId || routeData.routeId, dirBusIds, busDir);
+              const dirPts = (busDir === 'DOWN' && Array.isArray(routeData.downPoints) && routeData.downPoints.length >= 2)
+                ? routeData.downPoints
+                : (routeData.points || []);
+              const dirStops = (busDir === 'DOWN' && Array.isArray(routeData.downStops) && routeData.downStops.length >= 2)
+                ? routeData.downStops
+                : (routeData.upStops || []);
+              if (dirPts.length >= 2) {
+                const catColor = bus.typeClass === 'express' ? '#EA580C' : (bus.typeClass === 'ac' ? '#15803D' : (bus.typeClass === 'feeder' ? '#7C3AED' : '#2563EB'));
+                this.map.showRoutePath(routeData.routeNo || bus.route, dirPts, dirStops, catColor);
+              }
             }
             patchCard(resolvedBusData, resolvedRouteData, false);
           }
