@@ -1991,7 +1991,7 @@ class BussinApp {
       html += `
         <div class="ac-item" role="option" data-type="route" data-id="${escapeHtml(r.routeParentId)}" data-no="${escapeHtml(r.routeNo)}" data-name="${escapeHtml(r.routeName || '')}">
           <span class="route-badge" style="flex-shrink:0;">${escapeHtml(r.routeNo)}</span>
-          <span class="ac-item-name" style="color:var(--text-secondary); font-size:12px;">${escapeHtml(r.routeName || svcLabel)}</span>
+          ${r.routeName ? `<span class="ac-item-name" style="color:var(--text-secondary); font-size:12px;">${escapeHtml(r.routeName)}</span>` : ''}
           <span class="ac-item-hint">${escapeHtml(svcLabel)} &middot; ${liveBadge}</span>
         </div>
       `;
