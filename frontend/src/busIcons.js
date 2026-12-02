@@ -9,9 +9,9 @@ import { GLYPH_PATHS } from './icons.js';
 
 export const CATEGORY_COLORS = {
   standard: { fill: '#2563EB', outline: '#1E40AF' }, // Saturated Blue
-  ac:       { fill: '#15803D', outline: '#14532D' }, // Saturated Green
-  express:  { fill: '#EA580C', outline: '#9A3412' }, // Saturated Orange
-  feeder:   { fill: '#7C3AED', outline: '#5B21B6' }  // Saturated Purple
+  ac: { fill: '#15803D', outline: '#14532D' }, // Saturated Green
+  express: { fill: '#EA580C', outline: '#9A3412' }, // Saturated Orange
+  feeder: { fill: '#7C3AED', outline: '#5B21B6' }  // Saturated Purple
 };
 
 export const SERVICE_NAMES = {
@@ -27,6 +27,7 @@ export const BADGE_GAP_CSS = 4;
 const pillDimensionCache = new Map();
 const registeredPillKeys = new Set();
 const badgeCanvasCache = new Map();
+const rotatedBadgeCache = new Map();
 const pillCanvasCache = new Map();
 let measureCtx = null;
 
@@ -139,8 +140,33 @@ export function getBadgeCanvas(serviceClass = 'standard', theme = 'light', suffi
   return entry;
 }
 
+export function getRotatedBadgeCanvas(serviceClass = 'standard', theme = 'light', suffix = '', headingDeg = 0) {
+  const step = suffix === '_stopped'
+    ? 0
+    : Math.round((((Number(headingDeg) || 0) % 360) + 360) % 360 / 10) % 36;
+  const key = `rbadge_${serviceClass}_${theme}${suffix}_${step}`;
+  let canvas = rotatedBadgeCache.get(key);
+  if (!canvas) {
+    const baseEntry = getBadgeCanvas(serviceClass, theme, suffix);
+    const baseCanvas = baseEntry?.canvas || baseEntry;
+    if (step === 0) {
+      canvas = baseCanvas;
+    } else {
+      const size = baseCanvas.width;
+      canvas = createCanvas(size, size);
+      const ctx = canvas.getContext('2d');
+      ctx.translate(size / 2, size / 2);
+      ctx.rotate((step * 10 * Math.PI) / 180);
+      ctx.drawImage(baseCanvas, -size / 2, -size / 2);
+    }
+    rotatedBadgeCache.set(key, canvas);
+  }
+  return canvas;
+}
+
 export function clearSpriteCaches() {
   badgeCanvasCache.clear();
+  rotatedBadgeCache.clear();
   pillCanvasCache.clear();
 }
 

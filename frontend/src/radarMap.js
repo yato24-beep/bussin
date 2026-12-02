@@ -1,7 +1,13 @@
 import * as importedMaplibre from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import { BusInterpolator } from './busInterpolator.js';
-import { registerMapIcons, ensurePillImage, getBadgeCanvas, getPillCanvas, measurePillSize, clearSpriteCaches, CATEGORY_COLORS, SERVICE_NAMES } from './busIcons.js';
+import { registerMapIcons, ensurePillImage, getBadgeCanvas, getRotatedBadgeCanvas, getPillCanvas, measurePillSize, clearSpriteCaches, CATEGORY_COLORS, SERVICE_NAMES } from './busIcons.js';
+
+function isPhoneViewport() {
+  if (typeof window === 'undefined') return false;
+  const hasTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+  return window.innerWidth <= 768 || (hasTouch && window.innerWidth <= 960 && window.innerHeight <= 520);
+}
 import { MAP_CONFIG, API_BASE_URL } from '../config.js';
 
 const maplibregl = (typeof window !== 'undefined' && window.maplibregl) ? window.maplibregl : importedMaplibre;
@@ -9,10 +15,10 @@ const maplibregl = (typeof window !== 'undefined' && window.maplibregl) ? window
 export class RadarMap {
   constructor(containerId, options = {}) {
     this.containerId = containerId;
-    this.onBusClick = options.onBusClick || (() => {});
-    this.onStopClick = options.onStopClick || (() => {});
-    this.onFollowBreak = options.onFollowBreak || (() => {});
-    this.onBasemapChange = options.onBasemapChange || (() => {});
+    this.onBusClick = options.onBusClick || (() => { });
+    this.onStopClick = options.onStopClick || (() => { });
+    this.onFollowBreak = options.onFollowBreak || (() => { });
+    this.onBasemapChange = options.onBasemapChange || (() => { });
 
     this.map = null;
     this.activeBusMetadata = new Map();
@@ -36,6 +42,24 @@ export class RadarMap {
     this.overlayCtx = null;
     this.overlayHitBoxes = [];
     this.liveFeatureById = new Map();
+
+    // Typed-array hit-test buffers (zero per-frame object allocation)
+    this._hitCap = 2048;
+    this._hitCount = 0;
+    this._hitIds = new Int32Array(this._hitCap);
+    this._hitX = new Float32Array(this._hitCap);
+    this._hitY = new Float32Array(this._hitCap);
+    this._hitW = new Float32Array(this._hitCap);
+    this._hitH = new Float32Array(this._hitCap);
+
+    // Dirty-render & pill-collision cache
+    this._lastRenderState = null;
+    this._lastBusScreenPos = new Map();
+    this._pillPlacedIds = new Set();
+    this._lastPillCalcAt = 0;
+    this._lastPillZoom = -1;
+    this._lastPillCount = -1;
+    this._lastPillFilterKey = '';
 
     // Connect interpolator directly to GPU-accelerated 2D Canvas overlay (zero GeoJSONSource.setData per frame)
     this.interpolator = new BusInterpolator((geoJson, trailGeoJson) => {
@@ -107,6 +131,8 @@ export class RadarMap {
       maplibregl.setWorkerUrl(maplibreWorkerUrl);
     }
 
+    const isPhone = isPhoneViewport();
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
     this.map = new maplibregl.Map({
       container: this.containerId,
       style: styleUrl,
@@ -117,7 +143,9 @@ export class RadarMap {
       attributionControl: false,
       fadeDuration: 0,
       renderWorldCopies: false,
-      pixelRatio: Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1)
+      antialias: !isPhone,
+      maxTileCacheSize: isPhone ? 64 : undefined,
+      pixelRatio: Math.min(isPhone ? 1.5 : 2, dpr)
     });
     window._radarMap = this;
 
@@ -264,7 +292,7 @@ export class RadarMap {
               lang === 'kn' ? ['coalesce', ['get', 'name:kn'], ['get', 'name']] : ['coalesce', ['get', 'name:en'], ['get', 'name']]
             );
           }
-        } catch {}
+        } catch { }
       }
     }
   }
@@ -281,7 +309,7 @@ export class RadarMap {
       for (const layer of layers) {
         const id = layer.id.toLowerCase();
         if (id.includes('poi') || id.includes('shop') || id.includes('transit_icon')) {
-          try { this.map.setLayoutProperty(layer.id, 'visibility', 'none'); } catch {}
+          try { this.map.setLayoutProperty(layer.id, 'visibility', 'none'); } catch { }
         }
       }
       return;
@@ -376,7 +404,7 @@ export class RadarMap {
         if (id.includes('poi') || id.includes('shop') || id.includes('transit_icon')) {
           this.map.setLayoutProperty(layer.id, 'visibility', 'none');
         }
-      } catch {}
+      } catch { }
     }
   }
 
@@ -421,7 +449,7 @@ export class RadarMap {
           this.onBasemapChange('CARTO');
         }
       });
-    } catch {}
+    } catch { }
   }
 
   setupLayers() {
@@ -670,17 +698,19 @@ export class RadarMap {
 
     // Hit-test bus badges/pills rendered on #bus-canvas-overlay (resolve to highest-priority + list others)
     this.map.on('click', (e) => {
-      if (!this.overlayHitBoxes.length) return;
+      if (!this._hitCount) return;
       const { x, y } = e.point;
       const pad = 12;
       const hitIds = [];
       const seen = new Set();
-      for (let i = this.overlayHitBoxes.length - 1; i >= 0; i--) {
-        const hb = this.overlayHitBoxes[i];
-        if (x >= hb.x - pad && x <= hb.x + hb.w + pad && y >= hb.y - pad && y <= hb.y + hb.h + pad) {
-          if (!seen.has(hb.id)) {
-            seen.add(hb.id);
-            hitIds.push(hb.id);
+      for (let i = this._hitCount - 1; i >= 0; i--) {
+        const hx = this._hitX[i];
+        const hy = this._hitY[i];
+        if (x >= hx - pad && x <= hx + this._hitW[i] + pad && y >= hy - pad && y <= hy + this._hitH[i] + pad) {
+          const hid = this._hitIds[i];
+          if (!seen.has(hid)) {
+            seen.add(hid);
+            hitIds.push(hid);
           }
         }
       }
@@ -699,22 +729,33 @@ export class RadarMap {
     });
 
     // Pan-proof rendering: re-project overlay canvas in lockstep with MapLibre camera move/render
-    this.map.on('move', () => this.renderLastOverlay());
+    const syncBounds = () => this.syncInterpolatorBounds();
+    this.map.on('load', syncBounds);
+    this.map.on('moveend', syncBounds);
+    this.map.on('zoomend', syncBounds);
+    this.map.on('move', () => {
+      this.syncInterpolatorBounds();
+      this.renderLastOverlay();
+    });
     this.map.on('render', () => this.renderLastOverlay());
 
-    this.map.on('mousemove', (e) => {
-      if (!this.overlayHitBoxes.length) return;
-      const { x, y } = e.point;
-      let hit = false;
-      for (let i = this.overlayHitBoxes.length - 1; i >= 0; i--) {
-        const hb = this.overlayHitBoxes[i];
-        if (x >= hb.x && x <= hb.x + hb.w && y >= hb.y && y <= hb.y + hb.h) {
-          hit = true;
-          break;
+    const isTouchDevice = typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
+    if (!isTouchDevice) {
+      this.map.on('mousemove', (e) => {
+        if (!this._hitCount) return;
+        const { x, y } = e.point;
+        let hit = false;
+        for (let i = this._hitCount - 1; i >= 0; i--) {
+          const hx = this._hitX[i];
+          const hy = this._hitY[i];
+          if (x >= hx && x <= hx + this._hitW[i] && y >= hy && y <= hy + this._hitH[i]) {
+            hit = true;
+            break;
+          }
         }
-      }
-      this.map.getCanvas().style.cursor = hit ? 'pointer' : '';
-    });
+        this.map.getCanvas().style.cursor = hit ? 'pointer' : '';
+      });
+    }
 
     this.map.on('click', 'selected-stops-circle', (e) => {
       if (e.features && e.features[0]) {
@@ -760,10 +801,43 @@ export class RadarMap {
     this.resizeOverlayCanvas();
   }
 
+  syncInterpolatorBounds() {
+    if (!this.map || !this.interpolator) return;
+    const b = this.map.getBounds();
+    if (!b) return;
+    const west = b.getWest();
+    const east = b.getEast();
+    const south = b.getSouth();
+    const north = b.getNorth();
+    const padLng = (east - west) * 0.15;
+    const padLat = (north - south) * 0.15;
+    this.interpolator.setViewBounds(west - padLng, south - padLat, east + padLng, north + padLat);
+  }
+
+  _pushHitBox(id, x, y, w, h) {
+    if (this._hitCount >= this._hitCap) {
+      const nextCap = this._hitCap * 2;
+      const nIds = new Int32Array(nextCap); nIds.set(this._hitIds); this._hitIds = nIds;
+      const nX = new Float32Array(nextCap); nX.set(this._hitX); this._hitX = nX;
+      const nY = new Float32Array(nextCap); nY.set(this._hitY); this._hitY = nY;
+      const nW = new Float32Array(nextCap); nW.set(this._hitW); this._hitW = nW;
+      const nH = new Float32Array(nextCap); nH.set(this._hitH); this._hitH = nH;
+      this._hitCap = nextCap;
+    }
+    const i = this._hitCount++;
+    this._hitIds[i] = id;
+    this._hitX[i] = x;
+    this._hitY[i] = y;
+    this._hitW[i] = w;
+    this._hitH[i] = h;
+  }
+
   resizeOverlayCanvas() {
     if (!this.overlayCanvas || !this.map) return;
     const container = this.map.getContainer();
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const isPhone = isPhoneViewport();
+    const dpr = Math.min(isPhone ? 1.5 : 2, window.devicePixelRatio || 1);
+    this._overlayDpr = dpr;
     const w = container.clientWidth || window.innerWidth;
     const h = container.clientHeight || window.innerHeight;
     this.overlayCanvas.width = Math.round(w * dpr);
@@ -771,6 +845,7 @@ export class RadarMap {
     if (this.overlayCtx) {
       this.overlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
+    this._lastRenderState = null;
   }
 
   renderLastOverlay(trailGeoJson = null, now = performance.now()) {
@@ -801,33 +876,63 @@ export class RadarMap {
     const container = this.map.getContainer();
     const w = container.clientWidth || window.innerWidth;
     const h = container.clientHeight || window.innerHeight;
-    ctx.clearRect(0, 0, w, h);
+    const dpr = this._overlayDpr || 1;
 
     const features = declutteredGeoJson?.features;
     if (!features || !features.length) {
-      this.overlayHitBoxes = [];
+      if (this._hitCount > 0 || this._lastDrawnCount !== 0) {
+        ctx.clearRect(0, 0, w, h);
+      }
+      this._hitCount = 0;
+      this._lastDrawnCount = 0;
       return;
     }
 
-    // Index latest live interpolated positions by bus ID so overlay moves smoothly at 60fps even when declutter runs at <=4fps
+    // Index latest live interpolated positions by bus ID
     this.liveFeatureById.clear();
     if (rawGeoJson?.features) {
-      for (const rf of rawGeoJson.features) {
+      for (let i = 0; i < rawGeoJson.features.length; i++) {
+        const rf = rawGeoJson.features[i];
         this.liveFeatureById.set(rf.properties.id, rf);
       }
     }
 
+    const center = this.map.getCenter();
     const zoom = this.map.getZoom();
-    const hitBoxes = [];
+    const pitch = this.map.getPitch();
+    const bearing = this.map.getBearing();
+    const useFastMercator = Math.abs(pitch) < 0.01 && Math.abs(bearing) < 0.01;
+    const scale = 512 * Math.pow(2, zoom);
+    const cx = ((center.lng + 180) / 360) * scale;
+    const sinC = Math.sin((center.lat * Math.PI) / 180);
+    const cy = (0.5 - Math.log((1 + sinC) / (1 - sinC)) / (4 * Math.PI)) * scale;
+    const halfW = w * 0.5;
+    const halfH = h * 0.5;
+
+    const projectLngLat = (lng, lat) => {
+      if (!useFastMercator) return this.map.project([lng, lat]);
+      const wx = ((lng + 180) / 360) * scale;
+      const sinL = Math.sin((lat * Math.PI) / 180);
+      const wy = (0.5 - Math.log((1 + sinL) / (1 - sinL)) / (4 * Math.PI)) * scale;
+      return { x: halfW + (wx - cx), y: halfH + (wy - cy) };
+    };
 
     if (zoom < 8.5) {
-      for (const f of features) {
+      this._hitCount = 0;
+      ctx.clearRect(0, 0, w, h);
+      let lastAlpha = 1;
+      for (let i = 0; i < features.length; i++) {
+        const f = features[i];
         const live = this.liveFeatureById.get(f.properties.id) || f;
         const [lng, lat] = live.geometry.coordinates;
-        const pt = this.map.project([lng, lat]);
+        const pt = projectLngLat(lng, lat);
         if (pt.x < -20 || pt.x > w + 20 || pt.y < -20 || pt.y > h + 20) continue;
         const cfg = CATEGORY_COLORS[f.properties.serviceClass] || CATEGORY_COLORS.standard;
-        ctx.globalAlpha = f.properties.opacity ?? 1;
+        const alpha = f.properties.opacity ?? 1;
+        if (Math.abs(alpha - lastAlpha) > 0.01) {
+          ctx.globalAlpha = alpha;
+          lastAlpha = alpha;
+        }
         ctx.beginPath();
         ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
         ctx.fillStyle = cfg.fill;
@@ -835,124 +940,224 @@ export class RadarMap {
         ctx.lineWidth = 1.2;
         ctx.strokeStyle = '#FFFFFF';
         ctx.stroke();
-        hitBoxes.push({ id: f.properties.id, x: pt.x - 8, y: pt.y - 8, w: 16, h: 16 });
+        this._pushHitBox(f.properties.id, pt.x - 8, pt.y - 8, 16, 16);
       }
       ctx.globalAlpha = 1;
-      this.overlayHitBoxes = hitBoxes;
+      this._lastDrawnCount = this._hitCount;
       return;
     }
+
+    const b = this.map.getBounds();
+    const west = b.getWest();
+    const east = b.getEast();
+    const south = b.getSouth();
+    const north = b.getNorth();
+    const inViewList = [];
+    for (let i = 0; i < features.length; i++) {
+      const f = features[i];
+      const live = this.liveFeatureById.get(f.properties.id) || f;
+      const [lng, lat] = live.geometry.coordinates;
+      if (lng < west || lng > east || lat < south || lat > north) continue;
+      const pt = projectLngLat(lng, lat);
+      const p = f.properties;
+      const alpha = live.properties.opacity ?? p.opacity ?? 1;
+      const heading = live.properties.heading ?? p.heading ?? 0;
+      inViewList.push({ f, live, p, px: pt.x, py: pt.y, alpha, heading });
+    }
+
+    // Dirty check: skip redraw when camera & visible buses moved < 0.25 px and alpha/heading unchanged
+    const perfLevel = this.interpolator?.perfLevel || 0;
+    const cam = this._lastRenderState;
+    const camSame = cam &&
+      Math.abs(cam.lng - center.lng) < 1e-7 &&
+      Math.abs(cam.lat - center.lat) < 1e-7 &&
+      Math.abs(cam.zoom - zoom) < 1e-5 &&
+      Math.abs(cam.pitch - pitch) < 0.01 &&
+      Math.abs(cam.bearing - bearing) < 0.01 &&
+      cam.w === w && cam.h === h &&
+      cam.theme === this.theme &&
+      cam.activeFilter === this.activeFilter &&
+      cam.selectedBusId === this.selectedBusId &&
+      cam.selectedRouteNo === this.selectedRouteNo &&
+      cam.perfLevel === perfLevel &&
+      cam.count === inViewList.length;
+
+    if (camSame) {
+      let dirty = false;
+      for (let i = 0; i < inViewList.length; i++) {
+        const it = inViewList[i];
+        const prev = this._lastBusScreenPos.get(it.p.id);
+        if (!prev || Math.abs(it.px - prev.x) >= 0.25 || Math.abs(it.py - prev.y) >= 0.25 || Math.abs(it.alpha - prev.a) >= 0.01 || Math.abs(it.heading - prev.h) >= 10) {
+          dirty = true;
+          break;
+        }
+      }
+      if (!dirty) return;
+    }
+
+    this._lastRenderState = {
+      lng: center.lng, lat: center.lat, zoom, pitch, bearing, w, h,
+      theme: this.theme, activeFilter: this.activeFilter,
+      selectedBusId: this.selectedBusId, selectedRouteNo: this.selectedRouteNo,
+      perfLevel, count: inViewList.length
+    };
+    this._lastBusScreenPos.clear();
+    for (let i = 0; i < inViewList.length; i++) {
+      const it = inViewList[i];
+      this._lastBusScreenPos.set(it.p.id, { x: it.px, y: it.py, a: it.alpha, h: it.heading });
+    }
+
+    ctx.clearRect(0, 0, w, h);
+    this._hitCount = 0;
 
     const badgeScale = zoom < 13 ? Math.max(0.45, 0.45 + ((zoom - 9.5) / 3.5) * 0.55) : Math.min(1.08, 1 + ((zoom - 13) / 3) * 0.08);
     const badgeDrawSize = 28 * badgeScale;
     const halfBadge = badgeDrawSize / 2;
-    const b = this.map.getBounds();
-    const inViewList = [];
-    for (const f of features) {
-      const live = this.liveFeatureById.get(f.properties.id) || f;
-      const [lng, lat] = live.geometry.coordinates;
-      if (lng < b.getWest() || lng > b.getEast() || lat < b.getSouth() || lat > b.getNorth()) continue;
-      inViewList.push({ f, live, lng, lat });
-    }
-    // Draw all badges (sorted lowest sortKey first), and collision-filter route pills by priority
-    inViewList.sort((a, c) => (a.f.properties.sortKey || 0) - (c.f.properties.sortKey || 0));
 
-    const pillPriorityList = [...inViewList].sort((a, c) => {
-      const pa = a.f.properties, pc = c.f.properties;
-      const prio = (p) => p.isSelected ? 4 : (p.isRouteMatch ? 3 : (!p.isStale5m && !p.isStopped ? 2 : (!p.isStale5m ? 1 : 0)));
-      const diff = prio(pc) - prio(pa);
-      return diff !== 0 ? diff : (pc.sortKey || 0) - (pa.sortKey || 0);
-    });
+    inViewList.sort((a, c) => (a.p.sortKey || 0) - (c.p.sortKey || 0));
 
-    const pillPlacedIds = new Set();
-    const pillGrid = new Map();
-    const CELL = 32;
-    const projectedPts = new Map();
+    const isPhone = isPhoneViewport();
+    const dotOnlyMode = (isPhone && (zoom < 12.5 || inViewList.length > 150)) || perfLevel >= 2;
+    const maxPills = perfLevel >= 3 ? 60 : (perfLevel >= 2 ? 120 : (isPhone ? 150 : Infinity));
 
-    for (const item of pillPriorityList) {
-      const { f, live, lng, lat } = item;
-      const p = f.properties;
-      const pt = this.map.project([lng, lat]);
-      projectedPts.set(p.id, pt);
+    const now = performance.now();
+    const filterKey = `${this.selectedBusId}|${this.selectedRouteNo}|${this.activeFilter}|${perfLevel}|${this.theme}|${this.interpolator?.showOlderBuses ? 1 : 0}`;
+    const isPanning = typeof this.map.isMoving === 'function' && this.map.isMoving() && Math.abs(zoom - this._lastPillZoom) < 0.02;
+    const needPillRecompute = !isPanning && (
+      (now - this._lastPillCalcAt >= 180) ||
+      Math.abs(zoom - this._lastPillZoom) > 0.02 ||
+      filterKey !== this._lastPillFilterKey ||
+      Math.abs(inViewList.length - this._lastPillCount) > 15
+    );
 
-      const suffix = (p.isSelected || p.isRouteMatch) ? '_selected' : (p.isStale5m ? '_stale' : (p.isStopped ? '_stopped' : ''));
-      const sc = p.serviceClass || 'standard';
-      const baseLabel = p.routeLabel || p.shortRoute || p.route || '?';
-      const label = (this.interpolator?.showOlderBuses && (p.isParkedDisplay || (p.isStale5m && p.ageMin >= 5))) ? `${baseLabel} · last seen ${p.ageMin}m ago` : baseLabel;
-      const pillEntry = getPillCanvas(label, sc, this.theme, suffix);
-      const [ox, oy] = p.pillOffset || [18, 0];
-      const x1 = pt.x + ox;
-      const x2 = x1 + pillEntry.widthCss;
-      const y1 = pt.y + oy - pillEntry.heightCss / 2;
-      const y2 = y1 + pillEntry.heightCss;
-      const gx1 = Math.floor(x1 / CELL), gx2 = Math.floor(x2 / CELL);
-      const gy1 = Math.floor(y1 / CELL), gy2 = Math.floor(y2 / CELL);
-      let collides = false;
-      if (!p.isSelected) {
-        for (let gx = gx1; gx <= gx2 && !collides; gx++) {
-          for (let gy = gy1; gy <= gy2 && !collides; gy++) {
-            const bucket = pillGrid.get((gx << 16) ^ gy);
-            if (!bucket) continue;
-            for (let k = 0; k < bucket.length; k++) {
-              const bBox = bucket[k];
-              if (x1 < bBox[2] && x2 > bBox[0] && y1 < bBox[3] && y2 > bBox[1]) {
-                collides = true;
-                break;
+    if (needPillRecompute) {
+      this._lastPillCalcAt = now;
+      this._lastPillZoom = zoom;
+      this._lastPillFilterKey = filterKey;
+      this._lastPillCount = inViewList.length;
+
+      const pillPriorityList = [...inViewList].sort((a, c) => {
+        const pa = a.p, pc = c.p;
+        const prio = (p) => p.isSelected ? 4 : (p.isRouteMatch ? 3 : (!p.isStale5m && !p.isStopped ? 2 : (!p.isStale5m ? 1 : 0)));
+        const diff = prio(pc) - prio(pa);
+        return diff !== 0 ? diff : (pc.sortKey || 0) - (pa.sortKey || 0);
+      });
+
+      const pillPlacedIds = new Set();
+      const pillGrid = new Map();
+      const CELL = 32;
+      let placedNonPriority = 0;
+
+      for (let i = 0; i < pillPriorityList.length; i++) {
+        const item = pillPriorityList[i];
+        const p = item.p;
+        if (!p.isSelected && !p.isRouteMatch && placedNonPriority >= maxPills) continue;
+
+        const suffix = (p.isSelected || p.isRouteMatch) ? '_selected' : (p.isStale5m ? '_stale' : (p.isStopped ? '_stopped' : ''));
+        const sc = p.serviceClass || 'standard';
+        const baseLabel = p.routeLabel || p.shortRoute || p.route || '?';
+        const label = (this.interpolator?.showOlderBuses && (p.isParkedDisplay || (p.isStale5m && p.ageMin >= 5))) ? `${baseLabel} · last seen ${p.ageMin}m ago` : baseLabel;
+        const pillEntry = getPillCanvas(label, sc, this.theme, suffix);
+        const [ox, oy] = p.pillOffset || [18, 0];
+        const x1 = item.px + ox;
+        const x2 = x1 + pillEntry.widthCss;
+        const y1 = item.py + oy - pillEntry.heightCss / 2;
+        const y2 = y1 + pillEntry.heightCss;
+        const gx1 = Math.floor(x1 / CELL), gx2 = Math.floor(x2 / CELL);
+        const gy1 = Math.floor(y1 / CELL), gy2 = Math.floor(y2 / CELL);
+        let collides = false;
+        if (!p.isSelected) {
+          for (let gx = gx1; gx <= gx2 && !collides; gx++) {
+            for (let gy = gy1; gy <= gy2 && !collides; gy++) {
+              const bucket = pillGrid.get((gx << 16) ^ gy);
+              if (!bucket) continue;
+              for (let k = 0; k < bucket.length; k++) {
+                const bBox = bucket[k];
+                if (x1 < bBox[2] && x2 > bBox[0] && y1 < bBox[3] && y2 > bBox[1]) {
+                  collides = true;
+                  break;
+                }
               }
             }
           }
         }
-      }
-      const box = [x1 + 2, y1 + 1, x2 - 2, y2 - 1];
-      if (!collides) {
-        pillPlacedIds.add(p.id);
-        for (let gx = gx1; gx <= gx2; gx++) {
-          for (let gy = gy1; gy <= gy2; gy++) {
-            const key = (gx << 16) ^ gy;
-            let bucket = pillGrid.get(key);
-            if (!bucket) { bucket = []; pillGrid.set(key, bucket); }
-            bucket.push(box);
+        if (!collides) {
+          pillPlacedIds.add(p.id);
+          if (!p.isSelected && !p.isRouteMatch) placedNonPriority++;
+          const box = [x1 + 2, y1 + 1, x2 - 2, y2 - 1];
+          for (let gx = gx1; gx <= gx2; gx++) {
+            for (let gy = gy1; gy <= gy2; gy++) {
+              const key = (gx << 16) ^ gy;
+              let bucket = pillGrid.get(key);
+              if (!bucket) { bucket = []; pillGrid.set(key, bucket); }
+              bucket.push(box);
+            }
           }
         }
       }
+      this._pillPlacedIds = pillPlacedIds;
     }
 
-    for (const item of inViewList) {
-      const { f, live } = item;
-      const p = f.properties;
-      const pt = projectedPts.get(p.id);
-      if (!pt) continue;
+    const pillPlacedIds = this._pillPlacedIds;
+    const roundPx = (v) => Math.round(v * dpr) / dpr;
 
-      const suffix = (p.isSelected || p.isRouteMatch) ? '_selected' : (p.isStale5m ? '_stale' : (p.isStopped ? '_stopped' : ''));
-      const sc = p.serviceClass || 'standard';
-      const baseLabel = p.routeLabel || p.shortRoute || p.route || '?';
-      const label = (this.interpolator?.showOlderBuses && (p.isParkedDisplay || (p.isStale5m && p.ageMin >= 5))) ? `${baseLabel} · last seen ${p.ageMin}m ago` : baseLabel;
-      const heading = live.properties.heading ?? p.heading ?? 0;
+    const drawPass = (wantOpaque) => {
+      let lastAlpha = -1;
+      for (let i = 0; i < inViewList.length; i++) {
+        const item = inViewList[i];
+        const isOpaque = item.alpha >= 0.99;
+        if (isOpaque !== wantOpaque) continue;
 
-      // 1. Draw rotated 28px heading badge
-      const badgeEntry = getBadgeCanvas(sc, this.theme, suffix);
-      const badgeCanvas = badgeEntry?.canvas || badgeEntry;
-      ctx.save();
-      ctx.globalAlpha = live.properties.opacity ?? p.opacity ?? 1;
-      ctx.translate(pt.x, pt.y);
-      ctx.rotate((heading * Math.PI) / 180);
-      ctx.drawImage(badgeCanvas, -halfBadge, -halfBadge, badgeDrawSize, badgeDrawSize);
-      ctx.restore();
+        const p = item.p;
+        const sc = p.serviceClass || 'standard';
+        const hasPill = pillPlacedIds.has(p.id);
 
-      hitBoxes.push({ id: p.id, label: baseLabel, x: pt.x - halfBadge, y: pt.y - halfBadge, w: badgeDrawSize, h: badgeDrawSize });
+        if (Math.abs(item.alpha - lastAlpha) > 0.01) {
+          ctx.globalAlpha = item.alpha;
+          lastAlpha = item.alpha;
+        }
 
-      // 2. Draw non-overlapping route pill beside badge
-      if (pillPlacedIds.has(p.id)) {
-        const pillEntry = getPillCanvas(label, sc, this.theme, suffix);
-        const [ox, oy] = p.pillOffset || [18, 0];
-        const px = pt.x + ox;
-        const py = pt.y + oy - pillEntry.heightCss / 2;
-        ctx.globalAlpha = live.properties.opacity ?? p.opacity ?? 1;
-        ctx.drawImage(pillEntry.canvas, px, py, pillEntry.widthCss, pillEntry.heightCss);
-        hitBoxes.push({ id: p.id, label: baseLabel, x: px, y: py, w: pillEntry.widthCss, h: pillEntry.heightCss });
+        if (dotOnlyMode && !p.isSelected && !p.isRouteMatch && !hasPill) {
+          const cfg = CATEGORY_COLORS[sc] || CATEGORY_COLORS.standard;
+          const dx = roundPx(item.px);
+          const dy = roundPx(item.py);
+          ctx.beginPath();
+          ctx.arc(dx, dy, 4.2, 0, Math.PI * 2);
+          ctx.fillStyle = cfg.fill;
+          ctx.fill();
+          ctx.lineWidth = 1.2;
+          ctx.strokeStyle = this.theme === 'dark' ? '#0f172a' : '#FFFFFF';
+          ctx.stroke();
+          this._pushHitBox(p.id, dx - 8, dy - 8, 16, 16);
+          continue;
+        }
+
+        const suffix = (p.isSelected || p.isRouteMatch) ? '_selected' : (p.isStale5m ? '_stale' : (p.isStopped ? '_stopped' : ''));
+        const badgeCanvas = getRotatedBadgeCanvas(sc, this.theme, suffix, item.heading);
+        const bx = roundPx(item.px - halfBadge);
+        const by = roundPx(item.py - halfBadge);
+        ctx.drawImage(badgeCanvas, bx, by, badgeDrawSize, badgeDrawSize);
+        this._pushHitBox(p.id, bx, by, badgeDrawSize, badgeDrawSize);
+
+        if (hasPill) {
+          const baseLabel = p.routeLabel || p.shortRoute || p.route || '?';
+          const label = (this.interpolator?.showOlderBuses && (p.isParkedDisplay || (p.isStale5m && p.ageMin >= 5))) ? `${baseLabel} · last seen ${p.ageMin}m ago` : baseLabel;
+          const pillEntry = getPillCanvas(label, sc, this.theme, suffix);
+          const [ox, oy] = p.pillOffset || [18, 0];
+          const px = roundPx(item.px + ox);
+          const py = roundPx(item.py + oy - pillEntry.heightCss / 2);
+          ctx.drawImage(pillEntry.canvas, px, py, pillEntry.widthCss, pillEntry.heightCss);
+          this._pushHitBox(p.id, px, py, pillEntry.widthCss, pillEntry.heightCss);
+        }
       }
-    }
+    };
+
+    // Draw muted buses first, then opaque live buses (batches globalAlpha state changes)
+    drawPass(false);
+    drawPass(true);
     ctx.globalAlpha = 1;
-    this.overlayHitBoxes = hitBoxes;
+    this._lastDrawnCount = inViewList.length;
+
     this.declutterStats = {
       inView: inViewList.length,
       drawn: inViewList.length,
@@ -1333,9 +1538,24 @@ export class RadarMap {
     if (stopSource) stopSource.setData({ type: 'FeatureCollection', features: [] });
   }
 
+  showUserLocation(lng, lat) {
+    if (!this.map || !Number.isFinite(lng) || !Number.isFinite(lat)) return;
+    this.isFollowingBus = false;
+    if (!this._userLocMarker) {
+      const el = document.createElement('div');
+      el.className = 'user-loc-dot';
+      el.style.cssText = 'width:16px;height:16px;border-radius:50%;background:#2563EB;border:3px solid #FFFFFF;box-shadow:0 0 0 4px rgba(37,99,235,0.28);pointer-events:none;';
+      this._userLocMarker = new maplibregl.Marker({ element: el, anchor: 'center' })
+        .setLngLat([lng, lat])
+        .addTo(this.map);
+    } else {
+      this._userLocMarker.setLngLat([lng, lat]);
+    }
+  }
+
   recenter() {
     if (this.map) {
-      this.map.flyTo([12.9716, 77.5946], 13);
+      this.map.flyTo({ center: [77.5946, 12.9716], zoom: 13, duration: 700 });
     }
   }
 
