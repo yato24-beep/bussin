@@ -353,11 +353,6 @@ class BussinApp {
       if (!b) return;
       const bbox = `${b.getWest().toFixed(4)},${b.getSouth().toFixed(4)},${b.getEast().toFixed(4)},${b.getNorth().toFixed(4)}`;
       const selId = this.selectedBus?.id || null;
-      const nowMs = Date.now();
-      if (!immediate && bbox === this._lastReportedBbox && selId === this._lastReportedSelId && (nowMs - (this._lastViewportSentAt || 0)) < 15000) return;
-      this._lastReportedBbox = bbox;
-      this._lastReportedSelId = selId;
-      this._lastViewportSentAt = nowMs;
       api.reportViewport(bbox, selId);
     };
     if (immediate) send();
@@ -466,7 +461,6 @@ class BussinApp {
       chip.addEventListener('click', (e) => {
         document.querySelectorAll('.filter-chip:not(.sub-filter-chip)').forEach(c => c.classList.remove('active'));
         e.currentTarget.classList.add('active');
-        e.currentTarget.scrollIntoView?.({ inline: 'center', block: 'nearest', behavior: 'smooth' });
         this.saveFilter(e.currentTarget.dataset.filter);
         if (this.activeFilter !== 'express') {
           this.activeSubFilter = 'all';
@@ -881,7 +875,7 @@ class BussinApp {
         const idx = Number(btn.dataset.recentIdx);
         if (Number.isFinite(idx) && idx >= 0 && idx < (this.recentSearches || []).length) {
           this.recentSearches.splice(idx, 1);
-          try { localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(this.recentSearches)); } catch {}
+          try { localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(this.recentSearches)); } catch { }
           this.renderDrawerContent();
         }
       });
@@ -2397,15 +2391,11 @@ class BussinApp {
       this.fetchAndRenderBuses();
     } else {
       if (!this._autoRefreshTimer) {
-        const saveData = typeof navigator !== 'undefined' && navigator.connection?.saveData;
-        const refreshMs = (saveData || (typeof window !== 'undefined' && window.innerWidth <= 960)) ? 20000 : 12000;
         this._autoRefreshTimer = setInterval(() => {
           if (typeof document !== 'undefined' && document.hidden) return;
-          // Skip redundant full /api/buses poll while SSE is actively delivering updates
-          if (this._lastSseAt && Date.now() - this._lastSseAt < 12000) return;
-          this.reportViewportToBackend();
+          this.reportViewportToBackend(true);
           this.fetchAndRenderBuses(true);
-        }, refreshMs);
+        }, 5000);
       }
       if (!this._sseWatchdog) {
         this._sseWatchdog = setInterval(() => {
@@ -2571,9 +2561,8 @@ class BussinApp {
       notice.style.display = 'none';
       return;
     }
-    const inView = this.lastUnifiedCounts?.inViewLiveCount ?? 0;
     const labels = {
-      standard: inView === 1 ? this.tr('filterStandardLong') : (this.lang === 'en' ? 'Standard buses' : this.tr('filterStandardLong')),
+      standard: this.tr('filterStandardLong'),
       ac: this.tr('filterAcLong'),
       express: this.tr('filterExpressLong'),
       feeder: this.tr('filterFeederLong'),
@@ -2581,6 +2570,7 @@ class BussinApp {
     const shown = this.activeFilter === 'all'
       ? (this.lastCounts?.live ?? this.totalBusCount)
       : (this.lastCounts?.[this.activeFilter] ?? this.lastUnifiedCounts?.filteredLiveTotal ?? 0);
+    const inView = this.lastUnifiedCounts?.inViewLiveCount ?? 0;
     const label = labels[this.activeFilter] || this.activeFilter;
     const zoomBtn = document.getElementById('btn-filter-zoom-out');
     if (inView === 0 && shown > 0) {
