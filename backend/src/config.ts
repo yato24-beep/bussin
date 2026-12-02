@@ -73,7 +73,7 @@ export const CONFIG = {
 
   // BMTC public mobile WebAPI config (no credentials required)
   BMTC_BASE_URL: process.env.BMTC_BASE_URL || process.env.BMTC_API_BASE_URL || 'https://bmtcmobileapi.karnataka.gov.in/WebAPI',
-  BMTC_MAX_REQ_PER_SEC: Math.min(25, Math.max(1, parseInt(process.env.BMTC_MAX_REQ_PER_SEC || '12', 10))),
+  BMTC_MAX_REQ_PER_SEC: Math.min(25, Math.max(1, parseInt(process.env.BMTC_MAX_REQ_PER_SEC || '20', 10))),
   BMTC_OVERNIGHT_MAX_REQ_PER_SEC: Math.min(15, Math.max(1, parseInt(process.env.BMTC_OVERNIGHT_MAX_REQ_PER_SEC || '6', 10))),
   BMTC_CONCURRENCY: Math.min(24, Math.max(1, parseInt(process.env.BMTC_CONCURRENCY || process.env.BMTC_REQUEST_CONCURRENCY || '10', 10))),
   BMTC_REQUEST_TIMEOUT_MS: parseInt(process.env.BMTC_REQUEST_TIMEOUT_MS || '10000', 10),
@@ -86,10 +86,10 @@ export const CONFIG = {
 
   // Bounded per-viewport-vehicle refresh queue (Chalo Vasudha first, BMTC VehicleTripDetails_v2 second)
   VIEWPORT_REFRESH_ENABLED: process.env.VIEWPORT_REFRESH_KILL_SWITCH !== 'true' && process.env.VIEWPORT_REFRESH_ENABLED !== 'false',
-  VIEWPORT_REFRESH_MAX_RPS: Math.min(5, Math.max(1, parseFloat(process.env.VIEWPORT_REFRESH_MAX_RPS || '5'))),
-  VIEWPORT_REFRESH_STALE_SEC: Math.max(5, parseInt(process.env.VIEWPORT_REFRESH_STALE_SEC || '20', 10)),
-  VIEWPORT_REFRESH_COOLDOWN_MS: Math.max(5000, parseInt(process.env.VIEWPORT_REFRESH_COOLDOWN_MS || '12000', 10)),
-  VIEWPORT_REFRESH_FOLLOWED_MS: Math.max(2000, parseInt(process.env.VIEWPORT_REFRESH_FOLLOWED_MS || '4000', 10)),
+  VIEWPORT_REFRESH_MAX_RPS: Math.min(15, Math.max(1, parseFloat(process.env.VIEWPORT_REFRESH_MAX_RPS || '12'))),
+  VIEWPORT_REFRESH_STALE_SEC: Math.max(5, parseInt(process.env.VIEWPORT_REFRESH_STALE_SEC || '12', 10)),
+  VIEWPORT_REFRESH_COOLDOWN_MS: Math.max(4000, parseInt(process.env.VIEWPORT_REFRESH_COOLDOWN_MS || '8000', 10)),
+  VIEWPORT_REFRESH_FOLLOWED_MS: Math.max(2000, parseInt(process.env.VIEWPORT_REFRESH_FOLLOWED_MS || '3000', 10)),
 
   // Chalo public live-tracking config (no credentials required)
   CHALO_BASE_URL: process.env.CHALO_BASE_URL || 'https://production.zophop.com',

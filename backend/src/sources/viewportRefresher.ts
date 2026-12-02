@@ -61,7 +61,7 @@ export class ViewportVehicleRefresher {
 
   constructor(deps: ViewportRefresherDeps) {
     this.deps = deps;
-    const cap = () => Math.min(5, Math.max(1, this.deps.maxRps ?? CONFIG.VIEWPORT_REFRESH_MAX_RPS));
+    const cap = () => Math.min(15, Math.max(1, this.deps.maxRps ?? CONFIG.VIEWPORT_REFRESH_MAX_RPS));
     this.combinedBucket = new TokenBucket(cap, 2);
   }
 

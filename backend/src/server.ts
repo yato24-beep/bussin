@@ -308,6 +308,11 @@ app.get('/api/bus/:id', async (req) => {
   const routeParentId = slot !== undefined ? busState.routeParentId[slot] : 0;
   const routeNo = slot !== undefined ? busState.routeNos[slot] : '';
   const dir = slot !== undefined && busState.direction[slot] === 1 ? 'DOWN' : 'UP';
+  const bvid = slot !== undefined ? busState.bmtcVehicleIds[slot] : 0;
+  if (CONFIG.BMTC_ENABLED && !bmtcManager.isKilled()) {
+    if (bvid > 0) bmtcManager.feed.pollVehicleNow(bvid).catch(() => {});
+    if (routeParentId > 0) bmtcManager.feed.pollRouteNow(routeParentId).catch(() => {});
+  }
   const tripStops: any[] = [];
 
   const g = routeParentId ? await ensureRouteGeometry(routeParentId) : { up: [], down: [] };
